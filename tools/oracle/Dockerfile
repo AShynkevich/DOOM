@@ -18,11 +18,13 @@ RUN apt-get update \
 WORKDIR /oracle
 
 COPY linuxdoom-1.10/ /oracle/linuxdoom-1.10/
+COPY sndserv/ /oracle/sndserv/
 COPY tools/oracle/overlay/ /oracle/overlay/
 COPY tools/oracle/patches/ /oracle/patches/
 COPY tools/oracle/build.sh /oracle/build.sh
 COPY tools/oracle/run_demo.sh /oracle/run_demo.sh
 COPY tools/oracle/extract_demos.py /oracle/extract_demos.py
+COPY tools/oracle/audio_harness.c /oracle/audio_harness.c
 
 RUN chmod +x /oracle/build.sh /oracle/run_demo.sh /oracle/extract_demos.py \
     && /oracle/build.sh

@@ -10,6 +10,7 @@ use doom_core::info::{
     MF_CORPSE, MF_DROPOFF, MF_FLOAT, MF_MISSILE, MF_NOCLIP, MF_NOGRAVITY, MF_PICKUP, MF_SHOOTABLE,
     MF_SKULLFLY, MF_SOLID, MF_SPECIAL, MF_TELEPORT, MT_BRUISER, MT_KNIGHT, MT_PLAYER,
 };
+use doom_core::sounds::SFX_OOF;
 use doom_core::tables::ANGLETOFINESHIFT;
 
 use crate::game::{CF_NOMOMENTUM, FLOATSPEED, GRAVITY, GameState, MAXMOVE};
@@ -22,6 +23,7 @@ use crate::maputl::{
     fine_angle_sin, intercept_vector, line_opening, make_divline, point_on_divline_side,
     point_on_side, point_to_angle2,
 };
+use crate::sound::SoundOrigin;
 
 pub const PT_ADDLINES: u32 = 1;
 pub const PT_ADDTHINGS: u32 = 2;
@@ -983,7 +985,7 @@ impl GameState {
                     && momz < -GRAVITY * 8
                 {
                     self.players[pi].delta_view_height = momz >> 3;
-                    // TODO(M2): S_StartSound(mo, sfx_oof)
+                    self.start_sound(Some(SoundOrigin::Mobj(thing)), SFX_OOF);
                 }
                 momz = 0;
             }
@@ -1044,5 +1046,9 @@ impl GameState {
             mo.tics = 1;
         }
         mo.flags &= !MF_MISSILE;
+        let death_sound = self.mobjs[thing.index()].info().death_sound;
+        if death_sound != 0 {
+            self.start_sound(Some(SoundOrigin::Mobj(thing)), death_sound);
+        }
     }
 }

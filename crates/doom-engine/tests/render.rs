@@ -7,10 +7,16 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use doom_core::angle::{fine_cosine, fine_sine};
+use doom_core::fixed::{FRACBITS, FRACUNIT, fixed_mul};
+use doom_core::tables::ANGLETOFINESHIFT;
 use doom_core::wad::WadDirectory;
 use doom_engine::demo::{demo_lump_or_file, parse_demo_header};
-use doom_engine::game::{GameMode, GameState, TicCmd};
-use doom_engine::render::{AspectPolicy, RenderTarget, Renderer, ViewSettings};
+use doom_engine::game::{GameMode, GameState, Skill, TicCmd};
+use doom_engine::render::{
+    AspectPolicy, RenderTarget, Renderer, SectorHeights, ViewPose, ViewSettings,
+    interpolate_sector_heights,
+};
 use doom_engine::resources::Resources;
 
 fn wad_dir() -> PathBuf {
@@ -241,4 +247,160 @@ fn high_res_presets_and_widescreen_fov_match_pillarbox_center() {
         left_nonzero > 1000,
         "widescreen did not extend horizontal FOV"
     );
+}
+
+#[test]
+fn high_res_visplane_unset_sentinel_does_not_collide_with_row_255() {
+    let Some(wad) = load_wad() else { return };
+    if wad.check_num_for_name("E1M1").is_none() {
+        return;
+    }
+    let resources = Resources::load(&wad).unwrap();
+    let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+    state.load_level(&wad, "E1M1").unwrap();
+    let mut renderer = Renderer::new_with_target(
+        &state.resources,
+        ViewSettings {
+            screenblocks: 9,
+            detail: 0,
+        },
+        RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+    );
+    assert_eq!((renderer.viewwindowx, renderer.viewwindowy), (40, 36));
+    assert_eq!((renderer.viewwidth, renderer.viewheight), (720, 432));
+    // This view in E1M1 produces a floor visplane span whose top is row 255.
+    // C's 0xff unset marker is only safe at <=200px view height; at high
+    // resolution it collided and caused R_CheckPlane to overwrite the span,
+    // leaving a black column block in the frame.
+    renderer.render_player_view_with_pose(
+        &state,
+        0,
+        Some(ViewPose {
+            x: 568 << FRACBITS,
+            y: -3152 << FRACBITS,
+            z: 33 << FRACBITS,
+            angle: 4020566607,
+        }),
+    );
+    let mut cleared = 0usize;
+    for y in 255..=309 {
+        for x in 387..=399 {
+            if renderer.screen.get(
+                renderer.viewwindowx as usize + x,
+                renderer.viewwindowy as usize + y,
+            ) == 0
+            {
+                cleared += 1;
+            }
+        }
+    }
+    assert_eq!(
+        cleared, 0,
+        "visplane span gap left {cleared} cleared pixels"
+    );
+}
+
+#[test]
+fn interpolated_camera_does_not_render_viewplayers_own_mobj() {
+    let Some(wad) = load_wad() else { return };
+    if wad.check_num_for_name("E1M1").is_none() {
+        return;
+    }
+    let resources = Resources::load(&wad).unwrap();
+    let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+    state.load_level(&wad, "E1M1").unwrap();
+    let mo_id = state.players[0].mo.expect("player mobj");
+    let (x, y, angle, viewz) = {
+        let mo = &state.mobjs[mo_id.index()];
+        (mo.x, mo.y, mo.angle, state.players[0].view_z)
+    };
+    let fine = (angle >> ANGLETOFINESHIFT) as usize;
+    let behind = 8 * FRACUNIT;
+    let pose = ViewPose {
+        x: x.wrapping_sub(fixed_mul(behind, fine_cosine(fine))),
+        y: y.wrapping_sub(fixed_mul(behind, fine_sine(fine))),
+        z: viewz,
+        angle,
+    };
+    let mut renderer = Renderer::new(
+        &state.resources,
+        ViewSettings {
+            screenblocks: 11,
+            detail: 0,
+        },
+    );
+    renderer.render_player_view_with_pose(&state, 0, Some(pose));
+    let with_own_mobj = renderer.view_hash();
+
+    let sector = {
+        let level = state.level.as_ref().unwrap();
+        level.subsectors[state.mobjs[mo_id.index()].subsector.index()].sector
+    };
+    state.level.as_mut().unwrap().sectors[sector.index()]
+        .thing_list
+        .retain(|id| *id != mo_id);
+    renderer.render_player_view_with_pose(&state, 0, Some(pose));
+    let without_own_mobj = renderer.view_hash();
+    assert_eq!(
+        with_own_mobj, without_own_mobj,
+        "interpolated view rendered the viewing player's own mobj sprite"
+    );
+}
+
+#[test]
+fn sector_height_overrides_are_presentation_only_and_interpolate() {
+    let Some(wad) = load_wad() else { return };
+    if wad.check_num_for_name("E1M1").is_none() {
+        return;
+    }
+    let resources = Resources::load(&wad).unwrap();
+    let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+    state.load_level(&wad, "E1M1").unwrap();
+    let original: Vec<SectorHeights> = state
+        .level
+        .as_ref()
+        .unwrap()
+        .sectors
+        .iter()
+        .map(|s| SectorHeights {
+            floor: s.floor_height,
+            ceiling: s.ceiling_height,
+        })
+        .collect();
+    let mo_id = state.players[0].mo.expect("player mobj");
+    let sector = {
+        let level = state.level.as_ref().unwrap();
+        level.subsectors[state.mobjs[mo_id.index()].subsector.index()].sector
+    };
+    if original[sector.index()].ceiling <= original[sector.index()].floor + 16 * FRACUNIT {
+        return;
+    }
+    let mut changed = original.clone();
+    changed[sector.index()].ceiling = changed[sector.index()].ceiling.wrapping_sub(16 * FRACUNIT);
+    let mid = interpolate_sector_heights(&original, &changed, 500_000);
+    assert_eq!(mid[sector.index()].floor, original[sector.index()].floor);
+    assert_eq!(
+        mid[sector.index()].ceiling,
+        original[sector.index()].ceiling - 8 * FRACUNIT
+    );
+
+    let mut renderer = Renderer::new(
+        &state.resources,
+        ViewSettings {
+            screenblocks: 11,
+            detail: 0,
+        },
+    );
+    let trace_before = state.trace_hash();
+    let rnd_before = state.rng.rnd_index();
+    renderer.render_player_view(&state, 0);
+    let plain_hash = renderer.view_hash();
+    renderer.render_player_view_with_pose_and_heights(&state, 0, None, Some(&mid));
+    let mid_hash = renderer.view_hash();
+    assert_ne!(
+        plain_hash, mid_hash,
+        "presentation sector heights did not affect the rendered frame"
+    );
+    assert_eq!(state.trace_hash(), trace_before);
+    assert_eq!(state.rng.rnd_index(), rnd_before);
 }

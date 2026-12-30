@@ -23,6 +23,7 @@ use crate::ids::{LineId, MobjId, SectorId, SubSectorId};
 use crate::level::{Level, LevelError, MTF_AMBUSH};
 use crate::maputl::{DivLine, Intercept};
 use crate::resources::Resources;
+use crate::sound::{SoundOrigin, SoundSystem, map_number_from_name, music_for_level};
 use crate::spec::{Button, CeilingMove, FloorMove, LightThinker, Plat, VerticalDoor};
 
 pub const MAXPLAYERS: usize = 4;
@@ -348,6 +349,7 @@ fn empty_map_thing() -> MapThing {
 
 pub struct GameState {
     pub resources: Resources,
+    pub sound: SoundSystem,
     pub game_mode: GameMode,
     pub skill: Skill,
     pub level: Option<Level>,
@@ -424,6 +426,7 @@ impl GameState {
         player_in_game[0] = true;
         Self {
             resources,
+            sound: SoundSystem::new(crate::sound::DEFAULT_CHANNELS),
             game_mode,
             skill,
             level: None,
@@ -558,6 +561,10 @@ impl GameState {
             .clone();
         self.load_things(&things)?;
         self.spawn_specials();
+        self.sound.map_number = map_number_from_name(map_name);
+        self.sound.start_level();
+        self.sound
+            .change_music(music_for_level(self.game_mode, map_name), true);
         Ok(())
     }
 
@@ -852,6 +859,7 @@ impl GameState {
     /// `P_RemoveMobj`: enqueue respawnable items, unlink, mark for lazy
     /// thinker removal.
     pub fn remove_mobj(&mut self, id: MobjId) {
+        self.sound.stop_sound(Some(SoundOrigin::Mobj(id)));
         let (flags, mobj_type, spawnpoint, leveltime) = {
             let mo = &self.mobjs[id.index()];
             (mo.flags, mo.mobj_type, mo.spawnpoint, self.leveltime)
@@ -974,6 +982,13 @@ impl GameState {
         if self.paused {
             return;
         }
+        // C `G_Ticker` runs `ST_Ticker` after the previous tic's P_Ticker,
+        // consuming one M_Random value. The oracle trace is emitted at the end
+        // of P_Ticker, so consume the previous tic's status-bar random before
+        // this tic's sound/game logic (but not before the very first tic).
+        if self.leveltime > 0 {
+            let _ = self.rng.m_random();
+        }
         for player in 0..MAXPLAYERS {
             if self.player_in_game[player] {
                 self.player_think(player);
@@ -983,5 +998,13 @@ impl GameState {
         self.update_specials();
         self.respawn_specials();
         self.leveltime += 1;
+        self.sound.gametic = self.sound.gametic.wrapping_add(1);
+        let listener = self.listener_for_state();
+        let origins = self.sound.active_origins();
+        let points: Vec<(SoundOrigin, crate::sound::SoundPoint)> = origins
+            .into_iter()
+            .filter_map(|o| self.source_point_for_state(o).map(|p| (o, p)))
+            .collect();
+        self.sound.update_sounds_with(listener, &points);
     }
 }

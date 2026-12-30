@@ -37,6 +37,10 @@ const DISTMAP: i32 = 2;
 const HEIGHTBITS: u32 = 12;
 const HEIGHTUNIT: i32 = 1 << HEIGHTBITS;
 
+/// Marker for a `VisPlane::top` column that has no span. Must stay outside the
+/// valid viewport y range (unlike C's `0xff`, which is a valid high-res row).
+const PLANE_UNSET: i16 = i16::MAX;
+
 const SIL_NONE: u8 = 0;
 const SIL_BOTTOM: u8 = 1;
 const SIL_TOP: u8 = 2;
@@ -129,6 +133,38 @@ pub struct ViewPose {
     pub y: Fixed,
     pub z: Fixed,
     pub angle: u32,
+}
+
+/// Presentation-only sector floor/ceiling heights used to interpolate moving
+/// doors, lifts, floors and ceilings between two 35 Hz tics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectorHeights {
+    pub floor: Fixed,
+    pub ceiling: Fixed,
+}
+
+/// Linearly interpolate sector floor/ceiling heights with `alpha` in
+/// `0..=1_000_000`. Never mutates simulation state.
+pub fn interpolate_sector_heights(
+    prev: &[SectorHeights],
+    next: &[SectorHeights],
+    alpha: u32,
+) -> Vec<SectorHeights> {
+    if prev.len() != next.len() {
+        return next.to_vec();
+    }
+    let alpha = i64::from(alpha.min(1_000_000));
+    let lerp = |a: Fixed, b: Fixed| -> Fixed {
+        let delta = i64::from(b) - i64::from(a);
+        (i64::from(a) + (delta * alpha) / 1_000_000) as Fixed
+    };
+    prev.iter()
+        .zip(next.iter())
+        .map(|(a, b)| SectorHeights {
+            floor: lerp(a.floor, b.floor),
+            ceiling: lerp(a.ceiling, b.ceiling),
+        })
+        .collect()
 }
 
 /// Linearly interpolate between two camera poses using `alpha` in
@@ -326,6 +362,7 @@ pub struct Renderer {
     texture_translation: Vec<usize>,
     flat_translation: Vec<usize>,
     // View/frame state.
+    sector_heights: Vec<SectorHeights>,
     viewx: Fixed,
     viewy: Fixed,
     viewz: Fixed,
@@ -816,6 +853,7 @@ impl Renderer {
             anims,
             texture_translation,
             flat_translation,
+            sector_heights: Vec::new(),
             viewx: 0,
             viewy: 0,
             viewz: 0,
@@ -1559,6 +1597,18 @@ fn draw_span_low(
 }
 
 impl Renderer {
+    fn sector_floor_height(&self, level: &Level, sector: SectorId) -> Fixed {
+        self.sector_heights
+            .get(sector.index())
+            .map_or(level.sectors[sector.index()].floor_height, |h| h.floor)
+    }
+
+    fn sector_ceiling_height(&self, level: &Level, sector: SectorId) -> Fixed {
+        self.sector_heights
+            .get(sector.index())
+            .map_or(level.sectors[sector.index()].ceiling_height, |h| h.ceiling)
+    }
+
     fn setup_frame(
         &mut self,
         state: &GameState,
@@ -1794,21 +1844,17 @@ impl Renderer {
         let sub = &level.subsectors[num];
         self.frontsector = sub.sector;
         let front = &level.sectors[sub.sector.index()];
-        if front.floor_height < self.viewz {
-            self.floorplane = self.find_plane(
-                front.floor_height,
-                front.floor_pic,
-                front.light_level as i32,
-            );
+        let floor_height = self.sector_floor_height(level, sub.sector);
+        let ceiling_height = self.sector_ceiling_height(level, sub.sector);
+        if floor_height < self.viewz {
+            self.floorplane =
+                self.find_plane(floor_height, front.floor_pic, front.light_level as i32);
         } else {
             self.floorplane = None;
         }
-        if front.ceiling_height > self.viewz || front.ceiling_pic == self.sky_flat {
-            self.ceilingplane = self.find_plane(
-                front.ceiling_height,
-                front.ceiling_pic,
-                front.light_level as i32,
-            );
+        if ceiling_height > self.viewz || front.ceiling_pic == self.sky_flat {
+            self.ceilingplane =
+                self.find_plane(ceiling_height, front.ceiling_pic, front.light_level as i32);
         } else {
             self.ceilingplane = None;
         }
@@ -1860,17 +1906,22 @@ impl Renderer {
         if x1 == x2 {
             return;
         }
-        let front = &level.sectors[line.front_sector.index()];
+        let front_id = line.front_sector;
+        let front = &level.sectors[front_id.index()];
+        let front_floor = self.sector_floor_height(level, front_id);
+        let front_ceiling = self.sector_ceiling_height(level, front_id);
         let Some(back_id) = line.back_sector else {
             self.clip_solid_wall_segment(state, level, x1, x2 - 1);
             return;
         };
         let back = &level.sectors[back_id.index()];
-        if back.ceiling_height <= front.floor_height || back.floor_height >= front.ceiling_height {
+        let back_floor = self.sector_floor_height(level, back_id);
+        let back_ceiling = self.sector_ceiling_height(level, back_id);
+        if back_ceiling <= front_floor || back_floor >= front_ceiling {
             self.clip_solid_wall_segment(state, level, x1, x2 - 1);
             return;
         }
-        if back.ceiling_height != front.ceiling_height || back.floor_height != front.floor_height {
+        if back_ceiling != front_ceiling || back_floor != front_floor {
             self.clip_pass_wall_segment(state, level, x1, x2 - 1);
             return;
         }
@@ -1906,8 +1957,8 @@ impl Renderer {
             return None;
         }
         let len = self.screen.width + 2;
-        let mut top = vec![255i16; len];
-        top[0] = 255;
+        let mut top = vec![PLANE_UNSET; len];
+        top[0] = PLANE_UNSET;
         let pl = VisPlane {
             height,
             picnum,
@@ -1939,7 +1990,13 @@ impl Renderer {
         let mut clear = true;
         for x in intrl..=intrh {
             let idx = (x + 1) as usize;
-            if self.visplanes[pl_idx].top.get(idx).copied().unwrap_or(255) != 255 {
+            if self.visplanes[pl_idx]
+                .top
+                .get(idx)
+                .copied()
+                .unwrap_or(PLANE_UNSET)
+                != PLANE_UNSET
+            {
                 clear = false;
                 break;
             }
@@ -1961,7 +2018,7 @@ impl Renderer {
             lightlevel,
             minx: start,
             maxx: stop,
-            top: vec![255i16; len],
+            top: vec![PLANE_UNSET; len],
             bottom: vec![0; len],
         });
         self.visplanes.len() - 1
@@ -2042,8 +2099,17 @@ impl Renderer {
         }
         let side = &level.sides[line.side_def.index()];
         let linedef = &level.lines[line.line_def.index()];
-        let front = &level.sectors[line.front_sector.index()];
+        let front_id = line.front_sector;
+        let front = &level.sectors[front_id.index()];
         let back_opt = line.back_sector.map(|id| &level.sectors[id.index()]);
+        let front_floor = self.sector_floor_height(level, front_id);
+        let front_ceiling = self.sector_ceiling_height(level, front_id);
+        let back_heights = line.back_sector.map(|id| {
+            (
+                self.sector_floor_height(level, id),
+                self.sector_ceiling_height(level, id),
+            )
+        });
         let v1 = level.vertices[line.v1.index()];
 
         // mark segment visible for automap (renderer-local bitmask is in UI).
@@ -2104,8 +2170,8 @@ impl Renderer {
         }
         self.rw_scale = rw_scale;
 
-        self.worldtop = front.ceiling_height.wrapping_sub(self.viewz);
-        self.worldbottom = front.floor_height.wrapping_sub(self.viewz);
+        self.worldtop = front_ceiling.wrapping_sub(self.viewz);
+        self.worldbottom = front_floor.wrapping_sub(self.viewz);
         self.toptexture = 0;
         self.bottomtexture = 0;
         self.midtexture = 0;
@@ -2115,32 +2181,33 @@ impl Renderer {
         self.markceiling = false;
 
         if let Some(back) = back_opt {
-            if front.floor_height > back.floor_height {
+            let (back_floor, back_ceiling) = back_heights.unwrap_or((front_floor, front_ceiling));
+            if front_floor > back_floor {
                 ds.silhouette = SIL_BOTTOM;
-                ds.bsilheight = front.floor_height;
-            } else if back.floor_height > self.viewz {
+                ds.bsilheight = front_floor;
+            } else if back_floor > self.viewz {
                 ds.silhouette = SIL_BOTTOM;
                 ds.bsilheight = i32::MAX;
             }
-            if front.ceiling_height < back.ceiling_height {
+            if front_ceiling < back_ceiling {
                 ds.silhouette |= SIL_TOP;
-                ds.tsilheight = front.ceiling_height;
-            } else if back.ceiling_height < self.viewz {
+                ds.tsilheight = front_ceiling;
+            } else if back_ceiling < self.viewz {
                 ds.silhouette |= SIL_TOP;
                 ds.tsilheight = i32::MIN;
             }
-            if back.ceiling_height <= front.floor_height {
+            if back_ceiling <= front_floor {
                 ds.spr_bottom_clip = ClipValues::NegOne;
                 ds.bsilheight = i32::MAX;
                 ds.silhouette |= SIL_BOTTOM;
             }
-            if back.floor_height >= front.ceiling_height {
+            if back_floor >= front_ceiling {
                 ds.spr_top_clip = ClipValues::ScreenHeight;
                 ds.tsilheight = i32::MIN;
                 ds.silhouette |= SIL_TOP;
             }
-            self.worldhigh = back.ceiling_height.wrapping_sub(self.viewz);
-            self.worldlow = back.floor_height.wrapping_sub(self.viewz);
+            self.worldhigh = back_ceiling.wrapping_sub(self.viewz);
+            self.worldlow = back_floor.wrapping_sub(self.viewz);
             if front.ceiling_pic == self.sky_flat && back.ceiling_pic == self.sky_flat {
                 self.worldtop = self.worldhigh;
             }
@@ -2150,9 +2217,7 @@ impl Renderer {
             self.markceiling = self.worldhigh != self.worldtop
                 || back.ceiling_pic != front.ceiling_pic
                 || back.light_level != front.light_level;
-            if back.ceiling_height <= front.floor_height
-                || back.floor_height >= front.ceiling_height
-            {
+            if back_ceiling <= front_floor || back_floor >= front_ceiling {
                 self.markceiling = true;
                 self.markfloor = true;
             }
@@ -2164,9 +2229,7 @@ impl Renderer {
                 if linedef.flags & crate::level::ML_DONTPEGTOP != 0 {
                     self.rw_toptexturemid = self.worldtop;
                 } else {
-                    let vtop = back
-                        .ceiling_height
-                        .wrapping_add(self.texture_height[side.top_texture]);
+                    let vtop = back_ceiling.wrapping_add(self.texture_height[side.top_texture]);
                     self.rw_toptexturemid = vtop.wrapping_sub(self.viewz);
                 }
             }
@@ -2197,9 +2260,7 @@ impl Renderer {
             self.markfloor = true;
             self.markceiling = true;
             if linedef.flags & crate::level::ML_DONTPEGBOTTOM != 0 {
-                let vtop = front
-                    .floor_height
-                    .wrapping_add(self.texture_height[side.mid_texture]);
+                let vtop = front_floor.wrapping_add(self.texture_height[side.mid_texture]);
                 self.rw_midtexturemid = vtop.wrapping_sub(self.viewz);
             } else {
                 self.rw_midtexturemid = self.worldtop;
@@ -2252,10 +2313,10 @@ impl Renderer {
                 });
             }
         }
-        if front.floor_height >= self.viewz {
+        if front_floor >= self.viewz {
             self.markfloor = false;
         }
-        if front.ceiling_height <= self.viewz && front.ceiling_pic != self.sky_flat {
+        if front_ceiling <= self.viewz && front.ceiling_pic != self.sky_flat {
             self.markceiling = false;
         }
 
@@ -2557,7 +2618,7 @@ impl Renderer {
                 let iscale = self.pspriteiscale_v >> self.detailshift;
                 for x in pl.minx..=pl.maxx {
                     let idx = (x + 1) as usize;
-                    let yl = pl.top.get(idx).copied().unwrap_or(255) as i32;
+                    let yl = pl.top.get(idx).copied().unwrap_or(PLANE_UNSET) as i32;
                     let yh = pl.bottom.get(idx).copied().unwrap_or(0) as i32;
                     if yl <= yh {
                         let angle = (self.viewangle.wrapping_add(self.xtoviewangle[x as usize])
@@ -2605,16 +2666,22 @@ impl Renderer {
             let max_idx = (pl.maxx + 1 + 1) as usize;
             let min_idx = (pl.minx).max(0) as usize;
             if max_idx < pl.top.len() {
-                pl.top[max_idx] = 255;
+                pl.top[max_idx] = PLANE_UNSET;
             }
-            if min_idx > 0 && min_idx - 1 < pl.top.len() {
-                pl.top[min_idx - 1] = 255;
+            // Shifted by +1 to represent the C `top[minx - 1]` boundary
+            // (including the virtual x = -1 column when minx == 0).
+            if min_idx < pl.top.len() {
+                pl.top[min_idx] = PLANE_UNSET;
             }
             let stop = pl.maxx + 1;
             for x in pl.minx..=stop {
-                let t1 = pl.top.get((x - 1 + 1) as usize).copied().unwrap_or(255) as i32;
+                let t1 = pl
+                    .top
+                    .get((x - 1 + 1) as usize)
+                    .copied()
+                    .unwrap_or(PLANE_UNSET) as i32;
                 let b1 = pl.bottom.get((x - 1 + 1) as usize).copied().unwrap_or(0) as i32;
-                let t2 = pl.top.get((x + 1) as usize).copied().unwrap_or(255) as i32;
+                let t2 = pl.top.get((x + 1) as usize).copied().unwrap_or(PLANE_UNSET) as i32;
                 let b2 = pl.bottom.get((x + 1) as usize).copied().unwrap_or(0) as i32;
                 self.make_spans(&flat, &planezlight, x, t1, b1, t2, b2);
             }
@@ -2759,7 +2826,18 @@ impl Renderer {
             lightnum = LIGHTLEVELS as i32 - 1;
         }
         self.spritelights = Some(lightnum as usize);
+        let viewplayer_mo = state
+            .players
+            .get(self.viewplayer)
+            .and_then(|player| player.mo);
         for &thing_id in &sec.thing_list {
+            // The viewing player's own mobj is the camera in normal rendering
+            // (and culled by tz < MINZ). With camera interpolation the view
+            // trails the current tic's mobj position, which could otherwise
+            // project the player's own sprite right in front of the camera.
+            if viewplayer_mo == Some(thing_id) {
+                continue;
+            }
             let thing = &state.mobjs[thing_id.index()];
             if thing.removed {
                 continue;
@@ -2958,11 +3036,17 @@ impl Renderer {
         let line = &level.segs[ds.curline.index()];
         let side = &level.sides[line.side_def.index()];
         let linedef = &level.lines[line.line_def.index()];
-        let front = &level.sectors[line.front_sector.index()];
-        let back = line
-            .back_sector
-            .map(|id| &level.sectors[id.index()])
-            .unwrap_or(front);
+        let front_id = line.front_sector;
+        let front = &level.sectors[front_id.index()];
+        let front_floor = self.sector_floor_height(level, front_id);
+        let front_ceiling = self.sector_ceiling_height(level, front_id);
+        let (back_floor, back_ceiling) = match line.back_sector {
+            Some(back_id) => (
+                self.sector_floor_height(level, back_id),
+                self.sector_ceiling_height(level, back_id),
+            ),
+            None => (front_floor, front_ceiling),
+        };
         let texnum = *self
             .texture_translation
             .get(side.mid_texture)
@@ -2989,10 +3073,10 @@ impl Renderer {
         let clip_top = ds.spr_top_clip.clone();
         let clip_bottom = ds.spr_bottom_clip.clone();
         let mut texturemid = if linedef.flags & crate::level::ML_DONTPEGBOTTOM != 0 {
-            let baseh = front.floor_height.max(back.floor_height);
+            let baseh = front_floor.max(back_floor);
             baseh.wrapping_add(self.texture_height[texnum])
         } else {
-            front.ceiling_height.min(back.ceiling_height)
+            front_ceiling.min(back_ceiling)
         };
         texturemid = texturemid
             .wrapping_sub(self.viewz)
@@ -3258,9 +3342,25 @@ impl Renderer {
         player_index: usize,
         override_pose: Option<ViewPose>,
     ) -> bool {
+        self.render_player_view_with_pose_and_heights(state, player_index, override_pose, None)
+    }
+
+    /// Render a player view with optional presentation-only camera pose and
+    /// interpolated sector floor/ceiling heights (moving doors/lifts/plats).
+    pub fn render_player_view_with_pose_and_heights(
+        &mut self,
+        state: &GameState,
+        player_index: usize,
+        override_pose: Option<ViewPose>,
+        sector_heights: Option<&[SectorHeights]>,
+    ) -> bool {
         let Some(level) = state.level.as_ref() else {
             return false;
         };
+        self.sector_heights.clear();
+        if let Some(heights) = sector_heights {
+            self.sector_heights.extend_from_slice(heights);
+        }
         if self.mapped_lines.len() != level.lines.len() {
             self.mapped_lines = vec![false; level.lines.len()];
         }

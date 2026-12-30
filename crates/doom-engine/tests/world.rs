@@ -652,6 +652,54 @@ fn pistol_fires_and_damages_target() {
 }
 
 #[test]
+fn gameplay_firing_emits_sound_commands_and_mixer_pcm() {
+    use doom_core::sounds::SFX_PISTOL;
+    use doom_engine::player::BT_ATTACK;
+    use doom_engine::sound::{BLOCK_SAMPLES, SoundCommand, SoundMixer};
+
+    let Some(wad) = load_wad() else { return };
+    if !map_labels(&wad).iter().any(|m| m == "E1M1") {
+        return;
+    }
+    let resources = Resources::load(&wad).unwrap();
+    let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+    state.load_level(&wad, "E1M1").unwrap();
+    for _ in 0..20 {
+        state.tick();
+    }
+    let _ = state.sound.take_commands();
+    state.players[0].cmd.buttons = BT_ATTACK;
+
+    let mut mixer = SoundMixer::new();
+    let mut pistol_started = false;
+    for _ in 0..10 {
+        state.tick();
+        for command in state.sound.take_commands() {
+            if let SoundCommand::Start { sfx_id, .. } = &command
+                && *sfx_id == SFX_PISTOL
+            {
+                pistol_started = true;
+            }
+            mixer.apply_command(command);
+        }
+        if pistol_started {
+            break;
+        }
+    }
+    assert!(pistol_started, "firing should emit a pistol SoundCommand");
+    let mut audible = false;
+    for _ in 0..4 {
+        let mut block = [0i16; BLOCK_SAMPLES];
+        mixer.mix_block(&mut block);
+        if block.iter().any(|&sample| sample != 0) {
+            audible = true;
+            break;
+        }
+    }
+    assert!(audible, "pistol SoundCommand should produce nonzero PCM");
+}
+
+#[test]
 fn monster_sees_player_and_attacks() {
     use doom_core::fixed::{FRACUNIT, fixed_mul};
     use doom_core::info::MT_POSSESSED;

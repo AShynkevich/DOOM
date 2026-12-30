@@ -23,6 +23,7 @@ pub mod render;
 pub mod resources;
 pub mod save;
 pub mod sight;
+pub mod sound;
 pub mod spec;
 pub mod timing;
 pub mod ui;

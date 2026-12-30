@@ -9,12 +9,17 @@ use doom_core::info::{
     MF_DROPPED, MF_SHOOTABLE, MF_SOLID, MOBJ_INFO, MT_BFG, MT_BLOOD, MT_BRUISERSHOT, MT_HEADSHOT,
     MT_PLASMA, MT_ROCKET, MT_TELEPORTMAN, MT_TFOG, MT_TROOPSHOT, NUMMOBJTYPES, S_GIBS,
 };
+use doom_core::sounds::{
+    SFX_BDCLS, SFX_BDOPN, SFX_DORCLS, SFX_DOROPN, SFX_ITMBK, SFX_NONE, SFX_OOF, SFX_PSTART,
+    SFX_PSTOP, SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SFX_TELEPT,
+};
 
 use crate::game::{CF_GODMODE, GameMode, GameState};
 use crate::ids::{CeilingId, DoorId, FloorId, LightId, LineId, MobjId, PlatId, SectorId};
 use crate::level::{ML_SECRET, ML_TWOSIDED};
 use crate::maputl::point_on_side;
 use crate::resources::FlatId;
+use crate::sound::SoundOrigin;
 
 // Door types (`vldoor_e`).
 const DOOR_NORMAL: i32 = 0;
@@ -503,6 +508,7 @@ impl GameState {
                 if let Some(pi) = player_idx {
                     self.players[pi].message = Some("You need a key.".into());
                 }
+                self.start_sound(None, SFX_OOF);
                 return false;
             }
         }
@@ -541,6 +547,12 @@ impl GameState {
             VDOORSPEED
         };
         let top_wait = VDOORWAIT;
+        let sound = if special == 117 || special == 118 {
+            SFX_BDOPN
+        } else {
+            SFX_DOROPN
+        };
+        self.start_sound(Some(SoundOrigin::Sector(sector)), sound);
         self.push_door(VerticalDoor {
             sector,
             kind,
@@ -563,6 +575,7 @@ impl GameState {
                 continue;
             }
             let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
+            let ceiling_height = sec.ceiling_height;
             let top = self
                 .lowest_ceiling_surrounding(sector)
                 .wrapping_sub(4 * FRACUNIT);
@@ -583,6 +596,18 @@ impl GameState {
                 top_countdown: 0,
                 removed: false,
             });
+            let origin = Some(SoundOrigin::Sector(sector));
+            match kind {
+                DOOR_BLAZECLOSE => self.start_sound(origin, SFX_BDCLS),
+                DOOR_CLOSE | DOOR_CLOSE30THENOPEN => self.start_sound(origin, SFX_DORCLS),
+                DOOR_BLAZERAISE | DOOR_BLAZEOPEN if top_height != ceiling_height => {
+                    self.start_sound(origin, SFX_BDOPN);
+                }
+                DOOR_NORMAL | DOOR_OPEN if top_height != ceiling_height => {
+                    self.start_sound(origin, SFX_DOROPN);
+                }
+                _ => {}
+            }
             any = true;
         }
         any
@@ -607,8 +632,18 @@ impl GameState {
                 countdown -= 1;
                 if countdown == 0 {
                     match kind {
-                        DOOR_BLAZERAISE | DOOR_NORMAL => direction = -1,
-                        DOOR_CLOSE30THENOPEN => direction = 1,
+                        DOOR_BLAZERAISE => {
+                            direction = -1;
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_BDCLS);
+                        }
+                        DOOR_NORMAL => {
+                            direction = -1;
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_DORCLS);
+                        }
+                        DOOR_CLOSE30THENOPEN => {
+                            direction = 1;
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_DOROPN);
+                        }
                         _ => {}
                     }
                 }
@@ -618,6 +653,7 @@ impl GameState {
                 if countdown == 0 && kind == DOOR_RAISEIN5MINS {
                     direction = 1;
                     kind = DOOR_NORMAL;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_DOROPN);
                 }
             }
             -1 => {
@@ -625,7 +661,11 @@ impl GameState {
                 let res = self.plane_move(sector, speed, floor, false, false, -1);
                 if res == 2 {
                     match kind {
-                        DOOR_BLAZERAISE | DOOR_BLAZECLOSE | DOOR_NORMAL | DOOR_CLOSE => {
+                        DOOR_BLAZERAISE | DOOR_BLAZECLOSE => {
+                            removed = true;
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_BDCLS);
+                        }
+                        DOOR_NORMAL | DOOR_CLOSE => {
                             removed = true;
                         }
                         DOOR_CLOSE30THENOPEN => {
@@ -637,7 +677,10 @@ impl GameState {
                 } else if res == 1 {
                     match kind {
                         DOOR_BLAZECLOSE | DOOR_CLOSE => {}
-                        _ => direction = 1,
+                        _ => {
+                            direction = 1;
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_DOROPN);
+                        }
                     }
                 }
             }
@@ -861,12 +904,16 @@ impl GameState {
         };
         let crush = self.floors[id.index()].crush;
         let result = self.plane_move(sector, speed, dest, crush, true, direction);
-        if result == 1 {
+        if self.leveltime & 7 == 0 {
+            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
+        }
+        if result == 2 {
             if kind == FLOOR_LOWERANDCHANGE || kind == FLOOR_RAISEFLOOR24ANDCHANGE {
                 let s = &mut self.level.as_mut().unwrap().sectors[sector.index()];
                 s.floor_pic = texture;
                 s.special = newspecial;
             }
+            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
             self.floors[id.index()].removed = true;
         }
     }
@@ -888,7 +935,10 @@ impl GameState {
         };
         let crush = self.ceilings[id.index()].crush;
         let result = self.plane_move(sector, speed, dest, crush, false, direction);
-        if result == 1 {
+        if direction != 0 && self.leveltime & 7 == 0 && kind != CEIL_SILENTCRUSHANDRAISE {
+            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
+        }
+        if result == 2 {
             let removed = !matches!(
                 kind,
                 CEIL_CRUSHANDRAISE | CEIL_FASTCRUSHANDRAISE | CEIL_SILENTCRUSHANDRAISE
@@ -896,6 +946,9 @@ impl GameState {
             if removed {
                 self.ceilings[id.index()].removed = true;
             } else {
+                if kind == CEIL_SILENTCRUSHANDRAISE {
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
+                }
                 let c = &mut self.ceilings[id.index()];
                 c.direction = -c.direction;
                 let (bottom, top) = (c.bottom_height, c.top_height);
@@ -920,12 +973,19 @@ impl GameState {
         match status {
             UP => {
                 let res = self.plane_move(sector, speed, high, crush, true, 1);
+                if matches!(kind, PLAT_RAISEANDCHANGE | PLAT_RAISETONEARESTANDCHANGE)
+                    && self.leveltime & 7 == 0
+                {
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
+                }
                 if res == 1 && !crush {
                     count = wait;
                     status = DOWN;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
                 } else if res == 2 {
                     count = wait;
                     status = WAITING;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
                     if matches!(
                         kind,
                         PLAT_BLAZEDWUS
@@ -942,6 +1002,7 @@ impl GameState {
                 if res == 2 {
                     count = wait;
                     status = WAITING;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
                 }
             }
             WAITING => {
@@ -949,6 +1010,7 @@ impl GameState {
                 if count == 0 {
                     let fh = self.level.as_ref().unwrap().sectors[sector.index()].floor_height;
                     status = if fh == low { UP } else { DOWN };
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
                 }
             }
             _ => {}
@@ -1311,6 +1373,14 @@ impl GameState {
                 tag: tag as i32,
                 removed: false,
             });
+            let sound = match kind {
+                PLAT_RAISETONEARESTANDCHANGE | PLAT_RAISEANDCHANGE => SFX_STNMOV,
+                PLAT_DOWNWAITUPSTAY | PLAT_BLAZEDWUS | PLAT_PERPETUALRAISE => SFX_PSTART,
+                _ => SFX_NONE,
+            };
+            if sound != SFX_NONE {
+                self.start_sound(Some(SoundOrigin::Sector(sector)), sound);
+            }
             any = true;
         }
         any
@@ -1365,6 +1435,13 @@ impl GameState {
                 Err(_) => return,
             }
         };
+        let line_special = self.level.as_ref().unwrap().lines[line_id.index()].special;
+        let front_sector = self.level.as_ref().unwrap().lines[line_id.index()].front_sector;
+        let sound = if line_special == 11 {
+            SFX_SWTCHX
+        } else {
+            SFX_SWTCHN
+        };
         let (top, mid, bot) = {
             let s = &self.level.as_ref().unwrap().sides[side_idx];
             (s.top_texture, s.mid_texture, s.bottom_texture)
@@ -1411,6 +1488,7 @@ impl GameState {
                     timer: 35,
                 });
             }
+            self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
             return;
         }
     }
@@ -1578,7 +1656,11 @@ impl GameState {
                 self.ev_light_turn_on(line_id, 35);
                 self.change_switch_texture(line_id, true);
             }
-            11 | 51 | 52 | 124 => {
+            11 | 51 => {
+                self.change_switch_texture(line_id, false);
+                self.line_special_exit(special);
+            }
+            52 | 124 => {
                 self.line_special_exit(special);
             }
             17 => {}
@@ -1926,11 +2008,15 @@ impl GameState {
             m.momz = 0;
             m.z
         };
-        let _ = self.spawn_mobj(ox, oy, oz, MT_TFOG);
+        if let Ok(fog) = self.spawn_mobj(ox, oy, oz, MT_TFOG) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+        }
         let fine = (ta >> doom_core::tables::ANGLETOFINESHIFT) as usize;
         let dx = fixed_mul(20 * FRACUNIT, crate::maputl::fine_angle_cos(fine));
         let dy = fixed_mul(20 * FRACUNIT, crate::maputl::fine_angle_sin(fine));
-        let _ = self.spawn_mobj(tx.wrapping_add(dx), ty.wrapping_add(dy), tz, MT_TFOG);
+        if let Ok(fog) = self.spawn_mobj(tx.wrapping_add(dx), ty.wrapping_add(dy), tz, MT_TFOG) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+        }
         if let Some(pi) = self.mobjs[thing.index()].player {
             let vh = self.players[pi].view_height;
             self.players[pi].view_z = tz.wrapping_add(vh);
@@ -1987,25 +2073,30 @@ impl GameState {
 
     /// `P_UpdateSpecials` (buttons; height movement is in thinkers).
     pub fn update_specials(&mut self) {
+        let mut sounds = Vec::new();
         for button in &mut self.buttons {
             if button.timer <= 0 {
                 continue;
             }
             button.timer -= 1;
             if button.timer == 0 {
-                let side_idx = match usize::try_from(
-                    self.level.as_ref().unwrap().lines[button.line.index()].side_num[0],
-                ) {
+                let line = &self.level.as_ref().unwrap().lines[button.line.index()];
+                let side_idx = match usize::try_from(line.side_num[0]) {
                     Ok(i) => i,
                     Err(_) => continue,
                 };
+                let front_sector = line.front_sector;
                 let side = &mut self.level.as_mut().unwrap().sides[side_idx];
                 match button.where_ {
                     0 => side.top_texture = button.btexture,
                     1 => side.mid_texture = button.btexture,
                     _ => side.bottom_texture = button.btexture,
                 }
+                sounds.push(front_sector);
             }
+        }
+        for front_sector in sounds {
+            self.start_sound(front_sector.map(SoundOrigin::Sector), SFX_SWTCHN);
         }
         self.buttons.retain(|b| b.timer > 0);
     }
@@ -2034,6 +2125,7 @@ impl GameState {
             if let Ok(mo) = self.spawn_mobj(x, y, z, idx) {
                 let turns = i32::from(thing.angle) / 45;
                 self.mobjs[mo.index()].angle = doom_core::angle::ANG45.wrapping_mul(turns as u32);
+                self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_ITMBK);
             }
         }
         self.ique_tail = (self.ique_tail + 1) & (crate::game::ITEM_QUEUE_SIZE - 1);

@@ -15,7 +15,8 @@ use doom_engine::demo::{DEMOMARKER, demo_lump_or_file, parse_demo_header};
 use doom_engine::game::{GameMode, GameState, PlayerState, Skill, TicCmd};
 use doom_engine::gfx::{Framebuffer, parse_playpal};
 use doom_engine::render::{
-    AspectPolicy, RenderTarget, Renderer, ViewPose, ViewSettings, interpolate_view_pose,
+    AspectPolicy, RenderTarget, Renderer, SectorHeights, ViewPose, ViewSettings,
+    interpolate_sector_heights, interpolate_view_pose,
 };
 use doom_engine::resources::Resources;
 use doom_engine::ui::{GameScreen, UiAction, UiKey, UiState};
@@ -169,6 +170,8 @@ pub struct DoomSession {
     interpolation_alpha: u32,
     prev_pose: Option<ViewPose>,
     curr_pose: Option<ViewPose>,
+    prev_sector_heights: Vec<SectorHeights>,
+    curr_sector_heights: Vec<SectorHeights>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -248,9 +251,19 @@ impl DoomSession {
             interpolation_alpha: 0,
             prev_pose: None,
             curr_pose: None,
+            prev_sector_heights: Vec::new(),
+            curr_sector_heights: Vec::new(),
         };
         session.ui.sync_from_state(&session.state);
         session.reset_interpolation_poses();
+        let _ = session
+            .state
+            .sound
+            .set_sfx_volume(settings.sfx_volume.clamp(0, 15));
+        let _ = session
+            .state
+            .sound
+            .set_music_volume(settings.music_volume.clamp(0, 15));
 
         if let Some(demo_name) = settings.play_demo {
             session.start_demo(&demo_name, true)?;
@@ -318,6 +331,18 @@ impl DoomSession {
             && !self.state.paused
     }
 
+    /// Mirror UI/config sound settings into the engine sound system.
+    pub fn sync_sound_volumes(&mut self) {
+        let sfx = self.ui.sfx_volume.clamp(0, 15);
+        if self.state.sound.sfx_volume != sfx {
+            let _ = self.state.sound.set_sfx_volume(sfx);
+        }
+        let music = self.ui.music_volume.clamp(0, 15);
+        if self.state.sound.music_volume != music {
+            let _ = self.state.sound.set_music_volume(music);
+        }
+    }
+
     /// Enable/disable presentation-only camera interpolation.
     pub fn set_interpolation(&mut self, enabled: bool) {
         self.interpolation_enabled = enabled;
@@ -341,10 +366,30 @@ impl DoomSession {
         })
     }
 
+    fn capture_sector_heights(&self) -> Vec<SectorHeights> {
+        self.state
+            .level
+            .as_ref()
+            .map(|level| {
+                level
+                    .sectors
+                    .iter()
+                    .map(|sector| SectorHeights {
+                        floor: sector.floor_height,
+                        ceiling: sector.ceiling_height,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn reset_interpolation_poses(&mut self) {
         let pose = self.capture_view_pose();
         self.prev_pose = pose;
         self.curr_pose = pose;
+        let heights = self.capture_sector_heights();
+        self.prev_sector_heights = heights.clone();
+        self.curr_sector_heights = heights;
     }
 
     /// Advance the simulation/UI by `ticks` fixed 35 Hz tics.
@@ -358,6 +403,7 @@ impl DoomSession {
     }
 
     fn tick_once(&mut self) {
+        self.sync_sound_volumes();
         self.process_pending_keys();
         self.apply_pending_actions();
         if self.ui.screen == GameScreen::Level && self.state.level.is_some() {
@@ -370,6 +416,7 @@ impl DoomSession {
                     self.apply_pending_actions();
                 } else {
                     let before_pose = self.capture_view_pose();
+                    let before_sector_heights = self.capture_sector_heights();
                     let cmd = self.build_ticcmd();
                     self.state.players[0].cmd = cmd;
                     self.state.tick();
@@ -377,6 +424,8 @@ impl DoomSession {
                     if !reloaded {
                         self.prev_pose = before_pose;
                         self.curr_pose = self.capture_view_pose();
+                        self.prev_sector_heights = before_sector_heights;
+                        self.curr_sector_heights = self.capture_sector_heights();
                     }
                     self.ui.tick(&mut self.state);
                     self.apply_pending_actions();
@@ -396,6 +445,10 @@ impl DoomSession {
             self.mouse_accum_y = 0;
             self.ui.tick(&mut self.state);
             self.apply_pending_actions();
+        }
+        self.sync_sound_volumes();
+        for sfx in self.ui.take_sounds() {
+            self.state.start_sound(None, sfx);
         }
         self.ui
             .set_automap_mapped(self.renderer.mapped_lines.clone());
@@ -855,10 +908,18 @@ impl DoomSession {
             } else {
                 None
             };
-            self.renderer.render_player_view_with_pose(
+            let interpolated_sector_heights = interpolated_pose.map(|_| {
+                interpolate_sector_heights(
+                    &self.prev_sector_heights,
+                    &self.curr_sector_heights,
+                    self.interpolation_alpha,
+                )
+            });
+            self.renderer.render_player_view_with_pose_and_heights(
                 &self.state,
                 self.state.console_player,
                 interpolated_pose,
+                interpolated_sector_heights.as_deref(),
             );
             if self.renderer.screenblocks != 11 {
                 self.fill_view_border();
@@ -1149,6 +1210,7 @@ pub struct DoomApp {
     captured: bool,
     last_fullscreen: bool,
     saved: bool,
+    audio: Option<crate::audio::AudioHandle>,
 }
 
 impl DoomApp {
@@ -1176,7 +1238,12 @@ impl DoomApp {
             captured: false,
             last_fullscreen: fullscreen,
             saved: false,
+            audio: None,
         }
+    }
+
+    pub fn set_audio(&mut self, audio: Option<crate::audio::AudioHandle>) {
+        self.audio = audio;
     }
 
     pub fn save_config(&mut self, fullscreen: bool) {
@@ -1220,6 +1287,7 @@ impl DoomApp {
             nomonsters: self.session.runtime_flags.nomonsters,
             fast: self.session.runtime_flags.fast,
             respawn: self.session.runtime_flags.respawn,
+            audio: self.audio.is_some(),
         };
         runtime.max_fps = self.pacer.max_fps();
         apply_settings_to_config(&runtime, &mut cfg);
@@ -1235,6 +1303,14 @@ impl DoomApp {
         if step.tics > 0 {
             self.session.tick_tics(step.tics);
             self.frame_dirty = true;
+        }
+        self.session.sync_sound_volumes();
+        let commands = self.session.state.sound.take_commands();
+        if let Some(audio) = &mut self.audio {
+            audio.send_commands(commands);
+            if let Some(err) = audio.take_error() {
+                eprintln!("DOOM: audio stream error: {err}");
+            }
         }
         self.session
             .set_interpolation_alpha(step.interpolation_alpha);
@@ -1362,7 +1438,13 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         drop(wads);
         return run_timedemo(&wad_path, &cli.pwads, demo_name);
     }
-    let session = DoomSession::from_runtime(wads, game_mode, &settings)?;
+    let mut session = DoomSession::from_runtime(wads, game_mode, &settings)?;
+    if let Some(channels) = config
+        .extra("snd_channels")
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        session.state.sound.set_num_channels(channels.clamp(1, 8));
+    }
     let (win_w, win_h) = initial_window_size(settings.width, settings.height);
     let mut app = DoomApp::new(
         session,
@@ -1373,6 +1455,12 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         settings.interpolate,
         settings.fullscreen,
     );
+    if settings.audio {
+        match crate::audio::AudioHandle::open() {
+            Ok(audio) => app.set_audio(Some(audio)),
+            Err(err) => eprintln!("DOOM: audio unavailable ({err}); continuing without sound"),
+        }
+    }
     let options = WindowOptions {
         width: win_w,
         height: win_h,
@@ -1943,6 +2031,45 @@ mod tests {
         interp.render_frame();
         assert_eq!(plain.state.trace_hash(), interp.state.trace_hash());
         assert_eq!(plain.state.rng.prnd_index(), interp.state.rng.prnd_index());
+    }
+
+    #[test]
+    fn optional_sector_height_interpolation_changes_only_presentation() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        let Some(map) = first_map(&wads) else {
+            return;
+        };
+        let mut interp = map_session(&wads, mode, &map, RenderTarget::classic(), 11);
+        interp.set_interpolation(true);
+        let trace_before = interp.state.trace_hash();
+        let rnd_before = interp.state.rng.rnd_index();
+
+        interp.set_interpolation_alpha(1_000_000);
+        interp.render_frame();
+        let end_hash = interp.frame.region_hash(0, 0, 320, 200);
+
+        // Model a previous tic whose ceilings were 16 units lower.
+        let mut prev = interp.curr_sector_heights.clone();
+        for (i, heights) in prev.iter_mut().enumerate() {
+            let current = &interp.curr_sector_heights[i];
+            if current.ceiling > current.floor + 16 * doom_core::fixed::FRACUNIT {
+                heights.ceiling = heights
+                    .ceiling
+                    .wrapping_sub(16 * doom_core::fixed::FRACUNIT);
+            }
+        }
+        interp.prev_sector_heights = prev;
+        interp.set_interpolation_alpha(500_000);
+        interp.render_frame();
+        let mid_hash = interp.frame.region_hash(0, 0, 320, 200);
+        assert_ne!(
+            mid_hash, end_hash,
+            "sector-height interpolation did not affect presentation"
+        );
+        assert_eq!(interp.state.trace_hash(), trace_before);
+        assert_eq!(interp.state.rng.rnd_index(), rnd_before);
     }
 
     #[test]

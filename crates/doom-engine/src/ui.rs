@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use doom_core::angle::angle_to_fine_index;
 use doom_core::fixed::{FRACUNIT, Fixed, fixed_mul};
+use doom_core::sounds::{SFX_PISTOL, SFX_PSTOP, SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SfxId};
 use doom_core::wad::WadDirectory;
 
 use crate::game::{AM_NOAMMO, CF_GODMODE, GameMode, GameState, MAXPLAYERS, NUMAMMO, Player, Skill};
@@ -2338,6 +2339,7 @@ pub struct UiState {
     message_tics: i32,
     dialog: Option<UiDialog>,
     pending_action: UiAction,
+    pending_sounds: Vec<SfxId>,
     last_on: [usize; 10],
     title_demo_requested: bool,
     level_exit_handled: bool,
@@ -2388,6 +2390,7 @@ impl UiState {
             message_tics: 0,
             dialog: None,
             pending_action: UiAction::None,
+            pending_sounds: Vec::new(),
             last_on,
             title_demo_requested: false,
             level_exit_handled: false,
@@ -2562,6 +2565,15 @@ impl UiState {
         std::mem::replace(&mut self.pending_action, UiAction::None)
     }
 
+    /// Drain UI sound effects (played at NULL origin by the game session).
+    pub fn take_sounds(&mut self) -> Vec<SfxId> {
+        std::mem::take(&mut self.pending_sounds)
+    }
+
+    fn queue_sound(&mut self, id: SfxId) {
+        self.pending_sounds.push(id);
+    }
+
     pub fn set_screenblocks(&mut self, blocks: i32) -> UiAction {
         let blocks = blocks.clamp(3, 11);
         if blocks == self.screenblocks {
@@ -2649,31 +2661,36 @@ impl UiState {
             return UiAction::None;
         }
         match key {
-            UiKey::Char(c) if c.eq_ignore_ascii_case(&b'y') => match dialog.action {
-                DialogAction::Quit => {
-                    self.menu = MenuState::None;
-                    UiAction::Quit
-                }
-                DialogAction::StartSkill { skill, episode } => {
-                    self.menu = MenuState::None;
-                    self.skill = skill;
-                    self.episode = episode.max(1);
-                    self.map = 1;
-                    UiAction::StartGame {
-                        skill,
-                        episode: self.episode,
-                        map: 1,
+            UiKey::Char(c) if c.eq_ignore_ascii_case(&b'y') => {
+                self.queue_sound(SFX_SWTCHX);
+                match dialog.action {
+                    DialogAction::Quit => {
+                        self.menu = MenuState::None;
+                        UiAction::Quit
+                    }
+                    DialogAction::StartSkill { skill, episode } => {
+                        self.menu = MenuState::None;
+                        self.skill = skill;
+                        self.episode = episode.max(1);
+                        self.map = 1;
+                        UiAction::StartGame {
+                            skill,
+                            episode: self.episode,
+                            map: 1,
+                        }
                     }
                 }
-            },
+            }
             UiKey::Char(c) if c.eq_ignore_ascii_case(&b'n') => {
                 self.menu = dialog.prev_menu;
                 self.item_on = dialog.prev_item;
+                self.queue_sound(SFX_SWTCHX);
                 UiAction::None
             }
             UiKey::Escape => {
                 self.menu = dialog.prev_menu;
                 self.item_on = dialog.prev_item;
+                self.queue_sound(SFX_SWTCHX);
                 UiAction::None
             }
             _ => {
@@ -2691,6 +2708,7 @@ impl UiState {
             return;
         }
         let mut item = self.item_on.min(count - 1);
+        let before = item;
         for _ in 0..count {
             if delta < 0 {
                 item = if item == 0 { count - 1 } else { item - 1 };
@@ -2702,6 +2720,9 @@ impl UiState {
             }
         }
         self.item_on = item;
+        if item != before {
+            self.queue_sound(SFX_PSTOP);
+        }
     }
 
     fn adjust_item(&mut self, choice: i32) -> UiAction {
@@ -2885,7 +2906,12 @@ impl UiState {
                 if self.screen == GameScreen::Finale {
                     return self.advance_finale();
                 }
-                return self.handle_escape();
+                let opened = self.menu == MenuState::None;
+                let action = self.handle_escape();
+                if opened {
+                    self.queue_sound(SFX_SWTCHN);
+                }
+                return action;
             }
             UiKey::F1 => {
                 let target = if self.game_mode == GameMode::Retail {
@@ -2894,15 +2920,21 @@ impl UiState {
                     MenuState::ReadThis
                 };
                 self.setup_menu(target);
+                self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
             UiKey::F4 => {
                 self.setup_menu(MenuState::Sound);
+                self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
-            UiKey::F5 => return self.toggle_detail(),
+            UiKey::F5 => {
+                self.queue_sound(SFX_SWTCHN);
+                return self.toggle_detail();
+            }
             UiKey::F8 => {
                 self.toggle_messages();
+                self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
             UiKey::F10 => {
@@ -2911,6 +2943,7 @@ impl UiState {
                     DialogAction::Quit,
                     true,
                 );
+                self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
             UiKey::Minus | UiKey::Equals => {
@@ -2927,6 +2960,7 @@ impl UiState {
                     let next = (self.screenblocks + delta).clamp(3, 11);
                     if next != self.screenblocks {
                         self.screenblocks = next;
+                        self.queue_sound(SFX_STNMOV);
                         return UiAction::SetScreenBlocks(next);
                     }
                 }
@@ -2945,6 +2979,7 @@ impl UiState {
             GameScreen::Title | GameScreen::DemoScreen => {
                 // Any unhandled key on the title/demo page opens the menu.
                 self.open_main_menu();
+                self.queue_sound(SFX_SWTCHN);
                 UiAction::None
             }
             GameScreen::Intermission => {
@@ -3001,6 +3036,7 @@ impl UiState {
         match key {
             UiKey::Escape => {
                 self.close_menu();
+                self.queue_sound(SFX_SWTCHX);
                 UiAction::None
             }
             UiKey::Backspace => {
@@ -3024,6 +3060,7 @@ impl UiState {
                 };
                 if let Some(p) = prev {
                     self.setup_menu(p);
+                    self.queue_sound(SFX_SWTCHN);
                 } else {
                     self.menu = MenuState::None;
                 }
@@ -3043,6 +3080,7 @@ impl UiState {
                     .get(self.item_on)
                     .map_or(-1, |it| it.status);
                 if status == 2 {
+                    self.queue_sound(SFX_STNMOV);
                     self.adjust_item(0)
                 } else {
                     UiAction::None
@@ -3054,6 +3092,7 @@ impl UiState {
                     .get(self.item_on)
                     .map_or(-1, |it| it.status);
                 if status == 2 {
+                    self.queue_sound(SFX_STNMOV);
                     self.adjust_item(1)
                 } else {
                     UiAction::None
@@ -3061,6 +3100,15 @@ impl UiState {
             }
             UiKey::Enter => {
                 self.remember_item();
+                let status = self
+                    .menu_items(self.menu)
+                    .get(self.item_on)
+                    .map_or(-1, |it| it.status);
+                if status == 2 {
+                    self.queue_sound(SFX_STNMOV);
+                } else if status == 1 {
+                    self.queue_sound(SFX_PISTOL);
+                }
                 self.activate_item()
             }
             UiKey::Char(c) => {
@@ -3074,6 +3122,7 @@ impl UiState {
                         let it = items[i];
                         if it.status != -1 && it.alpha != 0 && it.alpha.to_ascii_uppercase() == up {
                             self.item_on = i;
+                            self.queue_sound(SFX_PSTOP);
                             break;
                         }
                     }
@@ -3574,6 +3623,31 @@ mod tests {
         assert_eq!(par_time(1, 1, GameMode::Registered), 30);
         assert_eq!(next_episode_map(1, 9, GameMode::Registered), Some((1, 4)));
         assert_eq!(next_episode_map(1, 3, GameMode::Registered), Some((1, 4)));
+    }
+
+    #[test]
+    fn menu_navigation_and_dialog_queue_expected_sounds() {
+        let mut ui = UiState::new();
+        ui.open_main_menu();
+        ui.handle_key(UiKey::Down);
+        assert!(ui.take_sounds().contains(&SFX_PSTOP));
+        ui.handle_key(UiKey::Right); // not a slider item
+        assert!(ui.take_sounds().is_empty());
+        ui.handle_key(UiKey::Enter); // Options
+        assert!(ui.take_sounds().contains(&SFX_PISTOL));
+        for _ in 0..3 {
+            ui.handle_key(UiKey::Down);
+        }
+        ui.handle_key(UiKey::Right);
+        let sounds = ui.take_sounds();
+        assert!(sounds.contains(&SFX_STNMOV));
+        ui.handle_key(UiKey::Escape);
+        assert!(ui.take_sounds().contains(&SFX_SWTCHX));
+        // F10 dialog confirmation emits a switch sound.
+        ui.handle_key(UiKey::F10);
+        let _ = ui.take_sounds();
+        ui.handle_key(UiKey::Char(b'y'));
+        assert!(ui.take_sounds().contains(&SFX_SWTCHX));
     }
 
     #[test]

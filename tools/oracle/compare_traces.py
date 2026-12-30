@@ -8,10 +8,12 @@ Reads `key=value` tokens from each non-comment line. Reports tic counts,
 per-field mismatch counts and the first mismatching tic, and exits 0 when
 all compared fields match.
 
-Renderer-only fields (`view`, `view_hash`, `frame_hash`) are skipped by
-default when the Rust trace does not contain them yet (M2 gameplay-only
-traces); if Rust emits them they are compared. Pass `--require-renderer`
-to treat missing renderer fields as a mismatch.
+All shared trace fields are compared, including full `hash`, `rnd`,
+`hash_sim`, gameplay fields and renderer fields. Renderer-only fields
+(`view`, `view_hash`, `frame_hash`) are skipped when the Rust trace does not
+contain them yet (legacy gameplay-only traces); if Rust emits them they are
+compared. Pass `--require-renderer` to treat missing renderer fields as a
+mismatch, or `--ignore=field,...` to skip fields explicitly.
 """
 
 import sys
@@ -41,10 +43,7 @@ def main(argv):
     if len(argv) < 3:
         raise SystemExit(__doc__)
     c_path, rust_path = argv[1], argv[2]
-    # `hash` includes rnd; `rnd` is C's M_Random stream driven by status-bar and
-    # sound code that M2 intentionally does not simulate yet (canonical gameplay
-    # parity is checked via hash_sim and the explicit simulation fields).
-    ignore = {"hash", "rnd"}
+    ignore = set()
     renderer_fields = {"view", "view_hash", "frame_hash"}
     require_renderer = False
     for arg in argv[3:]:
@@ -110,20 +109,6 @@ def main(argv):
     clean = [k for k in keys if k not in mismatches]
     if clean:
         print(f"   matching fields: {', '.join(clean)}")
-    if "rnd" in c_keys and "rnd" in r_keys:
-        rnd_diff = sum(
-            1
-            for i in range(min(len(c_rows), len(r_rows)))
-            if c_rows[i].get("rnd") != r_rows[i].get("rnd")
-        )
-        print(f"   rnd (M_Random, informational) mismatch tics: {rnd_diff}")
-    if "hash" in c_keys and "hash" in r_keys:
-        hash_diff = sum(
-            1
-            for i in range(min(len(c_rows), len(r_rows)))
-            if c_rows[i].get("hash") != r_rows[i].get("hash")
-        )
-        print(f"   full trace_hash (includes rnd) mismatch tics: {hash_diff}")
     verdict = (
         len(c_rows) == len(r_rows)
         and not mismatches

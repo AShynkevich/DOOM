@@ -16,6 +16,7 @@ Commands:
   run [demo1 demo2 ...]     Run C oracle demos (default: demo1 demo2 demo3)
   rust-trace [DEMO1 ...]    Emit per-tic Rust traces into tools/oracle/out
   compare [DEMO1 ...]       Compare C vs Rust traces for selected demos
+  audio-golden              Regenerate tests/golden/audio_mixer.pcm from sndserv
   all                       build + run + rust-trace + compare
 EOF
 }
@@ -67,11 +68,19 @@ cmd_compare() {
     return "$rc"
 }
 
+cmd_audio_golden() {
+    mkdir -p "$ROOT/tests/golden"
+    docker run --rm --entrypoint qemu-i386 "$IMAGE" /oracle/build/audio-harness \
+        > "$ROOT/tests/golden/audio_mixer.pcm"
+    echo "Wrote $ROOT/tests/golden/audio_mixer.pcm ($(wc -c < "$ROOT/tests/golden/audio_mixer.pcm" | tr -d ' ') bytes)"
+}
+
 case "${1:-}" in
     build)      shift; cmd_build "$@" ;;
     run)        shift; cmd_run "$@" ;;
     rust-trace) shift; cmd_rust_trace "$@" ;;
     compare)    shift; cmd_compare "$@" ;;
+    audio-golden) shift; cmd_audio_golden "$@" ;;
     all)        shift; cmd_build; cmd_run; cmd_rust_trace; cmd_compare ;;
     -h|--help|"") usage ;;
     *) echo "unknown command: $1" >&2; usage; exit 2 ;;

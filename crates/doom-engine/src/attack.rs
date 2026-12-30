@@ -7,6 +7,7 @@ use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed, fixed_div, fixed_mul};
 use doom_core::info::{
     MF_NOBLOOD, MF_SHADOW, MF_SHOOTABLE, MT_BLOOD, MT_PUFF, S_BLOOD2, S_BLOOD3, S_PUFF3,
 };
+use doom_core::sounds::SFX_NOWAY;
 use doom_core::tables::ANGLETOFINESHIFT;
 
 use crate::game::GameState;
@@ -17,6 +18,7 @@ use crate::maputl::{
     point_on_side, point_to_angle2,
 };
 use crate::movement::{PT_ADDLINES, PT_ADDTHINGS};
+use crate::sound::SoundOrigin;
 
 pub const USERANGE: Fixed = 64 * FRACUNIT;
 pub const MELEERANGE: Fixed = 64 * FRACUNIT;
@@ -330,6 +332,10 @@ impl GameState {
         let th = self
             .spawn_mobj(sx, sy, sz.wrapping_add(4 * 8 * FRACUNIT), mobj_type)
             .ok()?;
+        let see_sound = self.mobjs[th.index()].info().see_sound;
+        if see_sound != 0 {
+            self.start_sound(Some(SoundOrigin::Mobj(th)), see_sound);
+        }
         self.mobjs[th.index()].target = Some(source);
         let (dx, dy, dz, dest_flags) = {
             let d = &self.mobjs[dest.index()];
@@ -374,6 +380,10 @@ impl GameState {
         }
         let z = sz.wrapping_add(4 * 8 * FRACUNIT);
         let th = self.spawn_mobj(sx, sy, z, mobj_type).ok()?;
+        let see_sound = self.mobjs[th.index()].info().see_sound;
+        if see_sound != 0 {
+            self.start_sound(Some(SoundOrigin::Mobj(th)), see_sound);
+        }
         self.mobjs[th.index()].target = Some(source);
         self.mobjs[th.index()].angle = an;
         let speed = doom_core::info::MOBJ_INFO[mobj_type].speed;
@@ -432,6 +442,7 @@ impl GameState {
             if special == 0 {
                 let opening = line_opening(self.level.as_ref().unwrap(), line_id);
                 if opening.open_range <= 0 {
+                    self.start_sound(Some(SoundOrigin::Mobj(mo_id)), SFX_NOWAY);
                     break;
                 }
                 continue;

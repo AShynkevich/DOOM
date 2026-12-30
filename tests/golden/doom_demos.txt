@@ -1,5 +1,5 @@
 # Rust DOOM regression traces generated from testdata/wads/DOOM.WAD (registered).
 # format: lump tics final_trace_hash
-DEMO1 1710 0x4d75ffaf63e05b70
-DEMO2 2347 0xe19598781f4317bb
-DEMO3 3863 0x039a7cbf8c2fcc96
+DEMO1 1710 0x4b3424fda1ec42ae
+DEMO2 2347 0xc1e95937b67991fd
+DEMO3 3863 0x829c1bfc682628d7

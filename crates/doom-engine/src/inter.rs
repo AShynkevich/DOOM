@@ -13,6 +13,7 @@ use doom_core::info::{
     SPR_PINV, SPR_PLAS, SPR_PMAP, SPR_PSTR, SPR_PVIS, SPR_RKEY, SPR_ROCK, SPR_RSKU, SPR_SBOX,
     SPR_SGN2, SPR_SHEL, SPR_SHOT, SPR_SOUL, SPR_STIM, SPR_SUIT, SPR_YKEY, SPR_YSKU,
 };
+use doom_core::sounds::{SFX_GETPOW, SFX_ITEMUP, SFX_WPNUP};
 use doom_core::tables::ANGLETOFINESHIFT;
 
 use crate::game::{
@@ -109,13 +110,18 @@ impl GameState {
             if self.players[player_index].weapon_owned[weapon] {
                 return false;
             }
-            let player = &mut self.players[player_index];
-            player.bonus_count += BONUSADD;
-            player.weapon_owned[weapon] = true;
+            {
+                let player = &mut self.players[player_index];
+                player.bonus_count += BONUSADD;
+                player.weapon_owned[weapon] = true;
+            }
             let clips = if self.deathmatch != 0 { 5 } else { 2 };
             let ammo = WEAPON_INFO[weapon].ammo;
             let _ = self.give_ammo(player_index, ammo, clips);
             self.players[player_index].pending_weapon = weapon;
+            if player_index == self.console_player {
+                self.start_sound(None, SFX_WPNUP);
+            }
             return false;
         }
         let ammo = WEAPON_INFO[weapon].ammo;
@@ -225,6 +231,7 @@ impl GameState {
         }
 
         let message: &'static str;
+        let mut sound = SFX_ITEMUP;
         match sprite {
             SPR_ARM1 => {
                 if !self.give_armor(pi, 1) {
@@ -263,6 +270,7 @@ impl GameState {
                     self.mobjs[mo.index()].health = health;
                 }
                 message = "Supercharge!";
+                sound = SFX_GETPOW;
             }
             SPR_MEGA => {
                 if self.game_mode != GameMode::Commercial {
@@ -275,6 +283,7 @@ impl GameState {
                 }
                 let _ = self.give_armor(pi, 2);
                 message = "MegaSphere!";
+                sound = SFX_GETPOW;
             }
             SPR_BKEY => {
                 if !self.players[pi].cards[IT_BLUECARD] {
@@ -363,6 +372,7 @@ impl GameState {
                     return;
                 }
                 message = "Invulnerability!";
+                sound = SFX_GETPOW;
             }
             SPR_PSTR => {
                 if !self.give_power(pi, PW_STRENGTH) {
@@ -372,30 +382,35 @@ impl GameState {
                     self.players[pi].pending_weapon = WP_FIST;
                 }
                 message = "Berserk!";
+                sound = SFX_GETPOW;
             }
             SPR_PINS => {
                 if !self.give_power(pi, PW_INVISIBILITY) {
                     return;
                 }
                 message = "Partial Invisibility";
+                sound = SFX_GETPOW;
             }
             SPR_SUIT => {
                 if !self.give_power(pi, PW_IRONFEET) {
                     return;
                 }
                 message = "Radiation Shielding Suit";
+                sound = SFX_GETPOW;
             }
             SPR_PMAP => {
                 if !self.give_power(pi, PW_ALLMAP) {
                     return;
                 }
                 message = "Computer Area Map";
+                sound = SFX_GETPOW;
             }
             SPR_PVIS => {
                 if !self.give_power(pi, PW_INFRARED) {
                     return;
                 }
                 message = "Light Amplification Visor";
+                sound = SFX_GETPOW;
             }
             SPR_CLIP => {
                 let num = if special_flags & MF_DROPPED != 0 {
@@ -467,6 +482,7 @@ impl GameState {
                     return;
                 }
                 message = "You got the BFG9000!  Oh, yes.";
+                sound = SFX_WPNUP;
             }
             SPR_MGUN => {
                 let dropped = special_flags & MF_DROPPED != 0;
@@ -474,24 +490,28 @@ impl GameState {
                     return;
                 }
                 message = "You got the chaingun!";
+                sound = SFX_WPNUP;
             }
             SPR_CSAW => {
                 if !self.give_weapon(pi, WP_CHAINSAW, false) {
                     return;
                 }
                 message = "A chainsaw!  Find some meat!";
+                sound = SFX_WPNUP;
             }
             SPR_LAUN => {
                 if !self.give_weapon(pi, WP_MISSILE, false) {
                     return;
                 }
                 message = "You got the rocket launcher!";
+                sound = SFX_WPNUP;
             }
             SPR_PLAS => {
                 if !self.give_weapon(pi, WP_PLASMA, false) {
                     return;
                 }
                 message = "You got the plasma gun!";
+                sound = SFX_WPNUP;
             }
             SPR_SHOT => {
                 let dropped = special_flags & MF_DROPPED != 0;
@@ -499,6 +519,7 @@ impl GameState {
                     return;
                 }
                 message = "You got the shotgun!";
+                sound = SFX_WPNUP;
             }
             SPR_SGN2 => {
                 let dropped = special_flags & MF_DROPPED != 0;
@@ -506,6 +527,7 @@ impl GameState {
                     return;
                 }
                 message = "You got the super shotgun!";
+                sound = SFX_WPNUP;
             }
             _ => return,
         }
@@ -517,6 +539,9 @@ impl GameState {
         self.players[pi].bonus_count += BONUSADD;
         if !message.is_empty() {
             self.players[pi].message = Some(message.to_string());
+        }
+        if pi == self.console_player {
+            self.start_sound(None, sound);
         }
     }
 

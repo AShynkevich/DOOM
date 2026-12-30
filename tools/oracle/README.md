@@ -22,6 +22,7 @@ tools/oracle/
     i_video_headless.c        no-X11 replacement for i_video.c
     i_sound_headless.c        no-sndserver//dev/dsp replacement for i_sound.c
     oracle_trace.c/.h         deterministic per-tic trace hooks + M3 renderer frame hashes/dumps
+  audio_harness.c             deterministic sndserv mixer golden-buffer harness
   patches/oracle.patch        minimal patches applied to the copied C tree in the image
   rust-trace/                 small external helper using existing public Rust engine API
   out/                        generated traces/logs/frame dumps (gitignored)
@@ -54,7 +55,9 @@ From the repository root:
 
 # 4. Compare C vs Rust traces field-by-field
 ./tools/oracle/oracle.sh compare
-# or all steps:
+# 5. Regenerate the M4 sndserv golden mixer PCM fixture
+./tools/oracle/oracle.sh audio-golden
+# or all trace steps:
 ./tools/oracle/oracle.sh all
 ```
 
@@ -162,11 +165,11 @@ Setting `ORACLE_TRACE_DUMP=1` on either side prints initial post-load state
 (`DUMP init ...`) and the full static world (`DUMP sector/line/side ...`) to
 stderr, which is useful for isolating the first differing field.
 
-`compare_traces.py` checks every shared gameplay field plus `hash_sim`,
-`hash_players`, `hash_mobjs`, and `hash_world`; `hash` and `rnd` are reported
-informationally because C's `M_Random` cursor also advances in status-bar and
-sound code that M2 does not simulate. A `MATCH` verdict requires equal tic
-counts and zero mismatches in all compared gameplay fields.
+`compare_traces.py` checks every shared trace field: gameplay fields,
+`hash_sim`, `hash_players`, `hash_mobjs`, `hash_world`, full `hash`, `rnd`,
+and renderer fields when present. A `MATCH` verdict requires equal tic counts
+and zero mismatches in every compared field. (In M2/M3 `hash`/`rnd` were
+informational; M4 models the status-bar and sound `M_Random` stream.)
 
 ### Renderer-only fields (M3)
 
@@ -210,7 +213,7 @@ gameplay trace field or `hash_sim` on DEMO1–3. It does not run `ST_Drawer`,
 The Rust trace helper now emits the same `view`/`view_hash`/`frame_hash`
 fields from the Rust software renderer, so `compare_traces.py` compares all
 three on every tic (use `--require-renderer` in CI/scripts to fail if a helper
-omits them). `hash`/`rnd` remain informational as above.
+omits them). Full `hash` and `rnd` are compared by default too.
 
 ### Frame dumps for visual inspection
 
@@ -248,21 +251,49 @@ Sample 320x200 default-view hashes (`view=320x200+0+0`,
 Sample raw/PPM dumps for these tics currently live in `tools/oracle/out/`
 (gitignored; regenerate with the command above).
 
+## M4 audio mixer golden buffers
+
+`audio_harness.c` is compiled into the Docker image as `/oracle/build/audio-harness`
+and executed with `qemu-i386`. It includes `sndserv/soundsrv.c` directly
+(renaming its `main`) and calls the original `initdata()`, `addsfx()` and
+`mix()` with a deterministic synthetic padded sound bank, so no WAD or audio
+device is needed. The harness emits 12 blocks of raw little-endian interleaved
+stereo signed-16-bit PCM (11,025 Hz, 512 frames/block = 24,576 bytes) covering
+overlapping channels, pan/volume/pitch extremes, duplicate `sfx_pistol`
+replacement, oldest-channel preemption, decay/padding and later slot reuse.
+
+Regenerate and check:
+
+```sh
+./tools/oracle/oracle.sh audio-golden
+shasum -a 256 tests/golden/audio_mixer.pcm
+# expected: 570ece2d3978831dec26ca5831325b672e523c1ebd79b74f2a05454ed7626cde
+```
+
+`crates/doom-engine/src/sound.rs` (`mixer_matches_sndserv_golden_buffers`)
+replays the same command schedule and synthetic clip data through the Rust
+`SoundMixer` and asserts byte-identical PCM against `tests/golden/audio_mixer.pcm`.
+The fixture contains only derived PCM generated from synthetic data (no WAD or
+DS lump bytes). `audio-golden` is a separate command from `all` because the
+mixer is independent of the demo trace pipeline.
+
 ## Results (DOOM.WAD registered, 2026-12-30)
 
 C oracle playback succeeds headlessly for all three demos and
 `./tools/oracle/oracle.sh compare` reports **MATCH** for DEMO1–DEMO3:
 
-| Demo | Map | Tics (C/Rust) | Final `hash_sim` (C = Rust) | C final `hash` | Rust golden `hash` |
-|---|---|---:|---|---|---|
-| DEMO1 | E1M5 | 1710 / 1710 | `0xb551c72e54736cb6` | `0x4b3424fda1ec42ae` | `0x4d75ffaf63e05b70` |
-| DEMO2 | E2M2 | 2347 / 2347 | `0x481ac49574103425` | `0xc1e95937b67991fd` | `0xe19598781f4317bb` |
-| DEMO3 | E3M5 | 3863 / 3863 | `0xb6a99b8c285a1680` | `0x829c1bfc682628d7` | `0x039a7cbf8c2fcc96` |
+| Demo | Map | Tics (C/Rust) | Final `hash_sim` (C = Rust) | Final `hash` (C = Rust, golden) | Final `rnd` |
+|---|---|---:|---|---|---:|
+| DEMO1 | E1M5 | 1710 / 1710 | `0xb551c72e54736cb6` | `0x4b3424fda1ec42ae` | 206 |
+| DEMO2 | E2M2 | 2347 / 2347 | `0x481ac49574103425` | `0xc1e95937b67991fd` | 18 |
+| DEMO3 | E3M5 | 3863 / 3863 | `0xb6a99b8c285a1680` | `0x829c1bfc682628d7` | 37 |
 
 Every compared gameplay field matches on every tic, including player
 state/position/angle/health/armor/ammo/weapons/powers, both psprites
 (state + tics), all mobjs, active count, spawn-order hash, player/hash/mobj/
-world component hashes, and canonical `hash_sim`.
+world component hashes, canonical `hash_sim`, full `hash`, and the `M_Random`
+cursor `rnd`. Rust's golden hashes in `tests/golden/doom_demos.txt` now equal
+the C final `hash` values above.
 
 **M3 software renderer parity:** `view`, `view_hash`, and `frame_hash` also
 match on all **7,920 frames** (DEMO1 1710 + DEMO2 2347 + DEMO3 3863 tics)
@@ -275,12 +306,12 @@ sample tics plus high-res/widescreen framing. The C oracle frame hash covers
 the world renderer only (no HUD/status bar/menu/wipe/automap/palette tinting);
 those UI layers are verified separately in Rust tests/manual smoke tests.
 
-The only informational difference is `rnd` / full `hash`: C advances
-`rndindex` via `M_Random()` in `ST_Ticker` (status-bar face) and
-`S_StartSoundAtVolume` pitch perturbation, while Rust M2 does not model
-status-bar/sound `M_Random` calls. `hash_sim` excludes `rnd_index`, and
-`compare_traces.py` reports `rnd`/full `hash` separately. Rust's golden hashes
-in `tests/golden/doom_demos.txt` match the Rust trace helper exactly.
+**M4 sound/RNG parity:** Rust now models the status-bar `ST_Ticker` `M_Random`
+call and every gameplay `S_StartSoundAtVolume` pitch perturbation, so `rnd`
+and full `hash` match the C oracle on all 7,920 demo tics. `hash_sim` remains
+the gameplay-only component hash; Rust golden hashes in
+`tests/golden/doom_demos.txt` match the Rust trace helper and C full `hash`
+exactly.
 
 Parity bugs found and fixed while cross-checking against the C oracle:
 
@@ -319,9 +350,10 @@ trace output matches the golden demo playback path.
   default oracle view is `screenblocks=11` fullscreen (`320x200+0+0`);
   `ORACLE_SCREENBLOCKS=10` renders the `320x168+0+0` world viewport without
   its status-bar strip.
-- C `M_Random` (`rndindex`) is not modeled by Rust M2; full `hash` includes it.
-  Use `hash_sim` and the gameplay fields for canonical simulation parity until
-  status-bar/sound/audio systems land (M4).
+- M4 models the status-bar and sound `M_Random` streams for demo parity and
+  plays sound effects through in-process cpal; Linux Doom's music backend is a
+  dummy state/no-output stub as in the C reference, and intermission/finale/
+  wipe UI sound/RNG parity outside the demo play path remains M5 polish.
 - Exotic AI actions outside DEMO1–3 coverage (BossBrain/spawn cubes, some
   Vile interactions) are simplified; core DEMO1–3 behavior is verified exact.
   Tracked for the M5/M7 parity passes.

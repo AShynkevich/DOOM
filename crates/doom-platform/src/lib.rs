@@ -8,12 +8,16 @@
 //! frame pacer ([`pacing`]), palette-indexed presentation ([`presenter`]), and
 //! the winit/softbuffer window loop ([`window`]).
 
+pub mod audio;
 pub mod input;
 pub mod pacing;
 pub mod paths;
 pub mod presenter;
 pub mod window;
 
+pub use audio::{
+    AudioError, AudioInfo, AudioOptions, AudioOutput, AudioSource, SilentSource, open_audio,
+};
 pub use input::{PlatformEvent, scale_mouse_delta};
 pub use pacing::{FramePacer, FrameStep, MAX_RENDER_FPS, TICRATE};
 pub use paths::{

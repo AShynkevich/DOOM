@@ -54,6 +54,7 @@ pub struct CliArgs {
     pub nomonsters: bool,
     pub fast: bool,
     pub respawn: bool,
+    pub nosound: bool,
     pub legacy_scale: Option<u32>,
 }
 
@@ -81,6 +82,8 @@ pub struct RuntimeSettings {
     pub nomonsters: bool,
     pub fast: bool,
     pub respawn: bool,
+    /// Whether interactive audio output should be opened (false for -nosound).
+    pub audio: bool,
 }
 
 pub const MIN_RENDER_WIDTH: usize = 64;
@@ -455,6 +458,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 "nomonsters" => cli.nomonsters = true,
                 "fast" => cli.fast = true,
                 "respawn" => cli.respawn = true,
+                "nosound" | "no-sound" | "nosfx" => cli.nosound = true,
                 "2" | "3" | "4" if inline.is_none() => {
                     let factor = key.parse::<u32>().unwrap_or(1);
                     cli.width = Some(320 * factor);
@@ -551,6 +555,7 @@ pub fn resolve_settings(
         nomonsters: cli.nomonsters,
         fast: cli.fast,
         respawn: cli.respawn,
+        audio: !cli.nosound,
     })
 }
 
@@ -757,6 +762,21 @@ mod tests {
         assert_eq!(cli.skill, Some(Skill::Medium));
         assert_eq!((cli.width, cli.height), (Some(800), Some(600)));
         assert!(cli.nomonsters);
+    }
+
+    #[test]
+    fn nosound_flag_disables_audio_only() {
+        let cli = parse_args(&args(&["-nosound", "-warp", "E1M1"])).unwrap();
+        assert!(cli.nosound);
+        let settings = resolve_settings(&cli, &Config::default(), GameMode::Registered).unwrap();
+        assert!(!settings.audio);
+        assert_eq!(settings.start_map.as_deref(), Some("E1M1"));
+        let cli = parse_args(&args(&["-warp", "E1M1"])).unwrap();
+        assert!(
+            resolve_settings(&cli, &Config::default(), GameMode::Registered)
+                .unwrap()
+                .audio
+        );
     }
 
     #[test]

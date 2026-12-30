@@ -5,7 +5,11 @@
 use doom_core::angle::FINEMASK;
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed, fixed_mul};
 use doom_core::info::{
-    Action, MF_JUSTATTACKED, S_CHAIN1, S_NULL, S_PLAY, S_PLAY_ATK1, S_PLAY_ATK2, STATES,
+    Action, MF_JUSTATTACKED, S_CHAIN1, S_NULL, S_PLAY, S_PLAY_ATK1, S_PLAY_ATK2, S_SAW, STATES,
+};
+use doom_core::sounds::{
+    SFX_BFG, SFX_DBCLS, SFX_DBLOAD, SFX_DBOPN, SFX_DSHTGN, SFX_PISTOL, SFX_PUNCH, SFX_SAWFUL,
+    SFX_SAWHIT, SFX_SAWIDL, SFX_SAWUP, SFX_SHOTGN,
 };
 use doom_core::tables::FINEANGLES;
 
@@ -19,6 +23,7 @@ use crate::ids::MobjId;
 use crate::items::WEAPON_INFO;
 use crate::maputl::{fine_angle_cos, fine_angle_sin, point_to_angle2};
 use crate::player::BT_ATTACK;
+use crate::sound::SoundOrigin;
 
 const LOWERSPEED: i32 = FRACUNIT * 6;
 const RAISESPEED: i32 = FRACUNIT * 6;
@@ -45,6 +50,11 @@ impl GameState {
             self.players[player_index].pending_weapon = self.players[player_index].ready_weapon;
         }
         let weapon = self.players[player_index].pending_weapon;
+        if weapon == WP_CHAINSAW
+            && let Some(mo) = self.players[player_index].mo
+        {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SAWUP);
+        }
         let new_state = WEAPON_INFO[weapon].up_state;
         self.players[player_index].pending_weapon = WP_NOCHANGE;
         self.players[player_index].psprites[0].sy = WEAPONBOTTOM;
@@ -202,11 +212,14 @@ impl GameState {
             Action::FirePistol => self.action_fire_pistol(pi),
             Action::FireShotgun => self.action_fire_shotgun(pi),
             Action::FireShotgun2 => self.action_fire_shotgun2(pi),
+            Action::OpenShotgun2 => self.action_open_shotgun2(pi),
+            Action::LoadShotgun2 => self.action_load_shotgun2(pi),
+            Action::CloseShotgun2 => self.action_close_shotgun2(pi),
             Action::FireCGun => self.action_fire_cgun(pi, psp_index),
             Action::FireMissile => self.action_fire_missile(pi),
             Action::FirePlasma => self.action_fire_plasma(pi),
+            Action::BFGsound => self.action_bfg_sound(pi),
             Action::FireBFG => self.action_fire_bfg(pi),
-            Action::CloseShotgun2 => self.action_re_fire(pi),
             _ => {}
         }
     }
@@ -218,6 +231,11 @@ impl GameState {
         let mo_state = self.mobjs[mo.index()].state;
         if mo_state == S_PLAY_ATK1 || mo_state == S_PLAY_ATK2 {
             let _ = self.set_mobj_state(mo, S_PLAY);
+        }
+        if self.players[pi].ready_weapon == WP_CHAINSAW
+            && self.players[pi].psprites[0].state == Some(S_SAW)
+        {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SAWIDL);
         }
         if self.players[pi].pending_weapon != WP_NOCHANGE || self.players[pi].health == 0 {
             let ready = self.players[pi].ready_weapon;
@@ -335,6 +353,7 @@ impl GameState {
         let slope = self.aim_line_attack(mo, angle, MELEERANGE);
         self.line_attack(mo, angle, MELEERANGE, slope, damage);
         if let Some(target_id) = self.line_target {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_PUNCH);
             let target = &self.mobjs[target_id.index()];
             let (tx, ty) = (target.x, target.y);
             let source = &self.mobjs[mo.index()];
@@ -354,8 +373,10 @@ impl GameState {
         let slope = self.aim_line_attack(mo, angle, MELEERANGE + 1);
         self.line_attack(mo, angle, MELEERANGE + 1, slope, damage);
         let Some(target_id) = self.line_target else {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SAWFUL);
             return;
         };
+        self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SAWHIT);
         let (tx, ty) = {
             let t = &self.mobjs[target_id.index()];
             (t.x, t.y)
@@ -386,6 +407,7 @@ impl GameState {
         let Some(mo) = self.players[pi].mo else {
             return;
         };
+        self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_PISTOL);
         let _ = self.set_mobj_state(mo, S_PLAY_ATK2);
         let weapon = self.players[pi].ready_weapon;
         let ammo = WEAPON_INFO[weapon].ammo;
@@ -403,6 +425,7 @@ impl GameState {
         let Some(mo) = self.players[pi].mo else {
             return;
         };
+        self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SHOTGN);
         let _ = self.set_mobj_state(mo, S_PLAY_ATK2);
         let weapon = self.players[pi].ready_weapon;
         let ammo = WEAPON_INFO[weapon].ammo;
@@ -421,6 +444,7 @@ impl GameState {
         let Some(mo) = self.players[pi].mo else {
             return;
         };
+        self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_DSHTGN);
         let _ = self.set_mobj_state(mo, S_PLAY_ATK2);
         let weapon = self.players[pi].ready_weapon;
         let ammo = WEAPON_INFO[weapon].ammo;
@@ -447,6 +471,7 @@ impl GameState {
         let Some(mo) = self.players[pi].mo else {
             return;
         };
+        self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_PISTOL);
         let weapon = self.players[pi].ready_weapon;
         let ammo = WEAPON_INFO[weapon].ammo;
         if ammo >= NUMAMMO || self.players[pi].ammo[ammo] == 0 {
@@ -501,5 +526,30 @@ impl GameState {
             self.players[pi].ammo[ammo] -= BFGCELLS;
         }
         let _ = self.spawn_player_missile(mo, doom_core::info::MT_BFG);
+    }
+
+    fn action_bfg_sound(&mut self, pi: usize) {
+        if let Some(mo) = self.players[pi].mo {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_BFG);
+        }
+    }
+
+    fn action_open_shotgun2(&mut self, pi: usize) {
+        if let Some(mo) = self.players[pi].mo {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_DBOPN);
+        }
+    }
+
+    fn action_load_shotgun2(&mut self, pi: usize) {
+        if let Some(mo) = self.players[pi].mo {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_DBLOAD);
+        }
+    }
+
+    fn action_close_shotgun2(&mut self, pi: usize) {
+        if let Some(mo) = self.players[pi].mo {
+            self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_DBCLS);
+        }
+        self.action_re_fire(pi);
     }
 }

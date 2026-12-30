@@ -32,3 +32,12 @@ done
 "$CC" $CFLAGS "${objs[@]}" -static -lm -o doom-oracle
 
 echo "Built $(pwd)/doom-oracle"
+
+# Deterministic sndserv mixer golden-buffer harness (synthetic SFX data).
+"$CC" $CFLAGS -I"$ORACLE_ROOT/sndserv" \
+    "$ORACLE_ROOT/audio_harness.c" \
+    "$ORACLE_ROOT/sndserv/sounds.c" \
+    "$ORACLE_ROOT/sndserv/wadread.c" \
+    -static -lm -o "$ORACLE_ROOT/build/audio-harness"
+
+echo "Built $(pwd)/audio-harness"

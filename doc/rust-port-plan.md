@@ -1,6 +1,6 @@
 # Rust Port Plan
 
-Status: active implementation (M0–M3 complete; M4 next). Target: a Rust
+Status: active implementation (M0–M4 complete; M5 next). Target: a Rust
 implementation of Linux Doom 1.10 with gameplay, rendering, demo, and WAD
 behavior compatible with the original C release, plus a modern cross-platform
 layer for Linux, macOS, and Windows and smooth presentation on displays up to
@@ -17,11 +17,11 @@ sessions know the real state without re-reading the whole Rust tree.
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M0 — Oracle and fixtures | Complete | `testdata/wads/` asset convention, Rust integration/golden tests, and Docker C-oracle harness (`tools/oracle/`: static 32-bit i386 build + qemu-user, headless video/sound stubs, per-tic traces, Rust compare helper). `./tools/oracle/oracle.sh all` reports `MATCH` for DEMO1–3 on all compared gameplay fields and canonical `hash_sim` (C `rnd`/full `hash` is informational because status/sound `M_Random` is modeled in M4). Details in `tools/oracle/README.md`. |
+| M0 — Oracle and fixtures | Complete | `testdata/wads/` asset convention, Rust integration/golden tests, and Docker C-oracle harness (`tools/oracle/`: static 32-bit i386 build + qemu-user, headless video/sound stubs, per-tic traces, Rust compare helper, and M4 `audio_harness.c` for sndserv mixer golden PCM). `./tools/oracle/oracle.sh all` reports `MATCH` for DEMO1–3 on every trace field, including `rnd` and full `hash` (M4). Details in `tools/oracle/README.md`. |
 | M1 — Workspace and pure foundations | Complete | Workspace, fixed-point/BAM tables, RNG, WAD/map parsing, generated `info`/`sounds` tables, argv/bbox, timing accumulator; 58 workspace tests passing. |
-| M2 — Headless simulation parity | Complete | Resources, world/BSP, spawning, mobjs/thinkers, collision/movement, player, pickups/damage, psprites/weapons, hitscan/missiles, sight/noise/core enemy AI, specials (`p_spec`), save/load (`RDOOMSV1`), demo playback (`DEMO1`–`DEMO3`) verified tic-for-tic against the C oracle on every compared gameplay field and `hash_sim`; Rust golden hashes in `tests/golden/doom_demos.txt` updated, BFG spray/exit hooks. Exotic boss/vile/brain actions and minor p_spec edge cases outside DEMO1–3 coverage remain tracked for M5/M7 parity passes. |
-| M3 — Software renderer/window | Complete | Index-8 software renderer (`gfx.rs`/`render.rs`: BSP, walls/masked midtextures, flats, sky, sprites/fuzz/translation/colormaps, psprites) matches the C oracle on `view`, `view_hash`, and `frame_hash` for all 7,920 DEMO1–3 tics at 320x200 baseline; configurable high-res (800x600/1024x768/1080p) and widescreen FOV/pillarbox framing with logical 320x200 UI compositing (status bar anchored bottom/centered in widescreen, tiled border for reduced views, melt wipes spanning target). UI layer (`ui.rs`: font, title/menus, HUD/status bar, messages, automap, wipe, intermission/finale). Platform layer (`doom-platform`: winit 0.30 window/input, softbuffer nearest-neighbor presentation/HiDPI, 35 Hz/up-to-120 Hz pacer, monitor-refresh cap, per-OS config/save/WAD paths). Playable `doom` app (`crates/doom/src/{app,cli}.rs`: title/demo loop, menu new game, warp/skill, mouse/keys, optional camera interpolation, `-res/-width/-height/-aspect/-fullscreen/-fit/-screenblocks/-config/-file/-playdemo/-timedemo`, `@response`). 60/120 Hz pacing and resolution-aspect simulation-invariance tested. |
-| M4 — Cross-platform audio | Not started | `cpal` mixer/audio backend not started. |
+| M2 — Headless simulation parity | Complete | Resources, world/BSP, spawning, mobjs/thinkers, collision/movement, player, pickups/damage, psprites/weapons, hitscan/missiles, sight/noise/core enemy AI, specials (`p_spec`), save/load (`RDOOMSV1`), demo playback (`DEMO1`–`DEMO3`) verified tic-for-tic against the C oracle on every compared gameplay field and `hash_sim`; Rust golden hashes in `tests/golden/doom_demos.txt` updated again in M4 to the full trace hashes (now including `rnd`), BFG spray/exit hooks. Exotic boss/vile/brain actions and minor p_spec edge cases outside DEMO1–3 coverage remain tracked for M5/M7 parity passes. |
+| M3 — Software renderer/window | Complete | Index-8 software renderer (`gfx.rs`/`render.rs`: BSP, walls/masked midtextures, flats, sky, sprites/fuzz/translation/colormaps, psprites) matches the C oracle on `view`, `view_hash`, and `frame_hash` for all 7,920 DEMO1–3 tics at 320x200 baseline; configurable high-res (800x600/1024x768/1080p) and widescreen FOV/pillarbox framing with logical 320x200 UI compositing (status bar anchored bottom/centered in widescreen, tiled border for reduced views, melt wipes spanning target). UI layer (`ui.rs`: font, title/menus, HUD/status bar, messages, automap, wipe, intermission/finale). Platform layer (`doom-platform`: winit 0.30 window/input, softbuffer nearest-neighbor presentation/HiDPI, 35 Hz/up-to-120 Hz pacer, monitor-refresh cap, per-OS config/save/WAD paths). Playable `doom` app (`crates/doom/src/{app,cli}.rs`: title/demo loop, menu new game, warp/skill, mouse/keys, optional camera + sector-height interpolation, `-res/-width/-height/-aspect/-fullscreen/-fit/-screenblocks/-config/-file/-playdemo/-timedemo`, `@response`). 60/120 Hz pacing and resolution-aspect simulation-invariance tested. |
+| M4 — Cross-platform audio | Complete | `doom-engine::sound`: `SoundBank` (`DS*` lumps, header skip, 512-byte padding with 128, link aliases), exact 8-channel `sndserv` `SoundMixer` (11,025 Hz stereo i16, 512-frame blocks, steptable/volume/pan/pitch/singularity/oldest rules) byte-identical to the C golden PCM, and `SoundSystem` (`s_sound.c` logical channels, priority/origin rules, `S_AdjustSoundParams`, pitch `M_Random`, dummy music state). Gameplay/UI sound call sites wired; `GameState::tick` models `ST_Ticker` `M_Random`, so DEMO1–3 match the C oracle on `rnd` and full `hash` as well as gameplay/renderer fields. `doom-platform::audio`: safe `cpal 0.18` output stream + pure rational resampler/channel mapping; `doom` owns a callback-thread `SoundMixer` fed by a bounded non-blocking command channel, volume sync, `-nosound`, and non-fatal missing-device fallback. Golden fixture `tests/golden/audio_mixer.pcm` regenerated by `./tools/oracle/oracle.sh audio-golden`. |
 | M5 — Full single-player parity | Not started | Remaining CLI/key-binding parity, `-loadgame`, demo recording, `-turbo`, high-res UX polish, and edge-case parity passes. |
 | M6 — Multiplayer | Not started | UDP protocol/port; single-player loop only today. |
 | M7 — Hardening/cutover | Not started | CI matrix, fuzzing, performance, docs, high-res/widescreen cutover checks. |
@@ -361,8 +361,9 @@ monitor does not run the game world faster or alter input/demo timing.
      state each present; on a 120 Hz display the 35 Hz image is shown in
      repeated frames. Use this for golden frame-hash tests and parity runs.
   2. **Optional interpolation** (`interpolate` config/CLI flag): copy small
-     render-only snapshots of the previous and current tic (at minimum view
-     position/angle; later mobj/sector render transforms) and blend by the
+     render-only snapshots of the previous and current tic (view
+     position/angle and per-sector floor/ceiling heights for doors/lifts/
+     floors/ceilings; later mobj render transforms) and blend by the
      accumulator fraction in `[0,1]`. Never mutate simulation state, RNG, or
      save data; disable for parity tests/timedemo so demos stay bit-exact.
 - Fullscreen wipes, menus, status bar, and screen-size multipliers update at
@@ -525,6 +526,10 @@ all 7,920 demo frames; interactive app and high-res/widescreen modes landed).
   pass at 60/120 Hz virtual refresh rates.
 
 ### M4 — Cross-platform audio
+
+Status: complete (see Implementation status table; sndserv mixer golden PCM
+matches byte-for-byte, `cpal` output is non-blocking, and DEMO1–3 match full
+`hash`/`rnd` as well as gameplay/renderer fields).
 
 - Port the `sounds.c` mixer logic and sound-lump loading (`DS*` lumps).
 - Implement in-process `cpal` output on all three OSes; preserve `I_StartSound`

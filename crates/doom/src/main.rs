@@ -16,6 +16,7 @@ use doom_engine::game::{GameMode, GameState, Skill};
 use doom_engine::resources::Resources;
 
 mod app;
+mod audio;
 mod cli;
 mod render_cmd;
 
@@ -516,7 +517,7 @@ pub(crate) fn print_usage() {
         "Usage: doom [interactive] [-iwad <wad>] [-file <pwad>...] [-warp <map>] [-skill 1-5]\n\
          \x20             [-res WxH | -width W -height H | -2|-3|-4] [-aspect widescreen|pillarbox]\n\
          \x20             [-fullscreen] [-fit fit|integer|stretch] [-screenblocks 3-11]\n\
-         \x20             [-playdemo <name>] [-timedemo <name>] [-config <path>] [-maxfps N]\n\
+         \x20             [-playdemo <name>] [-timedemo <name>] [-config <path>] [-maxfps N] [-nosound]\n\
          \x20      doom --wad-info [<wad>] | --validate-maps [<wad>]\n\
          \x20      doom --spawn-preview <map> [<wad>]\n\
          \x20      doom --map-preview <map> [<wad>] [<out.bmp>]\n\

@@ -11,18 +11,21 @@ use doom_core::info::{
     S_VILE_HEAL1,
 };
 use doom_core::sounds::{
-    SFX_BGDTH1, SFX_BGDTH2, SFX_BGSIT1, SFX_BGSIT2, SFX_PODTH1, SFX_PODTH2, SFX_PODTH3, SFX_POSIT1,
-    SFX_POSIT2, SFX_POSIT3,
+    SFX_BAREXP, SFX_BGDTH1, SFX_BGDTH2, SFX_BGSIT1, SFX_BGSIT2, SFX_BOSCUB, SFX_BOSDTH, SFX_BOSPIT,
+    SFX_BOSPN, SFX_BOSSIT, SFX_BSPWLK, SFX_CLAW, SFX_FLAME, SFX_FLAMST, SFX_HOOF, SFX_MANATK,
+    SFX_METAL, SFX_NONE, SFX_PDIEHI, SFX_PISTOL, SFX_PLDETH, SFX_PODTH1, SFX_PODTH2, SFX_PODTH3,
+    SFX_POSIT1, SFX_POSIT2, SFX_POSIT3, SFX_SHOTGN, SFX_SKEPCH, SFX_SKESWG, SFX_SLOP, SFX_VILATK,
 };
 use doom_core::tables::ANGLETOFINESHIFT;
 
 use crate::attack::{MELEERANGE, MISSILERANGE};
-use crate::game::GameState;
+use crate::game::{GameMode, GameState};
 use crate::ids::{MobjId, SectorId};
 use crate::level::{ML_SOUNDBLOCK, ML_TWOSIDED};
 use crate::maputl::{
     aprox_distance, fine_angle_cos, fine_angle_sin, line_opening, point_to_angle2,
 };
+use crate::sound::SoundOrigin;
 
 const DI_EAST: i32 = 0;
 const DI_NORTH: i32 = 2;
@@ -70,10 +73,10 @@ impl GameState {
             Action::HeadAttack => self.action_head_attack(id),
             Action::CyberAttack => self.action_cyber_attack(id),
             Action::BruisAttack => self.action_bruis_attack(id),
-            Action::SkelWhoosh => self.face_target(id),
+            Action::SkelWhoosh => self.action_skel_whoosh(id),
             Action::SkelFist => self.action_skel_fist(id),
             Action::SkelMissile => self.action_skel_missile(id),
-            Action::FatRaise => self.face_target(id),
+            Action::FatRaise => self.action_fat_raise(id),
             Action::FatAttack1 => self.action_fat_attack(id, 1),
             Action::FatAttack2 => self.action_fat_attack(id, 2),
             Action::FatAttack3 => self.action_fat_attack(id, 3),
@@ -83,23 +86,31 @@ impl GameState {
             Action::Tracer => self.action_tracer(id),
             Action::BFGSpray => self.action_bfg_spray(id),
             Action::VileChase => self.action_vile_chase(id),
-            Action::VileStart => self.face_target(id),
+            Action::VileStart => self.action_vile_start(id),
             Action::VileTarget => self.action_vile_target(id),
             Action::VileAttack => self.action_vile_attack(id),
             Action::KeenDie | Action::BossDeath => {
                 self.mobjs[id.index()].flags &= !MF_SOLID;
             }
-            Action::BrainDie => {}
-            Action::StartFire | Action::Fire | Action::FireCrackle => self.action_vile_fire(id),
-            Action::BrainPain
-            | Action::BrainScream
-            | Action::BrainAwake
-            | Action::BrainSpit
-            | Action::SpawnSound
-            | Action::SpawnFly
-            | Action::BrainExplode => {}
+            Action::BrainDie | Action::BrainExplode | Action::SpawnFly => {}
+            Action::StartFire => {
+                self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_FLAMST);
+                self.action_vile_fire(id);
+            }
+            Action::Fire => self.action_vile_fire(id),
+            Action::FireCrackle => {
+                self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_FLAME);
+                self.action_vile_fire(id);
+            }
+            Action::BrainPain => self.start_sound(None, SFX_BOSPN),
+            Action::BrainScream => self.start_sound(None, SFX_BOSDTH),
+            Action::BrainAwake => self.start_sound(None, SFX_BOSSIT),
+            Action::BrainSpit => self.start_sound(None, SFX_BOSPIT),
+            Action::SpawnSound => self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_BOSCUB),
             Action::Scream => self.action_scream(id),
-            Action::XScream | Action::Pain | Action::PlayerScream => {}
+            Action::XScream => self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_SLOP),
+            Action::Pain => self.action_pain(id),
+            Action::PlayerScream => self.action_player_scream(id),
             Action::Fall => {
                 self.mobjs[id.index()].flags &= !MF_SOLID;
             }
@@ -107,7 +118,9 @@ impl GameState {
                 let source = self.mobjs[id.index()].target;
                 self.radius_attack(id, source, 128);
             }
-            Action::Hoof | Action::Metal | Action::BabyMetal => self.action_chase(id),
+            Action::Hoof => self.action_hoof(id),
+            Action::Metal => self.action_metal(id),
+            Action::BabyMetal => self.action_baby_metal(id),
             _ => {}
         }
     }
@@ -477,10 +490,20 @@ impl GameState {
             return;
         }
         let see_sound = self.mobjs[actor.index()].info().see_sound;
-        if see_sound == SFX_POSIT1 || see_sound == SFX_POSIT2 || see_sound == SFX_POSIT3 {
-            let _ = self.rng.p_random() % 3;
-        } else if see_sound == SFX_BGSIT1 || see_sound == SFX_BGSIT2 {
-            let _ = self.rng.p_random() % 2;
+        if see_sound != SFX_NONE {
+            let mut sound = see_sound;
+            if see_sound == SFX_POSIT1 || see_sound == SFX_POSIT2 || see_sound == SFX_POSIT3 {
+                sound = SFX_POSIT1 + (self.rng.p_random() % 3) as usize;
+            } else if see_sound == SFX_BGSIT1 || see_sound == SFX_BGSIT2 {
+                sound = SFX_BGSIT1 + (self.rng.p_random() % 2) as usize;
+            }
+            let mobj_type = self.mobjs[actor.index()].mobj_type;
+            let origin = if mobj_type == MT_SPIDER || mobj_type == MT_CYBORG {
+                None
+            } else {
+                Some(SoundOrigin::Mobj(actor))
+            };
+            self.start_sound(origin, sound);
         }
         let see_state = self.mobjs[actor.index()].info().see_state;
         let _ = self.set_mobj_state(actor, see_state);
@@ -531,12 +554,14 @@ impl GameState {
             }
             return;
         }
-        let (melee_state, missile_state, attack_sound_xxx) = {
+        let (melee_state, missile_state, attack_sound) = {
             let info = self.mobjs[actor.index()].info();
-            (info.melee_state, info.missile_state, info.active_sound)
+            (info.melee_state, info.missile_state, info.attack_sound)
         };
-        let _ = attack_sound_xxx;
         if melee_state != S_NULL && self.check_melee_range(actor) {
+            if attack_sound != 0 {
+                self.start_sound(Some(SoundOrigin::Mobj(actor)), attack_sound);
+            }
             let _ = self.set_mobj_state(actor, melee_state);
             return;
         }
@@ -562,8 +587,8 @@ impl GameState {
             self.new_chase_dir(actor);
         }
         let active_sound = self.mobjs[actor.index()].info().active_sound;
-        if active_sound != 0 {
-            let _ = self.rng.p_random() < 3;
+        if active_sound != 0 && self.rng.p_random() < 3 {
+            self.start_sound(Some(SoundOrigin::Mobj(actor)), active_sound);
         }
     }
 
@@ -601,6 +626,7 @@ impl GameState {
         self.face_target(actor);
         let mut angle = self.mobjs[actor.index()].angle;
         let slope = self.aim_line_attack(actor, angle, MISSILERANGE);
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_PISTOL);
         angle = angle
             .wrapping_add(((self.rng.p_random() - self.rng.p_random()).wrapping_shl(20)) as u32);
         let damage = ((self.rng.p_random() % 5) + 1) * 3;
@@ -611,6 +637,7 @@ impl GameState {
         if self.has_target(actor).is_none() {
             return;
         }
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_SHOTGN);
         self.face_target(actor);
         let bangle = self.mobjs[actor.index()].angle;
         let slope = self.aim_line_attack(actor, bangle, MISSILERANGE);
@@ -627,6 +654,7 @@ impl GameState {
         if self.has_target(actor).is_none() {
             return;
         }
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_SHOTGN);
         self.face_target(actor);
         let bangle = self.mobjs[actor.index()].angle;
         let slope = self.aim_line_attack(actor, bangle, MISSILERANGE);
@@ -666,6 +694,7 @@ impl GameState {
         }
         self.face_target(actor);
         if self.check_melee_range(actor) {
+            self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_CLAW);
             let damage = (self.rng.p_random() % 8 + 1) * 3;
             if let Some(t) = self.has_target(actor) {
                 self.damage_mobj(t, Some(actor), Some(actor), damage);
@@ -722,6 +751,7 @@ impl GameState {
             return;
         }
         if self.check_melee_range(actor) {
+            self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_CLAW);
             let damage = (self.rng.p_random() % 8 + 1) * 10;
             if let Some(t) = self.has_target(actor) {
                 self.damage_mobj(t, Some(actor), Some(actor), damage);
@@ -740,10 +770,24 @@ impl GameState {
         self.face_target(actor);
         if self.check_melee_range(actor) {
             let damage = (self.rng.p_random() % 10 + 1) * 6;
+            self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_SKEPCH);
             if let Some(t) = self.has_target(actor) {
                 self.damage_mobj(t, Some(actor), Some(actor), damage);
             }
         }
+    }
+
+    fn action_skel_whoosh(&mut self, actor: MobjId) {
+        if self.has_target(actor).is_none() {
+            return;
+        }
+        self.face_target(actor);
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_SKESWG);
+    }
+
+    fn action_fat_raise(&mut self, actor: MobjId) {
+        self.face_target(actor);
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_MANATK);
     }
 
     fn action_skel_missile(&mut self, actor: MobjId) {
@@ -824,6 +868,8 @@ impl GameState {
             return;
         };
         self.mobjs[actor.index()].flags |= MF_SKULLFLY;
+        let attack_sound = self.mobjs[actor.index()].info().attack_sound;
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), attack_sound);
         self.face_target(actor);
         let angle = self.mobjs[actor.index()].angle;
         let fine = (angle >> ANGLETOFINESHIFT) as usize;
@@ -1024,6 +1070,7 @@ impl GameState {
                 self.face_target(actor);
                 self.mobjs[actor.index()].target = old_target;
                 let _ = self.set_mobj_state(actor, S_VILE_HEAL1);
+                self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_SLOP);
                 let raise_state = self.mobjs[id.index()].info().raise_state;
                 let spawn_health = self.mobjs[id.index()].info().spawn_health;
                 let flags = self.mobjs[id.index()].info().flags;
@@ -1039,6 +1086,11 @@ impl GameState {
             }
         }
         self.action_chase(actor);
+    }
+
+    fn action_vile_start(&mut self, actor: MobjId) {
+        self.face_target(actor);
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_VILATK);
     }
 
     fn action_vile_fire(&mut self, actor: MobjId) {
@@ -1094,6 +1146,7 @@ impl GameState {
         if !self.check_sight(actor, target) {
             return;
         }
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_BAREXP);
         self.damage_mobj(target, Some(actor), Some(actor), 20);
         let mass = self.mobjs[target.index()].info().mass;
         if mass != 0 {
@@ -1156,12 +1209,61 @@ impl GameState {
     }
 
     fn action_scream(&mut self, actor: MobjId) {
-        let sound = self.mobjs[actor.index()].info().death_sound;
-        if sound == SFX_PODTH1 || sound == SFX_PODTH2 || sound == SFX_PODTH3 {
-            let _ = self.rng.p_random() % 3;
-        } else if sound == SFX_BGDTH1 || sound == SFX_BGDTH2 {
-            let _ = self.rng.p_random() % 2;
+        let (death_sound, mobj_type) = {
+            let mo = &self.mobjs[actor.index()];
+            (mo.info().death_sound, mo.mobj_type)
+        };
+        if death_sound == SFX_NONE {
+            return;
         }
+        let sound = if death_sound == SFX_PODTH1
+            || death_sound == SFX_PODTH2
+            || death_sound == SFX_PODTH3
+        {
+            SFX_PODTH1 + (self.rng.p_random() % 3) as usize
+        } else if death_sound == SFX_BGDTH1 || death_sound == SFX_BGDTH2 {
+            SFX_BGDTH1 + (self.rng.p_random() % 2) as usize
+        } else {
+            death_sound
+        };
+        let origin = if mobj_type == MT_SPIDER || mobj_type == MT_CYBORG {
+            None
+        } else {
+            Some(SoundOrigin::Mobj(actor))
+        };
+        self.start_sound(origin, sound);
+    }
+
+    fn action_pain(&mut self, actor: MobjId) {
+        let sound = self.mobjs[actor.index()].info().pain_sound;
+        if sound != 0 {
+            self.start_sound(Some(SoundOrigin::Mobj(actor)), sound);
+        }
+    }
+
+    fn action_player_scream(&mut self, actor: MobjId) {
+        let sound =
+            if self.game_mode == GameMode::Commercial && self.mobjs[actor.index()].health < -50 {
+                SFX_PDIEHI
+            } else {
+                SFX_PLDETH
+            };
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), sound);
+    }
+
+    fn action_hoof(&mut self, actor: MobjId) {
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_HOOF);
+        self.action_chase(actor);
+    }
+
+    fn action_metal(&mut self, actor: MobjId) {
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_METAL);
+        self.action_chase(actor);
+    }
+
+    fn action_baby_metal(&mut self, actor: MobjId) {
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_BSPWLK);
+        self.action_chase(actor);
     }
 
     fn radius_attack(&mut self, spot: MobjId, source: Option<MobjId>, damage: i32) {
