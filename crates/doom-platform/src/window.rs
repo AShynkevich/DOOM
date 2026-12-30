@@ -15,6 +15,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button};
@@ -144,6 +145,8 @@ impl AppControl {
 
     /// Request closure of the event loop after the current callback returns.
     pub fn exit(&mut self) {
+        self.release_cursor();
+        self.mouse_captured = false;
         self.exit_requested = true;
     }
 
@@ -238,6 +241,7 @@ struct WindowApp<'a, H: AppHandler> {
     active: Option<Active>,
     next_frame: Option<Instant>,
     error: Option<PlatformError>,
+    modifiers: ModifiersState,
 }
 
 impl<H: AppHandler> WindowApp<'_, H> {
@@ -320,8 +324,17 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
             WindowEvent::CloseRequested => {
                 self.emit(PlatformEvent::QuitRequested, event_loop);
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.repeat {
+                    return;
+                }
+                if event.state == ElementState::Pressed
+                    && fullscreen_shortcut(self.modifiers, &event.logical_key)
+                {
+                    self.emit(PlatformEvent::ToggleFullscreen, event_loop);
                     return;
                 }
                 if let Some(code) = map_winit_key(&event.logical_key) {
@@ -529,6 +542,12 @@ pub fn run_window<H: AppHandler>(
     )
 }
 
+/// Modern non-gameplay shortcut: Alt+Enter toggles borderless fullscreen.
+/// F11 remains gamma correction for C parity.
+fn fullscreen_shortcut(modifiers: ModifiersState, key: &Key) -> bool {
+    modifiers.alt_key() && matches!(key, Key::Named(NamedKey::Enter))
+}
+
 /// Run the native window loop with explicit startup options (initial size,
 /// fullscreen, and render-rate cap). Must be called on the main thread.
 pub fn run_window_with_options<H: AppHandler>(
@@ -547,6 +566,7 @@ pub fn run_window_with_options<H: AppHandler>(
         active: None,
         next_frame: None,
         error: None,
+        modifiers: ModifiersState::empty(),
     };
     let loop_result = event_loop
         .run_app(&mut app)
@@ -569,6 +589,22 @@ mod tests {
         assert_eq!(effective_max_fps(60, Some(144_000)), 60);
         assert_eq!(effective_max_fps(120, None), 120);
         assert_eq!(effective_max_fps(0, Some(60_000)), 0);
+    }
+
+    #[test]
+    fn alt_enter_toggles_fullscreen_without_stealing_plain_enter() {
+        assert!(fullscreen_shortcut(
+            ModifiersState::ALT,
+            &Key::Named(NamedKey::Enter)
+        ));
+        assert!(!fullscreen_shortcut(
+            ModifiersState::empty(),
+            &Key::Named(NamedKey::Enter)
+        ));
+        assert!(!fullscreen_shortcut(
+            ModifiersState::ALT,
+            &Key::Named(NamedKey::Escape)
+        ));
     }
 
     #[test]

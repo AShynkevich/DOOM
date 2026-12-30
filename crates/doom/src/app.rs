@@ -10,22 +10,29 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use doom_core::fixed::Fixed;
 use doom_core::wad::WadDirectory;
-use doom_engine::demo::{DEMOMARKER, demo_lump_or_file, parse_demo_header};
+use doom_engine::demo::{
+    DEMOMARKER, DemoHeader, DemoRecorder, RecordStatus, demo_lump_or_file, parse_level_episode_map,
+};
 use doom_engine::game::{GameMode, GameState, PlayerState, Skill, TicCmd};
-use doom_engine::gfx::{Framebuffer, parse_playpal};
+use doom_engine::gfx::{Framebuffer, gamma_palette, parse_playpal};
 use doom_engine::render::{
     AspectPolicy, RenderTarget, Renderer, SectorHeights, ViewPose, ViewSettings,
     interpolate_sector_heights, interpolate_view_pose,
 };
 use doom_engine::resources::Resources;
-use doom_engine::ui::{GameScreen, UiAction, UiKey, UiState};
-use doom_platform::input::{
-    KEY_DOWNARROW, KEY_LEFTARROW, KEY_PAUSE, KEY_RALT, KEY_RCTRL, KEY_RIGHTARROW, KEY_RSHIFT,
-    KEY_SPACE, KEY_UPARROW, PlatformEvent,
+use doom_engine::save::load_save_meta;
+use doom_engine::ui::{
+    GameScreen, MenuState, NUM_SAVE_SLOTS, QUICK_SAVE_SLOT, UiAction, UiKey, UiState,
+    draw_automap_view_with_pose,
 };
+use doom_platform::input::{KEY_PAUSE, PlatformEvent};
+#[cfg(test)]
+use doom_platform::input::{KEY_RIGHTARROW, KEY_UPARROW};
 use doom_platform::{
-    AppControl, AppHandler, Config, FitMode, FramePacer, Presenter, SystemClock, WindowOptions,
+    AppControl, AppHandler, Config, FitMode, FramePacer, InputBindings, Presenter, SystemClock,
+    WindowOptions,
 };
 
 use crate::cli::{
@@ -33,11 +40,8 @@ use crate::cli::{
 };
 
 // Doom movement/turn constants (`g_game.c`).
-const FORWARD_MOVE: [i32; 2] = [0x19, 0x32];
-const SIDE_MOVE: [i32; 2] = [0x18, 0x28];
 const ANGLE_TURN: [i32; 3] = [640, 1280, 320];
 const SLOW_TURNTICS: i32 = 6;
-const MAX_PLMOVE: i32 = 0x32;
 
 /// Button bits (`d_event.h`/`p_pspr.h`).
 const BT_ATTACK: u8 = 1;
@@ -65,6 +69,13 @@ pub struct SessionSettings {
     pub start_map: Option<String>,
     pub play_demo: Option<String>,
     pub wipe: bool,
+    pub bindings: InputBindings,
+    pub turbo_scale: i32,
+    pub usegamma: i32,
+    pub snd_channels: i32,
+    pub record: Option<String>,
+    pub max_demo_bytes: usize,
+    pub save_env: Option<doom_platform::EnvContext>,
 }
 
 impl Default for SessionSettings {
@@ -84,6 +95,13 @@ impl Default for SessionSettings {
             start_map: None,
             play_demo: None,
             wipe: true,
+            bindings: InputBindings::default(),
+            turbo_scale: 100,
+            usegamma: 0,
+            snd_channels: 3,
+            record: None,
+            max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
+            save_env: None,
         }
     }
 }
@@ -105,6 +123,13 @@ impl SessionSettings {
             start_map: settings.start_map.clone(),
             play_demo: settings.play_demo.clone(),
             wipe: true,
+            bindings: settings.key_bindings.clone(),
+            turbo_scale: settings.turbo_scale,
+            usegamma: settings.usegamma,
+            snd_channels: settings.snd_channels,
+            record: settings.record.clone(),
+            max_demo_bytes: settings.max_demo_bytes,
+            save_env: None,
         }
     }
 }
@@ -161,9 +186,26 @@ pub struct DoomSession {
     mouse_accum_y: i32,
     pending_keys: Vec<(u8, bool)>,
     turnheld: i32,
+    bindings: InputBindings,
+    forward_move: [i32; 2],
+    side_move: [i32; 2],
+    max_plmove: i32,
+    dclick_time: i32,
+    dclick_state: i32,
+    dclicks: i32,
+    dclick_time2: i32,
+    dclick_state2: i32,
+    dclicks2: i32,
+    pub usegamma: i32,
+    pub pending_error: Option<String>,
+    recorder: Option<DemoRecorder>,
+    record_name: Option<String>,
+    max_demo_bytes: usize,
+    save_env: Option<doom_platform::EnvContext>,
 
     ui_fb: Framebuffer,
     ui_base: Framebuffer,
+    automap_fb: Framebuffer,
     last_view: (i32, i32),
     next_title_demo: u8,
     interpolation_enabled: bool,
@@ -172,6 +214,8 @@ pub struct DoomSession {
     curr_pose: Option<ViewPose>,
     prev_sector_heights: Vec<SectorHeights>,
     curr_sector_heights: Vec<SectorHeights>,
+    prev_automap_pan: (Fixed, Fixed),
+    curr_automap_pan: (Fixed, Fixed),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -192,6 +236,9 @@ impl DoomSession {
             Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
         let palettes = parse_playpal(&resources.playpal);
         let mut state = GameState::new(resources, base_game_mode, settings.skill);
+        state
+            .sound
+            .set_num_channels(settings.snd_channels.clamp(1, 8) as usize);
         let target = RenderTarget {
             width: settings.target.width.max(64),
             height: settings.target.height.max(48),
@@ -203,6 +250,7 @@ impl DoomSession {
         };
         let renderer = Renderer::new_with_target(&state.resources, view, target);
         let mut ui = UiState::new();
+        ui.set_external_wipe(target.width != LOGICAL_WIDTH || target.height != LOGICAL_HEIGHT);
         ui.screenblocks = view.screenblocks;
         ui.detail_level = view.detail;
         ui.show_messages = settings.show_messages;
@@ -212,6 +260,7 @@ impl DoomSession {
         ui.wipe_enabled = settings.wipe;
         ui.set_game_mode(base_game_mode);
         ui.skill = settings.skill;
+        ui.set_gamma(settings.usegamma.clamp(0, 4));
         let flags = SessionFlags {
             nomonsters: settings.nomonsters,
             fast: settings.fast,
@@ -223,6 +272,10 @@ impl DoomSession {
         state.respawn_monsters = flags.respawn || settings.skill == Skill::Nightmare;
 
         let frame = Framebuffer::new(target.width, target.height);
+        let initial_pan = (ui.automap_view.pan_x, ui.automap_view.pan_y);
+        let turbo = settings.turbo_scale.clamp(10, 400);
+        let forward_move = [0x19 * turbo / 100, 0x32 * turbo / 100];
+        let side_move = [0x18 * turbo / 100, 0x28 * turbo / 100];
         let mut session = Self {
             wads,
             state,
@@ -243,8 +296,25 @@ impl DoomSession {
             mouse_accum_y: 0,
             pending_keys: Vec::new(),
             turnheld: 0,
+            bindings: settings.bindings.clone(),
+            forward_move,
+            side_move,
+            max_plmove: forward_move[1],
+            dclick_time: 0,
+            dclick_state: 0,
+            dclicks: 0,
+            dclick_time2: 0,
+            dclick_state2: 0,
+            dclicks2: 0,
+            usegamma: settings.usegamma.clamp(0, 4),
+            pending_error: None,
+            recorder: None,
+            record_name: None,
+            max_demo_bytes: settings.max_demo_bytes,
+            save_env: settings.save_env.clone(),
             ui_fb: Framebuffer::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
             ui_base: Framebuffer::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
+            automap_fb: Framebuffer::new(1, 1),
             last_view: (view.screenblocks, view.detail),
             next_title_demo: 1,
             interpolation_enabled: false,
@@ -253,6 +323,8 @@ impl DoomSession {
             curr_pose: None,
             prev_sector_heights: Vec::new(),
             curr_sector_heights: Vec::new(),
+            prev_automap_pan: initial_pan,
+            curr_automap_pan: initial_pan,
         };
         session.ui.sync_from_state(&session.state);
         session.reset_interpolation_poses();
@@ -270,6 +342,9 @@ impl DoomSession {
         } else if let Some(map) = settings.start_map {
             let (episode, map_num) = map_label_parts(&map);
             session.start_new_game(settings.skill, episode, map_num, false)?;
+        }
+        if let Some(name) = settings.record {
+            session.start_recording(name)?;
         }
         Ok(session)
     }
@@ -310,12 +385,14 @@ impl DoomSession {
             PlatformEvent::FocusLost | PlatformEvent::QuitRequested => {
                 self.on_input_focus_lost();
             }
+            PlatformEvent::ToggleFullscreen => {}
         }
     }
 
     /// Drop held input and pending edges (focus loss/minimize/suspend).
     pub fn on_input_focus_lost(&mut self) {
         self.keys_down.fill(false);
+        self.ui.clear_held_input();
         self.mouse_buttons.fill(false);
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
@@ -343,6 +420,66 @@ impl DoomSession {
         }
     }
 
+    fn save_slot_env(&self) -> doom_platform::EnvContext {
+        self.save_env
+            .clone()
+            .unwrap_or_else(doom_platform::EnvContext::from_process)
+    }
+
+    pub fn refresh_save_slots(&mut self) {
+        let env = self.save_slot_env();
+        let mut slots: [Option<String>; NUM_SAVE_SLOTS] = std::array::from_fn(|_| None);
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            let path = doom_platform::resolve_load_save_path(slot as u32, &env);
+            if let Ok(data) = std::fs::read(&path)
+                && let Ok(meta) = load_save_meta(&data)
+            {
+                *entry = Some(meta.description);
+            }
+        }
+        let quick_path = doom_platform::resolve_load_save_path(QUICK_SAVE_SLOT as u32, &env);
+        let quick = std::fs::read(&quick_path)
+            .ok()
+            .and_then(|data| load_save_meta(&data).ok())
+            .map(|meta| meta.description);
+        self.ui.set_save_slots(slots);
+        self.ui.set_quick_save_description(quick);
+    }
+
+    pub fn save_game_to_slot(&mut self, slot: usize, description: &str) -> Result<(), String> {
+        if slot > QUICK_SAVE_SLOT {
+            return Err(format!("invalid save slot {slot}"));
+        }
+        let data = self
+            .state
+            .save_to_bytes_with_description(description)
+            .map_err(|e| format!("save failed: {e}"))?;
+        let env = self.save_slot_env();
+        let path = doom_platform::save_slot_path(slot as u32, &env);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create save directory {}: {e}", parent.display())
+            })?;
+        }
+        std::fs::write(&path, &data)
+            .map_err(|e| format!("failed to write save {}: {e}", path.display()))?;
+        self.refresh_save_slots();
+        Ok(())
+    }
+
+    pub fn load_game_from_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot > QUICK_SAVE_SLOT {
+            return Err(format!("invalid save slot {slot}"));
+        }
+        let env = self.save_slot_env();
+        let path = doom_platform::resolve_load_save_path(slot as u32, &env);
+        let data =
+            std::fs::read(&path).map_err(|_| format!("Couldn't read file {}", path.display()))?;
+        self.load_from_save_bytes(&data)
+    }
+
     /// Enable/disable presentation-only camera interpolation.
     pub fn set_interpolation(&mut self, enabled: bool) {
         self.interpolation_enabled = enabled;
@@ -354,8 +491,17 @@ impl DoomSession {
         self.interpolation_alpha = alpha.min(1_000_000);
     }
 
+    fn view_player(&self) -> usize {
+        let display = self.ui.display_player.min(3);
+        if self.state.player_in_game[display] {
+            display
+        } else {
+            self.state.console_player.min(3)
+        }
+    }
+
     fn capture_view_pose(&self) -> Option<ViewPose> {
-        let player = &self.state.players[self.state.console_player.min(3)];
+        let player = &self.state.players[self.view_player()];
         let mo_id = player.mo?;
         let mo = &self.state.mobjs[mo_id.index()];
         Some(ViewPose {
@@ -390,6 +536,31 @@ impl DoomSession {
         let heights = self.capture_sector_heights();
         self.prev_sector_heights = heights.clone();
         self.curr_sector_heights = heights;
+        let pan = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
+        self.prev_automap_pan = pan;
+        self.curr_automap_pan = pan;
+    }
+
+    pub fn start_recording(&mut self, name: String) -> Result<(), String> {
+        let recorder = DemoRecorder::with_max_size(&self.state, self.max_demo_bytes)
+            .map_err(|e| format!("could not start demo recording: {e}"))?;
+        self.record_name = Some(name);
+        self.recorder = Some(recorder);
+        Ok(())
+    }
+
+    fn finish_recording(&mut self) {
+        let Some(recorder) = self.recorder.take() else {
+            return;
+        };
+        let Some(name) = self.record_name.take() else {
+            return;
+        };
+        let filename = format!("{name}.lmp");
+        let data = recorder.finish();
+        let _ = std::fs::write(&filename, &data);
+        self.pending_error = Some(format!("Demo {filename} recorded"));
+        self.quit_requested = true;
     }
 
     /// Advance the simulation/UI by `ticks` fixed 35 Hz tics.
@@ -398,7 +569,11 @@ impl DoomSession {
             if self.quit_requested {
                 break;
             }
+            let pan_before = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
             self.tick_once();
+            let pan_after = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
+            self.prev_automap_pan = pan_before;
+            self.curr_automap_pan = pan_after;
         }
     }
 
@@ -417,7 +592,24 @@ impl DoomSession {
                 } else {
                     let before_pose = self.capture_view_pose();
                     let before_sector_heights = self.capture_sector_heights();
-                    let cmd = self.build_ticcmd();
+                    let mut cmd = self.build_ticcmd();
+                    if self.recorder.is_some() {
+                        if self.keys_down[usize::from(b'q')]
+                            && let Some(rec) = self.recorder.as_mut()
+                        {
+                            rec.request_stop();
+                        }
+                        let status = self
+                            .recorder
+                            .as_mut()
+                            .map(|rec| rec.record_cmd(&mut cmd).1)
+                            .unwrap_or(RecordStatus::Recorded);
+                        if status == RecordStatus::Stopped {
+                            self.finish_recording();
+                            return;
+                        }
+                    }
+                    self.update_turbo_message(&cmd);
                     self.state.players[0].cmd = cmd;
                     self.state.tick();
                     let reloaded = self.after_level_tick();
@@ -431,8 +623,9 @@ impl DoomSession {
                     self.apply_pending_actions();
                 }
             } else {
-                // Menus/pause freeze the world in single-player, but UI timers
-                // and menu animations still advance at tic rate.
+                // Menus/pause freeze P_Ticker in single-player, but the
+                // global tic/status-bar shell still runs.
+                self.tick_global_shell(true);
                 self.mouse_accum_x = 0;
                 self.mouse_accum_y = 0;
                 self.turnheld = 0;
@@ -441,6 +634,7 @@ impl DoomSession {
             }
         } else {
             // Title, intermission, and finale screens advance on tic rate.
+            self.tick_global_shell(false);
             self.mouse_accum_x = 0;
             self.mouse_accum_y = 0;
             self.ui.tick(&mut self.state);
@@ -464,9 +658,17 @@ impl DoomSession {
             self.finish_demo();
             return;
         };
+        let before_pose = self.capture_view_pose();
+        let before_sector_heights = self.capture_sector_heights();
         self.state.players[0].cmd = cmd;
         self.state.tick();
-        self.after_level_tick();
+        let reloaded = self.after_level_tick();
+        if !reloaded && !self.state.level_completed {
+            self.prev_pose = before_pose;
+            self.curr_pose = self.capture_view_pose();
+            self.prev_sector_heights = before_sector_heights;
+            self.curr_sector_heights = self.capture_sector_heights();
+        }
         self.ui.tick(&mut self.state);
         self.apply_pending_actions();
         if self.state.level_completed && self.demo.is_some() {
@@ -489,7 +691,12 @@ impl DoomSession {
         let Some(map_name) = self.state.level.as_ref().map(|level| level.name.clone()) else {
             return;
         };
-        let _ = self.state.load_level(&self.wads, &map_name);
+        if let Err(err) = self.state.reload_level(&self.wads, &map_name) {
+            self.pending_error = Some(format!("failed to reload {map_name}: {err}"));
+            self.quit_requested = true;
+            return;
+        }
+        self.state.paused = false;
         self.ui.set_gamestate(GameScreen::Level);
         self.clear_gameplay_input();
         self.reset_interpolation_poses();
@@ -497,6 +704,7 @@ impl DoomSession {
 
     fn clear_gameplay_input(&mut self) {
         self.keys_down.fill(false);
+        self.ui.clear_held_input();
         self.mouse_buttons.fill(false);
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
@@ -512,24 +720,40 @@ impl DoomSession {
             GameScreen::Intermission | GameScreen::Finale => true,
             GameScreen::Level => {
                 let key = UiKey::from_doom_key(code);
-                match key {
+                if matches!(
+                    key,
                     UiKey::Escape
-                    | UiKey::F1
-                    | UiKey::F4
-                    | UiKey::F5
-                    | UiKey::F8
-                    | UiKey::F10
-                    | UiKey::Tab
-                    | UiKey::Minus
-                    | UiKey::Equals => true,
-                    UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down
-                        if self.ui.automap_active =>
-                    {
-                        true
-                    }
-                    UiKey::Char(c) if self.ui.automap_active && matches!(c, b'g' | b'f') => true,
-                    _ => false,
+                        | UiKey::Enter
+                        | UiKey::F1
+                        | UiKey::F2
+                        | UiKey::F3
+                        | UiKey::F4
+                        | UiKey::F5
+                        | UiKey::F6
+                        | UiKey::F7
+                        | UiKey::F8
+                        | UiKey::F9
+                        | UiKey::F10
+                        | UiKey::F11
+                        | UiKey::F12
+                        | UiKey::Tab
+                        | UiKey::Minus
+                        | UiKey::Equals
+                ) {
+                    return true;
                 }
+                if self.ui.automap_active {
+                    return match key {
+                        UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down => {
+                            !self.ui.automap_view.follow_player
+                        }
+                        UiKey::Char(c) => {
+                            matches!(c.to_ascii_lowercase(), b'g' | b'f' | b'0' | b'm' | b'c')
+                        }
+                        _ => false,
+                    };
+                }
+                false
             }
         }
     }
@@ -539,6 +763,7 @@ impl DoomSession {
         for (code, down) in pending {
             if !down {
                 self.keys_down[usize::from(code)] = false;
+                self.ui.handle_key_release(UiKey::from_doom_key(code));
                 continue;
             }
             if code == KEY_PAUSE {
@@ -547,12 +772,28 @@ impl DoomSession {
                     && self.state.level.is_some()
                 {
                     self.state.paused = !self.state.paused;
+                    if self.state.paused {
+                        self.state.sound.pause_music();
+                    } else {
+                        self.state.sound.resume_music();
+                    }
                 }
                 continue;
             }
             let consumed = self.ui_would_consume_key(code);
             let key = UiKey::from_doom_key(code);
+            if matches!(self.ui.menu, MenuState::Load | MenuState::Save)
+                || matches!(key, UiKey::F2 | UiKey::F3 | UiKey::F6 | UiKey::F9)
+            {
+                self.refresh_save_slots();
+            }
+            let before_menu = self.ui.menu;
             let action = self.ui.handle_key(key);
+            if self.ui.menu != before_menu
+                && matches!(self.ui.menu, MenuState::Load | MenuState::Save)
+            {
+                self.refresh_save_slots();
+            }
             if !consumed
                 && self.ui.screen == GameScreen::Level
                 && self.demo.is_none()
@@ -592,17 +833,19 @@ impl DoomSession {
                 episode,
                 map,
             } => {
-                let next_level = self.ui.screen == GameScreen::Intermission;
-                let result = self.start_new_game(skill, episode, map, next_level);
-                if let Err(err) = result {
-                    eprintln!("DOOM: could not start game: {err}");
-                    self.ui.set_gamestate(GameScreen::Title);
+                // C G_DoNewGame clears CLI -fast/-respawn/-nomonsters flags
+                // when starting from the menu.
+                self.runtime_flags = SessionFlags {
+                    nomonsters: false,
+                    fast: false,
+                    respawn: false,
+                };
+                if let Err(err) = self.start_new_game(skill, episode, map, false) {
+                    self.pending_error = Some(err);
+                    self.quit_requested = true;
                 }
             }
             UiAction::StartDemo(which) => {
-                if self.title_demo_failed && which.is_none() {
-                    return;
-                }
                 let mut started = false;
                 let attempts = if which.is_some() { 1 } else { 3 };
                 for _ in 0..attempts {
@@ -618,21 +861,58 @@ impl DoomSession {
                         continue;
                     };
                     let name = format!("DEMO{n}");
-                    if self.wads.check_num_for_name(&name).is_some()
-                        && self.start_demo(&name, false).is_ok()
-                    {
-                        started = true;
-                        break;
+                    if self.wads.check_num_for_name(&name).is_some() {
+                        match self.start_demo(&name, false) {
+                            Ok(()) => {
+                                started = true;
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!("DOOM: demo {name} failed to start: {err}");
+                            }
+                        }
                     }
                 }
                 if !started {
                     if which.is_none() {
                         self.title_demo_failed = true;
                     }
-                    self.ui.screen = GameScreen::Title;
-                    self.ui.auto_flow = true;
+                    self.restore_title_after_demo();
+                    let next = self.ui.on_demo_finished(&mut self.state);
+                    if next != UiAction::None {
+                        self.apply_ui_action(next);
+                    }
                 }
             }
+            UiAction::SaveGame { slot, description } => {
+                if let Err(err) = self.save_game_to_slot(slot, &description) {
+                    eprintln!("DOOM: {err}");
+                }
+            }
+            UiAction::LoadGame { slot } => {
+                if let Err(err) = self.load_game_from_slot(slot) {
+                    self.pending_error = Some(err);
+                    self.quit_requested = true;
+                }
+            }
+            UiAction::EndGame | UiAction::StartTitle => {
+                self.restore_title_after_demo();
+                self.ui.set_usergame(false);
+            }
+            UiAction::WorldDone {
+                skill,
+                episode,
+                map,
+            } => {
+                if let Err(err) = self.start_new_game(skill, episode, map, true) {
+                    self.pending_error = Some(err);
+                    self.quit_requested = true;
+                }
+            }
+            UiAction::SetGamma(gamma) => {
+                self.usegamma = gamma.clamp(0, 4);
+            }
+            UiAction::SetDisplayPlayer(_) | UiAction::AutomapCheat(_) => {}
         }
     }
 
@@ -705,8 +985,46 @@ impl DoomSession {
         self.ui.set_episode_map(episode, map);
         self.ui.set_gamestate(GameScreen::Level);
         self.ui.auto_flow = true;
+        self.ui.set_usergame(true);
         self.ui
             .set_automap_mapped(self.renderer.mapped_lines.clone());
+        self.sync_view_size();
+        self.reset_interpolation_poses();
+        Ok(())
+    }
+
+    /// Load an in-memory RDOOMSV1/V2 save into this session.
+    pub fn load_from_save_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        let resources = Resources::load(&self.wads)
+            .map_err(|e| format!("failed to load resources for save: {e}"))?;
+        let state =
+            GameState::load_save(&self.wads, resources, data).map_err(|e| format!("{e}"))?;
+        self.state = state;
+        self.demo = None;
+        self.recorder = None;
+        self.record_name = None;
+        self.quit_requested = false;
+        self.pending_error = None;
+        self.clear_gameplay_input();
+        self.state.paused = false;
+        self.ui.set_game_mode(self.state.game_mode);
+        self.ui.skill = self.state.skill;
+        let (episode, map) = self
+            .state
+            .level
+            .as_ref()
+            .and_then(|l| parse_level_episode_map(&l.name))
+            .map(|(e, m)| (e as i32, m as i32))
+            .unwrap_or((1, 1));
+        self.ui.set_episode_map(episode, map);
+        self.ui.display_player = self.state.console_player.min(3);
+        self.ui.set_gamestate(GameScreen::Level);
+        self.ui.auto_flow = true;
+        self.ui.set_usergame(true);
+        self.ui.sync_from_state(&self.state);
+        self.ui
+            .set_automap_mapped(self.renderer.mapped_lines.clone());
+        self.sync_sound_volumes();
         self.sync_view_size();
         self.reset_interpolation_poses();
         Ok(())
@@ -715,30 +1033,51 @@ impl DoomSession {
     /// Start playback of a WAD lump demo (e.g. `DEMO1`) or `.lmp` file.
     pub fn start_demo(&mut self, demo_name: &str, single: bool) -> Result<(), String> {
         let demo = demo_lump_or_file(&self.wads, demo_name)?;
-        let (skill, episode, map, deathmatch, respawn, fast, nomonsters, offset) =
-            parse_demo_header(&demo)?;
-        let e_label = format!("E{episode}M{map}");
-        let (mode, map_name) = if self.wads.check_num_for_name(&e_label).is_some() {
-            let mode = if self.base_game_mode.is_commercial() {
-                GameMode::Registered
-            } else {
-                self.base_game_mode
-            };
-            (mode, e_label)
+        let header = DemoHeader::parse(&demo)?;
+        let active = header
+            .playeringame
+            .iter()
+            .filter(|&&in_game| in_game)
+            .count();
+        if active > 1 || header.playeringame.iter().skip(1).any(|&g| g) {
+            return Err("netdemo/multiplayer demos are not supported until M6".into());
+        }
+        let mode = self.base_game_mode;
+        let mut episode = header.episode;
+        let mut map = header.map;
+        if episode < 1 {
+            episode = 1;
+        }
+        if map < 1 {
+            map = 1;
+        }
+        match mode {
+            GameMode::Retail => episode = episode.min(4),
+            GameMode::Shareware => episode = episode.min(1),
+            _ if !mode.is_commercial() => episode = episode.min(3),
+            _ => {}
+        }
+        if !mode.is_commercial() && map > 9 {
+            map = 9;
+        }
+        let map_name = if mode.is_commercial() {
+            format!("MAP{map:02}")
         } else {
-            (GameMode::Commercial, format!("MAP{:02}", map))
+            format!("E{episode}M{map}")
         };
         if self.wads.check_num_for_name(&map_name).is_none() {
             return Err(format!("demo map {map_name} not found"));
         }
         self.state.game_mode = mode;
-        self.state.skill = skill;
-        self.state.deathmatch = i32::from(deathmatch);
+        self.state.skill = header.skill;
+        self.state.console_player = header.consoleplayer;
+        self.state.player_in_game = header.playeringame;
+        self.state.deathmatch = i32::from(header.deathmatch);
         self.state.netgame = false;
-        self.state.respawn_parm = respawn;
-        self.state.fast_parm = fast;
-        self.state.nomonsters = nomonsters;
-        self.state.respawn_monsters = respawn || skill == Skill::Nightmare;
+        self.state.respawn_parm = header.respawn;
+        self.state.fast_parm = header.fast;
+        self.state.nomonsters = header.nomonsters;
+        self.state.respawn_monsters = header.respawn || header.skill == Skill::Nightmare;
         self.state.level_completed = false;
         self.state.secret_exit = false;
         self.state
@@ -747,15 +1086,16 @@ impl DoomSession {
         self.state.paused = false;
         self.clear_gameplay_input();
         self.ui.set_game_mode(mode);
-        self.ui.skill = skill;
+        self.ui.skill = header.skill;
         self.ui.set_episode_map(episode as i32, map as i32);
         self.ui.set_gamestate(GameScreen::Level);
         self.ui.auto_flow = false;
+        self.ui.set_usergame(false);
         self.ui
             .set_automap_mapped(self.renderer.mapped_lines.clone());
         self.demo = Some(DemoPlayback {
             data: demo,
-            offset,
+            offset: doom_engine::demo::DEMO_HEADER_SIZE,
             single,
         });
         self.quit_requested = false;
@@ -773,6 +1113,8 @@ impl DoomSession {
             return;
         }
         self.restore_title_after_demo();
+        let action = self.ui.on_demo_finished(&mut self.state);
+        self.apply_ui_action(action);
     }
 
     fn restore_title_after_demo(&mut self) {
@@ -792,13 +1134,19 @@ impl DoomSession {
         self.ui.set_episode_map(1, 1);
         self.ui.set_gamestate(GameScreen::Title);
         self.ui.auto_flow = true;
+        self.ui.set_usergame(false);
     }
 
     fn build_ticcmd(&mut self) -> TicCmd {
         let key = |code: u8| self.keys_down[usize::from(code)];
-        let strafe = key(KEY_RALT) || self.mouse_buttons[1];
-        let speed = key(KEY_RSHIFT);
-        let moving_turn = key(KEY_RIGHTARROW) || key(KEY_LEFTARROW);
+        let mouse = |button: i32| -> bool {
+            (0..self.mouse_buttons.len() as i32).contains(&button)
+                && self.mouse_buttons[button as usize]
+        };
+        let b = self.bindings.clone();
+        let strafe = key(b.key_strafe) || (b.use_mouse && mouse(b.mouseb_strafe));
+        let speed = key(b.key_speed);
+        let moving_turn = key(b.key_right) || key(b.key_left);
         if moving_turn {
             self.turnheld = self.turnheld.saturating_add(1);
         } else {
@@ -819,47 +1167,88 @@ impl DoomSession {
         let mut buttons = 0u8;
 
         if strafe {
-            if key(KEY_RIGHTARROW) {
-                side += SIDE_MOVE[move_speed];
+            if key(b.key_right) {
+                side += self.side_move[move_speed];
             }
-            if key(KEY_LEFTARROW) {
-                side -= SIDE_MOVE[move_speed];
+            if key(b.key_left) {
+                side -= self.side_move[move_speed];
             }
         } else {
-            if key(KEY_RIGHTARROW) {
+            if key(b.key_right) {
                 angle_turn -= ANGLE_TURN[tspeed];
             }
-            if key(KEY_LEFTARROW) {
+            if key(b.key_left) {
                 angle_turn += ANGLE_TURN[tspeed];
             }
         }
-        if key(KEY_UPARROW) || key(b'w') {
-            forward += FORWARD_MOVE[move_speed];
+        if key(b.key_up) {
+            forward += self.forward_move[move_speed];
         }
-        if key(KEY_DOWNARROW) || key(b's') {
-            forward -= FORWARD_MOVE[move_speed];
+        if key(b.key_down) {
+            forward -= self.forward_move[move_speed];
         }
-        if key(b',') || key(b'a') {
-            side -= SIDE_MOVE[move_speed];
+        if key(b.key_straferight) {
+            side += self.side_move[move_speed];
         }
-        if key(b'.') || key(b'd') {
-            side += SIDE_MOVE[move_speed];
+        if key(b.key_strafeleft) {
+            side -= self.side_move[move_speed];
         }
-        if key(KEY_RCTRL) || self.mouse_buttons[0] {
+        if key(b.key_fire) || (b.use_mouse && mouse(b.mouseb_fire)) {
             buttons |= BT_ATTACK;
         }
-        if key(KEY_SPACE) {
+        if key(b.key_use) {
             buttons |= BT_USE;
+            self.dclicks = 0;
         }
-        for i in 0..7usize {
+        for i in 0..8usize {
             if key(b'1' + i as u8) {
                 buttons |= BT_CHANGE;
                 buttons |= (i as u8) << BT_WEAPONSHIFT;
                 break;
             }
         }
-        if self.mouse_buttons[2] {
-            forward += FORWARD_MOVE[move_speed];
+        if b.use_mouse && mouse(b.mouseb_forward) {
+            forward += self.forward_move[move_speed];
+        }
+        // Forward mouse double-click -> use (G_BuildTiccmd).
+        let mforward = b.use_mouse && mouse(b.mouseb_forward);
+        if mforward != (self.dclick_state != 0) && self.dclick_time > 1 {
+            self.dclick_state = i32::from(mforward);
+            if mforward {
+                self.dclicks += 1;
+            }
+            if self.dclicks == 2 {
+                buttons |= BT_USE;
+                self.dclicks = 0;
+            } else {
+                self.dclick_time = 0;
+            }
+        } else {
+            self.dclick_time += 1;
+            if self.dclick_time > 20 {
+                self.dclicks = 0;
+                self.dclick_state = 0;
+            }
+        }
+        // Strafe mouse double-click -> use.
+        let bstrafe = b.use_mouse && mouse(b.mouseb_strafe);
+        if bstrafe != (self.dclick_state2 != 0) && self.dclick_time2 > 1 {
+            self.dclick_state2 = i32::from(bstrafe);
+            if bstrafe {
+                self.dclicks2 += 1;
+            }
+            if self.dclicks2 == 2 {
+                buttons |= BT_USE;
+                self.dclicks2 = 0;
+            } else {
+                self.dclick_time2 = 0;
+            }
+        } else {
+            self.dclick_time2 += 1;
+            if self.dclick_time2 > 20 {
+                self.dclicks2 = 0;
+                self.dclick_state2 = 0;
+            }
         }
 
         // Relative mouse deltas accumulated since the last tic.
@@ -872,8 +1261,8 @@ impl DoomSession {
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
 
-        forward = forward.clamp(-MAX_PLMOVE, MAX_PLMOVE);
-        side = side.clamp(-MAX_PLMOVE, MAX_PLMOVE);
+        forward = forward.clamp(-self.max_plmove, self.max_plmove);
+        side = side.clamp(-self.max_plmove, self.max_plmove);
         TicCmd {
             forward_move: forward as i8,
             side_move: side as i8,
@@ -884,30 +1273,57 @@ impl DoomSession {
         }
     }
 
+    fn tick_global_shell(&mut self, level_st_tick: bool) {
+        if level_st_tick && self.state.leveltime > 0 {
+            let _ = self.state.rng.m_random();
+        }
+        self.state.gametic = self.state.gametic.wrapping_add(1);
+        self.state.sound.gametic = self.state.gametic;
+    }
+
+    fn update_turbo_message(&mut self, cmd: &TicCmd) {
+        if cmd.forward_move > 0x32 && (self.state.gametic & 31) == 0 {
+            let pi = ((self.state.gametic >> 5) & 3) as usize;
+            if pi < 4 && self.state.player_in_game[pi] {
+                const NAMES: [&str; 4] = ["Green: ", "Indigo: ", "Brown: ", "Red: "];
+                let cp = self.state.console_player.min(3);
+                self.state.players[cp].message = Some(format!("{} is turbo!", NAMES[pi]));
+            }
+        }
+    }
+
     /// Render the current screen into `self.frame`, compositing UI at the
     /// chosen internal resolution/aspect.
     pub fn render_frame(&mut self) {
         self.sync_view_size();
         self.renderer.screen.clear(0);
+        let high_res = self.target.width != LOGICAL_WIDTH || self.target.height != LOGICAL_HEIGHT;
+        let start_external_wipe = high_res && self.ui.will_start_wipe();
+        let prev_frame_pixels = if start_external_wipe {
+            Some(self.frame.pixels.clone())
+        } else {
+            None
+        };
+
+        let interpolating = self.interpolation_enabled
+            && !self.ui.menu_is_open()
+            && !self.state.paused
+            && self.interpolation_alpha > 0;
+        let interpolated_pose = if interpolating {
+            match (self.prev_pose, self.curr_pose) {
+                (Some(prev), Some(curr)) => {
+                    Some(interpolate_view_pose(prev, curr, self.interpolation_alpha))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let render_world = self.ui.screen == GameScreen::Level
             && self.state.level.is_some()
             && !self.ui.automap_active;
         if render_world {
-            let interpolated_pose = if self.interpolation_enabled
-                && self.demo.is_none()
-                && !self.ui.menu_is_open()
-                && !self.state.paused
-                && self.interpolation_alpha > 0
-            {
-                match (self.prev_pose, self.curr_pose) {
-                    (Some(prev), Some(curr)) => {
-                        Some(interpolate_view_pose(prev, curr, self.interpolation_alpha))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
             let interpolated_sector_heights = interpolated_pose.map(|_| {
                 interpolate_sector_heights(
                     &self.prev_sector_heights,
@@ -915,9 +1331,10 @@ impl DoomSession {
                     self.interpolation_alpha,
                 )
             });
+            let view_player = self.view_player();
             self.renderer.render_player_view_with_pose_and_heights(
                 &self.state,
-                self.state.console_player,
+                view_player,
                 interpolated_pose,
                 interpolated_sector_heights.as_deref(),
             );
@@ -925,15 +1342,22 @@ impl DoomSession {
                 self.fill_view_border();
             }
         }
+        let render_automap = self.ui.screen == GameScreen::Level
+            && self.state.level.is_some()
+            && self.ui.automap_active;
+        if render_automap {
+            self.render_automap_layer(interpolated_pose, interpolating);
+        }
         self.ui
             .set_automap_mapped(self.renderer.mapped_lines.clone());
 
-        if self.target.width == LOGICAL_WIDTH && self.target.height == LOGICAL_HEIGHT {
+        if !high_res {
             // Exact classic path: draw UI straight onto the 320x200 buffer.
-            self.ui.draw(
+            let _ = self.ui.draw_app(
                 &mut self.renderer.screen,
                 &self.state,
                 &self.state.resources,
+                !render_automap,
             );
             self.frame
                 .pixels
@@ -942,27 +1366,98 @@ impl DoomSession {
         }
 
         // High-resolution/widescreen path: render logical UI at 320x200, then
-        // composite it over the true high-resolution world.
+        // composite it over the true high-resolution world/automap.
         downscale_world_to_logical(&self.renderer.screen, &self.renderer, &mut self.ui_fb);
         self.ui_base.pixels.copy_from_slice(&self.ui_fb.pixels);
-        self.ui
-            .draw(&mut self.ui_fb, &self.state, &self.state.resources);
-        let full_ui = self.ui.screen != GameScreen::Level || self.ui.automap_active;
-        let wiping = self.ui.wipe_active();
-        if full_ui || wiping {
+        let wipe_started = self.ui.draw_app(
+            &mut self.ui_fb,
+            &self.state,
+            &self.state.resources,
+            !render_automap,
+        );
+        let full_ui = self.ui.screen != GameScreen::Level;
+        if full_ui {
             self.frame.clear(0);
-            if wiping {
-                // Melt transitions cover the complete target so no old world
-                // strip stays visible outside the 4:3 UI area.
-                scale_logical_full(&self.ui_fb, &mut self.frame);
-            } else {
-                scale_logical_to_rect(&self.ui_fb, &mut self.frame, &self.renderer);
-            }
+            scale_logical_to_rect(&self.ui_fb, &mut self.frame, &self.renderer);
         } else {
             self.frame
                 .pixels
                 .copy_from_slice(&self.renderer.screen.pixels);
             overlay_changed_logical(&self.ui_base, &self.ui_fb, &mut self.frame, &self.renderer);
+        }
+
+        if wipe_started && high_res {
+            let prev = prev_frame_pixels.as_deref().unwrap_or(&self.frame.pixels);
+            self.ui.start_external_wipe(
+                self.target.width,
+                self.target.height,
+                prev,
+                &self.frame.pixels,
+            );
+            self.ui.wipe.blit_to(&mut self.frame);
+        } else if high_res && self.ui.wipe_active() {
+            self.ui.wipe.blit_to(&mut self.frame);
+        }
+    }
+
+    /// Render the automap directly at target resolution (or the viewable
+    /// content rect for pillarbox/letterbox modes), using an interpolated
+    /// follow pose and smoothly interpolated pan offset.
+    fn render_automap_layer(&mut self, pose: Option<ViewPose>, interpolating: bool) {
+        let mut view = self.ui.automap_view.clone();
+        if interpolating && !view.follow_player {
+            view.pan_x = lerp_fixed(
+                self.prev_automap_pan.0,
+                self.curr_automap_pan.0,
+                self.interpolation_alpha,
+            );
+            view.pan_y = lerp_fixed(
+                self.prev_automap_pan.1,
+                self.curr_automap_pan.1,
+                self.interpolation_alpha,
+            );
+        }
+        let mapped = self.renderer.mapped_lines.clone();
+        let (ax, ay, aw, ah) = match self.renderer.aspect_policy {
+            AspectPolicy::Widescreen => (
+                self.renderer.content_x.max(0),
+                self.renderer.content_y.max(0),
+                (self.renderer.content_width + self.renderer.extra_width).max(1),
+                self.renderer.content_height.max(1),
+            ),
+            AspectPolicy::Pillarbox43 => (
+                self.renderer.content_x.max(0),
+                self.renderer.content_y.max(0),
+                self.renderer.content_width.max(1),
+                self.renderer.content_height.max(1),
+            ),
+        };
+        let target_w = self.renderer.screen.width;
+        let target_h = self.renderer.screen.height;
+        let ax = ax as usize;
+        let ay = ay as usize;
+        let aw = (aw as usize).min(target_w.saturating_sub(ax)).max(1);
+        let ah = (ah as usize).min(target_h.saturating_sub(ay)).max(1);
+        if ax == 0 && ay == 0 && aw == target_w && ah == target_h {
+            draw_automap_view_with_pose(
+                &mut self.renderer.screen,
+                &self.state,
+                &mapped,
+                &view,
+                pose,
+            );
+            return;
+        }
+        if self.automap_fb.width != aw || self.automap_fb.height != ah {
+            self.automap_fb = Framebuffer::new(aw, ah);
+        }
+        draw_automap_view_with_pose(&mut self.automap_fb, &self.state, &mapped, &view, pose);
+        self.renderer.screen.clear(0);
+        for row in 0..ah {
+            let src = row * aw;
+            let dst = (ay + row) * target_w + ax;
+            self.renderer.screen.pixels[dst..dst + aw]
+                .copy_from_slice(&self.automap_fb.pixels[src..src + aw]);
         }
     }
 
@@ -1055,10 +1550,12 @@ impl DoomSession {
                 palette_index = 13;
             }
         }
-        self.palettes
+        let palette = self
+            .palettes
             .get(palette_index)
             .copied()
-            .unwrap_or([0u8; 768])
+            .unwrap_or([0u8; 768]);
+        gamma_palette(&palette, self.usegamma)
     }
 }
 
@@ -1072,6 +1569,12 @@ fn map_label_parts(label: &str) -> (i32, i32) {
     } else {
         (1, 1)
     }
+}
+
+fn lerp_fixed(a: Fixed, b: Fixed, alpha: u32) -> Fixed {
+    let alpha = i64::from(alpha.min(1_000_000));
+    let delta = i64::from(b) - i64::from(a);
+    (i64::from(a) + (delta * alpha) / 1_000_000) as Fixed
 }
 
 fn layout_rect(renderer: &Renderer) -> (usize, usize, usize, usize) {
@@ -1139,25 +1642,6 @@ fn scale_logical_to_rect(src: &Framebuffer, dst: &mut Framebuffer, renderer: &Re
     }
 }
 
-/// Stretch a full 320x200 logical frame over the entire target (used only
-/// for transient melt-wipe frames so they cover every presented pixel).
-fn scale_logical_full(src: &Framebuffer, dst: &mut Framebuffer) {
-    let w = dst.width;
-    let h = dst.height;
-    if w == 0 || h == 0 {
-        return;
-    }
-    for ty in 0..h {
-        let sy = (ty * LOGICAL_HEIGHT) / h;
-        let src_row = sy * LOGICAL_WIDTH;
-        let dst_row = ty * w;
-        for tx in 0..w {
-            let sx = (tx * LOGICAL_WIDTH) / w;
-            dst.pixels[dst_row + tx] = src.pixels[src_row + sx];
-        }
-    }
-}
-
 /// Composite only logical pixels that the UI changed relative to the
 /// downscaled world underneath, keeping high-resolution world pixels intact.
 fn overlay_changed_logical(
@@ -1211,6 +1695,7 @@ pub struct DoomApp {
     last_fullscreen: bool,
     saved: bool,
     audio: Option<crate::audio::AudioHandle>,
+    fatal_error: Option<String>,
 }
 
 impl DoomApp {
@@ -1239,6 +1724,7 @@ impl DoomApp {
             last_fullscreen: fullscreen,
             saved: false,
             audio: None,
+            fatal_error: None,
         }
     }
 
@@ -1261,6 +1747,7 @@ impl DoomApp {
         cfg.screen_height = self.session.target.height as u32;
         cfg.fullscreen = fullscreen;
         cfg.fit = self.fit;
+        cfg.usegamma = self.session.usegamma.clamp(0, 4);
         cfg.aspect = match self.session.renderer.aspect_policy {
             AspectPolicy::Widescreen => doom_platform::AspectMode::Widescreen,
             AspectPolicy::Pillarbox43 => doom_platform::AspectMode::Pillarbox43,
@@ -1288,6 +1775,19 @@ impl DoomApp {
             fast: self.session.runtime_flags.fast,
             respawn: self.session.runtime_flags.respawn,
             audio: self.audio.is_some(),
+            loadgame: None,
+            record: None,
+            max_demo_kb: crate::cli::DEFAULT_MAX_DEMO_KB,
+            max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
+            turbo_scale: crate::cli::DEFAULT_TURBO_SCALE,
+            usegamma: cfg.usegamma.clamp(0, 4),
+            key_bindings: cfg.bindings(),
+            mouseb_fire: cfg.mouseb_fire,
+            mouseb_strafe: cfg.mouseb_strafe,
+            mouseb_forward: cfg.mouseb_forward,
+            use_mouse: cfg.use_mouse,
+            snd_channels: cfg.snd_channels.clamp(1, 8),
+            screen_preset: None,
         };
         runtime.max_fps = self.pacer.max_fps();
         apply_settings_to_config(&runtime, &mut cfg);
@@ -1329,9 +1829,13 @@ impl DoomApp {
             &palette,
             self.fit,
         ) {
-            eprintln!("DOOM: presentation error: {err}");
+            self.fatal_error = Some(format!("presentation error: {err}"));
             self.session.quit_requested = true;
         }
+    }
+
+    pub fn take_fatal_error(&mut self) -> Option<String> {
+        self.fatal_error.take()
     }
 }
 
@@ -1339,14 +1843,16 @@ impl AppHandler for DoomApp {
     fn on_event(&mut self, event: PlatformEvent, control: &mut AppControl) {
         match event {
             PlatformEvent::QuitRequested => {
-                self.save_config(control.is_fullscreen());
+                if self.fatal_error.is_none() {
+                    self.save_config(control.is_fullscreen());
+                }
                 control.exit();
             }
             PlatformEvent::FocusLost => {
                 self.session.on_input_focus_lost();
                 self.pacer.on_focus_lost();
             }
-            PlatformEvent::KeyDown(code) if code == doom_platform::input::KEY_F11 => {
+            PlatformEvent::ToggleFullscreen => {
                 control.toggle_fullscreen();
                 self.last_fullscreen = control.is_fullscreen();
             }
@@ -1369,8 +1875,14 @@ impl AppHandler for DoomApp {
             self.captured = want_capture;
         }
         self.last_fullscreen = control.is_fullscreen();
+        if let Some(err) = self.session.pending_error.take() {
+            self.fatal_error = Some(err);
+            self.session.quit_requested = true;
+        }
         if self.session.quit_requested {
-            self.save_config(self.last_fullscreen);
+            if self.fatal_error.is_none() {
+                self.save_config(self.last_fullscreen);
+            }
             control.exit();
         }
     }
@@ -1386,8 +1898,8 @@ pub fn initial_window_size(width: usize, height: usize) -> (u32, u32) {
     if (width == LOGICAL_WIDTH && height == LOGICAL_HEIGHT) || (width == 640 && height == 400) {
         return (800, 600);
     }
-    const MAX_W: usize = 1600;
-    const MAX_H: usize = 1000;
+    const MAX_W: usize = 1920;
+    const MAX_H: usize = 1080;
     let mut w = width.max(1);
     let mut h = height.max(1);
     if w > MAX_W || h > MAX_H {
@@ -1429,21 +1941,53 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed to load {}: {e}", wad_path.display()))?;
     let game_mode = detect_game_mode(Some(&wad_path), &wads);
     for pwad in &cli.pwads {
-        wads.add_file(pwad)
-            .map_err(|e| format!("failed to load PWAD {}: {e}", pwad.display()))?;
+        if let Err(err) = wads.add_file(pwad) {
+            // C W_AddFile prints a warning and continues when a -file PWAD
+            // cannot be opened (d_main.c/w_wad.c).
+            eprintln!(" couldn't open {}", pwad.display());
+            let _ = err;
+        }
     }
+    crate::cli::validate_modified_game(game_mode, &wads, !cli.pwads.is_empty())?;
 
-    let settings = resolve_settings(&cli, &config, game_mode)?;
+    let mut settings = resolve_settings(&cli, &config, game_mode)?;
     if let Some(demo_name) = &settings.timedemo {
         drop(wads);
         return run_timedemo(&wad_path, &cli.pwads, demo_name);
     }
+    let loadgame = if settings.play_demo.is_none() {
+        settings.loadgame.clone()
+    } else {
+        None
+    };
+    if loadgame.is_some() {
+        settings.start_map = None;
+        settings.record = None;
+    }
     let mut session = DoomSession::from_runtime(wads, game_mode, &settings)?;
-    if let Some(channels) = config
-        .extra("snd_channels")
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        session.state.sound.set_num_channels(channels.clamp(1, 8));
+    session
+        .state
+        .sound
+        .set_num_channels(settings.snd_channels.clamp(1, 8) as usize);
+    if let Some(raw) = loadgame {
+        let env = doom_platform::EnvContext::from_process();
+        let path = if std::path::Path::new(&raw).is_file()
+            || raw.contains(std::path::MAIN_SEPARATOR)
+            || raw.ends_with(".dsg")
+        {
+            PathBuf::from(&raw)
+        } else {
+            let slot = raw
+                .trim()
+                .chars()
+                .next()
+                .and_then(|c| c.to_digit(10))
+                .ok_or_else(|| format!("invalid -loadgame slot '{raw}'"))?;
+            doom_platform::resolve_load_save_path(slot, &env)
+        };
+        let data =
+            std::fs::read(&path).map_err(|_| format!("Couldn't read file {}", path.display()))?;
+        session.load_from_save_bytes(&data)?;
     }
     let (win_w, win_h) = initial_window_size(settings.width, settings.height);
     let mut app = DoomApp::new(
@@ -1468,7 +2012,11 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         fullscreen: settings.fullscreen,
         max_fps: settings.max_fps,
     };
-    doom_platform::run_window_with_options(options, &mut app).map_err(|e| e.to_string())
+    let loop_result = doom_platform::run_window_with_options(options, &mut app);
+    if let Some(err) = app.take_fatal_error() {
+        return Err(err);
+    }
+    loop_result.map_err(|e| e.to_string())
 }
 
 /// Synchronous `-timedemo` benchmark (no window, bypasses vsync).
@@ -1484,22 +2032,25 @@ pub fn run_timedemo(
         wads.add_file(pwad)
             .map_err(|e| format!("failed to load PWAD {}: {e}", pwad.display()))?;
     }
+    let mode = detect_game_mode(Some(iwad_path), &wads);
     let demo = demo_lump_or_file(&wads, demo_name)?;
     let resources = Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
     let start = Instant::now();
-    let result =
-        doom_engine::demo::play_demo(&wads, resources, &demo, None).map_err(|e| e.to_string())?;
+    let result = doom_engine::demo::play_demo_with_options(
+        &wads,
+        resources,
+        &demo,
+        Some(mode),
+        None,
+        doom_engine::demo::DemoPlayOptions::c_compat(),
+    )
+    .map_err(|e| e.to_string())?;
     let elapsed = start.elapsed();
-    let realtics = (elapsed.as_secs_f64() * 35.0).round().max(1.0) as u64;
-    println!(
-        "timed {} gametics in {} realtics ({} tics, {:.2}s, hash {:#018x})",
-        result.tics,
-        realtics,
-        result.tics,
-        elapsed.as_secs_f64(),
-        result.final_hash
-    );
-    Ok(())
+    let realtics = (elapsed.as_secs_f64() * 35.0).floor().max(1.0) as u64;
+    Err(format!(
+        "timed {} gametics in {} realtics",
+        result.tics, realtics
+    ))
 }
 
 #[cfg(test)]
@@ -1725,6 +2276,56 @@ mod tests {
     }
 
     #[test]
+    fn demo_playback_interpolates_presentation_without_changing_trace() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("DEMO1").is_none() {
+            return;
+        }
+        let make = || {
+            let mut session = DoomSession::new(
+                wads.clone(),
+                mode,
+                SessionSettings {
+                    target: RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
+                    screenblocks: 11,
+                    play_demo: Some("DEMO1".to_string()),
+                    ..SessionSettings::default()
+                },
+            )
+            .expect("demo");
+            session.tick_tics(30);
+            session
+        };
+        let mut plain = make();
+        let mut interp = make();
+        interp.set_interpolation(true);
+        assert_eq!(plain.state.trace_hash(), interp.state.trace_hash());
+        interp.set_interpolation_alpha(0);
+        interp.render_frame();
+        let start = interp.frame.region_hash(0, 0, 1280, 720);
+        interp.set_interpolation_alpha(600_000);
+        interp.render_frame();
+        let mid = interp.frame.region_hash(0, 0, 1280, 720);
+        assert_ne!(start, mid, "demo playback did not use interpolation");
+        plain.set_interpolation_alpha(1_000_000);
+        plain.render_frame();
+        interp.set_interpolation_alpha(1_000_000);
+        interp.render_frame();
+        assert_eq!(plain.state.trace_hash(), interp.state.trace_hash());
+        assert_eq!(
+            plain.frame.region_hash(0, 0, 1280, 720),
+            interp.frame.region_hash(0, 0, 1280, 720)
+        );
+        // Continue both demos: interpolation must not alter simulation/demo sync.
+        plain.tick_tics(20);
+        interp.tick_tics(20);
+        assert_eq!(plain.state.trace_hash(), interp.state.trace_hash());
+        assert_eq!(plain.state.rng.rnd_index(), interp.state.rng.rnd_index());
+    }
+
+    #[test]
     fn menu_escape_request_quit_works_without_renderer() {
         let Some((wads, mode)) = load_test_wad() else {
             return;
@@ -1907,8 +2508,13 @@ mod tests {
                 .count(),
             0
         );
-        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_ENTER));
-        session.tick_tics(1);
+        for _ in 0..1200 {
+            if session.ui.screen == GameScreen::Level {
+                break;
+            }
+            session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_ENTER));
+            session.tick_tics(1);
+        }
         if wads.check_num_for_name("E1M2").is_some() {
             assert_eq!(session.ui.screen, GameScreen::Level);
             assert_eq!(
@@ -1941,8 +2547,13 @@ mod tests {
         session.state.level_completed = true;
         session.tick_tics(1);
         assert_eq!(session.ui.screen, GameScreen::Intermission);
-        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_ENTER));
-        session.tick_tics(1);
+        for _ in 0..1200 {
+            if session.ui.screen == GameScreen::Level {
+                break;
+            }
+            session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_ENTER));
+            session.tick_tics(1);
+        }
         assert_eq!(
             session.state.level.as_ref().map(|l| l.name.as_str()),
             Some("E1M2")
@@ -2137,16 +2748,28 @@ mod tests {
         if session.palettes.len() < 14 {
             return;
         }
-        assert_eq!(session.frame_palette(), session.palettes[0]);
+        assert_eq!(
+            session.frame_palette(),
+            gamma_palette(&session.palettes[0], 0)
+        );
         session.ui.screen = GameScreen::Level;
         session.state.players[0].damage_count = 8;
-        assert_eq!(session.frame_palette(), session.palettes[2]);
+        assert_eq!(
+            session.frame_palette(),
+            gamma_palette(&session.palettes[2], 0)
+        );
         session.state.players[0].damage_count = 0;
         session.state.players[0].bonus_count = 8;
-        assert_eq!(session.frame_palette(), session.palettes[10]);
+        assert_eq!(
+            session.frame_palette(),
+            gamma_palette(&session.palettes[10], 0)
+        );
         session.state.players[0].bonus_count = 0;
         session.state.players[0].powers[3] = 500;
-        assert_eq!(session.frame_palette(), session.palettes[13]);
+        assert_eq!(
+            session.frame_palette(),
+            gamma_palette(&session.palettes[13], 0)
+        );
     }
 
     #[test]
@@ -2154,8 +2777,500 @@ mod tests {
         assert_eq!(initial_window_size(320, 200), (800, 600));
         assert_eq!(initial_window_size(640, 400), (800, 600));
         assert_eq!(initial_window_size(800, 600), (800, 600));
-        assert_eq!(initial_window_size(1920, 1080), (960, 540));
+        assert_eq!(initial_window_size(1920, 1080), (1920, 1080));
         assert_eq!(map_label_parts("E2M5"), (2, 5));
         assert_eq!(map_label_parts("MAP07"), (1, 7));
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("doom-m5-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn custom_bindings_turbo_and_gamma_work() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        let Some(map) = first_map(&wads) else {
+            return;
+        };
+        let bindings = doom_platform::InputBindings {
+            key_up: b'w',
+            key_fire: b'f',
+            key_use: b'u',
+            ..doom_platform::InputBindings::default()
+        };
+        let mut session = DoomSession::new(
+            wads.clone(),
+            mode,
+            SessionSettings {
+                start_map: Some(map.clone()),
+                bindings,
+                ..SessionSettings::default()
+            },
+        )
+        .expect("session");
+        session.keys_down[usize::from(b'w')] = true;
+        session.keys_down[usize::from(b'f')] = true;
+        session.keys_down[usize::from(b'u')] = true;
+        let cmd = session.build_ticcmd();
+        assert_eq!(cmd.forward_move, 25);
+        assert_eq!(cmd.buttons & BT_ATTACK, BT_ATTACK);
+        assert_eq!(cmd.buttons & BT_USE, BT_USE);
+
+        // C turbo scales forwardmove and MAXPLMOVE; 400% wraps as i8.
+        let mut turbo200 = DoomSession::new(
+            wads.clone(),
+            mode,
+            SessionSettings {
+                start_map: Some(map.clone()),
+                turbo_scale: 200,
+                ..SessionSettings::default()
+            },
+        )
+        .expect("turbo200");
+        turbo200.keys_down[usize::from(KEY_UPARROW)] = true;
+        turbo200.keys_down[usize::from(doom_platform::input::KEY_RSHIFT)] = true;
+        assert_eq!(turbo200.build_ticcmd().forward_move, 100);
+        let mut turbo400 = DoomSession::new(
+            wads.clone(),
+            mode,
+            SessionSettings {
+                start_map: Some(map.clone()),
+                turbo_scale: 400,
+                ..SessionSettings::default()
+            },
+        )
+        .expect("turbo400");
+        turbo400.keys_down[usize::from(KEY_UPARROW)] = true;
+        turbo400.keys_down[usize::from(doom_platform::input::KEY_RSHIFT)] = true;
+        assert_eq!(turbo400.build_ticcmd().forward_move, -56);
+
+        session.apply_ui_action(UiAction::SetGamma(2));
+        assert_eq!(session.usegamma, 2);
+        session.ui.screen = GameScreen::Level;
+        if !session.palettes.is_empty() {
+            assert_eq!(
+                session.frame_palette(),
+                gamma_palette(&session.palettes[0], 2)
+            );
+        }
+    }
+
+    #[test]
+    fn pause_shell_advances_global_tic_and_status_random() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        let Some(map) = first_map(&wads) else {
+            return;
+        };
+        let mut session = map_session(&wads, mode, &map, RenderTarget::classic(), 11);
+        session.tick_tics(1);
+        let leveltime = session.state.leveltime;
+        let gametic = session.state.gametic;
+        let rnd = session.state.rng.rnd_index();
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_PAUSE));
+        session.tick_tics(2);
+        assert_eq!(session.state.leveltime, leveltime);
+        assert_eq!(session.state.gametic, gametic + 2);
+        assert_eq!(session.state.sound.gametic, session.state.gametic);
+        assert_ne!(session.state.rng.rnd_index(), rnd);
+    }
+
+    #[test]
+    fn save_load_slot_roundtrip_with_env_override() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let dir = temp_test_dir("save");
+        let env = doom_platform::EnvContext {
+            home: Some(dir.clone()),
+            cwd: Some(dir.clone()),
+            ..Default::default()
+        };
+        let settings = SessionSettings {
+            start_map: Some("E1M1".into()),
+            save_env: Some(env.clone()),
+            ..SessionSettings::default()
+        };
+        let mut session = DoomSession::new(wads.clone(), mode, settings.clone()).expect("session");
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_UPARROW));
+        session.tick_tics(12);
+        session.on_platform_event(PlatformEvent::KeyUp(KEY_UPARROW));
+        session.state.players[0].health = 73;
+        session.state.players[0].ammo[0] = 17;
+        let saved_hash = session.state.trace_hash();
+        session
+            .save_game_to_slot(1, "M5 TEST SAVE")
+            .expect("save slot");
+        let path = doom_platform::save_slot_path(1, &env);
+        assert!(path.is_file(), "save file missing at {}", path.display());
+        session.refresh_save_slots();
+        assert_eq!(session.ui.save_slot_description(1), "M5 TEST SAVE");
+        let meta_data = std::fs::read(&path).expect("read save");
+        let meta = load_save_meta(&meta_data).expect("save meta");
+        assert_eq!(meta.description, "M5 TEST SAVE");
+
+        let mut loaded = DoomSession::new(wads.clone(), mode, settings).expect("fresh session");
+        loaded.apply_ui_action(UiAction::LoadGame { slot: 1 });
+        assert_eq!(loaded.state.trace_hash(), saved_hash);
+        assert_eq!(loaded.state.players[0].health, 73);
+        assert_eq!(loaded.state.players[0].ammo[0], 17);
+        assert_eq!(
+            loaded.state.level.as_ref().map(|l| l.name.as_str()),
+            Some("E1M1")
+        );
+        // Both sessions continue identically from the restored state.
+        for _ in 0..8 {
+            session.tick_tics(1);
+            loaded.tick_tics(1);
+        }
+        assert_eq!(loaded.state.trace_hash(), session.state.trace_hash());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_demo_roundtrip_and_q_stop() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let dir = temp_test_dir("record");
+        let prefix = dir.join("rec");
+        let settings = SessionSettings {
+            start_map: Some("E1M1".into()),
+            record: Some(prefix.to_string_lossy().into_owned()),
+            max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
+            ..SessionSettings::default()
+        };
+        let mut session = DoomSession::new(wads.clone(), mode, settings).expect("session");
+        session.set_interpolation(true);
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_UPARROW));
+        session.tick_tics(10);
+        let recorded_hash = session.state.trace_hash();
+        // Recording keeps the live presentation interpolation enabled and
+        // rendering at a sub-tic alpha never alters the recorded simulation.
+        session.set_interpolation_alpha(0);
+        session.render_frame();
+        let rec_start = session.frame.region_hash(0, 0, 320, 200);
+        session.set_interpolation_alpha(600_000);
+        session.render_frame();
+        let rec_mid = session.frame.region_hash(0, 0, 320, 200);
+        assert_ne!(
+            rec_start, rec_mid,
+            "recording presentation did not interpolate"
+        );
+        assert_eq!(session.state.trace_hash(), recorded_hash);
+        session.on_platform_event(PlatformEvent::KeyDown(b'q'));
+        session.tick_tics(1);
+        assert!(session.quit_requested);
+        assert!(
+            session
+                .pending_error
+                .as_deref()
+                .is_some_and(|err| err.contains("recorded"))
+        );
+        let path = dir.join("rec.lmp");
+        let bytes = std::fs::read(&path).expect("recorded demo file");
+        let header = DemoHeader::parse(&bytes).expect("recorded header");
+        assert_eq!(header.version, 110);
+        let resources = Resources::load(&wads).expect("resources");
+        let replay = doom_engine::demo::play_demo_with_options(
+            &wads,
+            resources,
+            &bytes,
+            Some(mode),
+            None,
+            doom_engine::demo::DemoPlayOptions::c_compat(),
+        )
+        .expect("replay recorded demo");
+        assert_eq!(replay.tics, 10);
+        assert_eq!(replay.final_hash, recorded_hash);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_res_presets_render_and_mouse_aim_is_resolution_invariant() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        for (w, h) in [
+            (800, 600),
+            (1024, 768),
+            (1280, 720),
+            (1920, 1080),
+            (1280, 800),
+            (1440, 900),
+        ] {
+            let mut session = map_session(
+                &wads,
+                mode,
+                "E1M1",
+                RenderTarget::new(w, h, AspectPolicy::Widescreen),
+                9,
+            );
+            session.tick_tics(1);
+            session.render_frame();
+            assert_eq!((session.frame.width, session.frame.height), (w, h));
+            let nonblack = session.frame.pixels.iter().filter(|&&p| p != 0).count();
+            assert!(nonblack > (w * h) / 4, "{w}x{h} frame unexpectedly blank");
+        }
+        let mut a = map_session(
+            &wads,
+            mode,
+            "E1M1",
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+            11,
+        );
+        let mut b = map_session(
+            &wads,
+            mode,
+            "E1M1",
+            RenderTarget::new(1440, 900, AspectPolicy::Widescreen),
+            11,
+        );
+        for session in [&mut a, &mut b] {
+            session.on_platform_event(PlatformEvent::MouseMove { dx: 37, dy: -21 });
+            session.tick_tics(1);
+        }
+        assert_eq!(
+            a.state.players[0].cmd.angle_turn,
+            b.state.players[0].cmd.angle_turn
+        );
+        assert_eq!(
+            a.state.players[0].cmd.forward_move,
+            b.state.players[0].cmd.forward_move
+        );
+        assert_eq!(
+            a.state.players[0].cmd.side_move,
+            b.state.players[0].cmd.side_move
+        );
+    }
+
+    #[test]
+    fn automap_allows_movement_with_follow_and_pans_when_follow_disabled() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let mut session = map_session(&wads, mode, "E1M1", RenderTarget::classic(), 11);
+        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_TAB));
+        session.tick_tics(1);
+        assert!(session.ui.automap_active);
+        assert!(session.ui.automap_view.follow_player);
+        let mo_id = session.state.players[0].mo.expect("player mobj");
+        let (x0, y0) = {
+            let mo = &session.state.mobjs[mo_id.index()];
+            (mo.x, mo.y)
+        };
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_UPARROW));
+        session.tick_tics(5);
+        let (x1, y1) = {
+            let mo = &session.state.mobjs[mo_id.index()];
+            (mo.x, mo.y)
+        };
+        assert_ne!((x0, y0), (x1, y1), "player did not move in follow automap");
+
+        // Turn follow off with 'f'; clear residual momentum so arrow keys
+        // panning the map rather than moving/turning the player is exact.
+        session.on_platform_event(PlatformEvent::KeyUp(KEY_UPARROW));
+        session.on_platform_event(PlatformEvent::KeyDown(b'f'));
+        session.tick_tics(1);
+        {
+            let mo = &mut session.state.mobjs[mo_id.index()];
+            mo.momx = 0;
+            mo.momy = 0;
+        }
+        assert!(!session.ui.automap_view.follow_player);
+        let (x2, y2, a2) = {
+            let mo = &session.state.mobjs[mo_id.index()];
+            (mo.x, mo.y, mo.angle)
+        };
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_RIGHTARROW));
+        session.tick_tics(3);
+        let (x3, y3, a3) = {
+            let mo = &session.state.mobjs[mo_id.index()];
+            (mo.x, mo.y, mo.angle)
+        };
+        assert_eq!((x2, y2, a2), (x3, y3, a3));
+        assert_ne!(session.ui.automap_view.pan_x, 0);
+    }
+
+    #[test]
+    fn quick_save_load_restores_high_res_wipe() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let dir = temp_test_dir("quicksave");
+        let env = doom_platform::EnvContext {
+            home: Some(dir.clone()),
+            cwd: Some(dir.clone()),
+            ..Default::default()
+        };
+        let mut session = DoomSession::new(
+            wads.clone(),
+            mode,
+            SessionSettings {
+                target: RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
+                start_map: Some("E1M1".into()),
+                save_env: Some(env.clone()),
+                ..SessionSettings::default()
+            },
+        )
+        .expect("session");
+        session.tick_tics(2);
+        session.render_frame();
+        session.state.players[0].health = 64;
+        session.state.players[0].ammo[0] = 23;
+        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_F6));
+        session.tick_tics(1);
+        let quick_path =
+            doom_platform::save_slot_path(doom_engine::ui::QUICK_SAVE_SLOT as u32, &env);
+        assert!(quick_path.is_file());
+        assert!(session.ui.quick_save_available());
+        assert_eq!(session.ui.menu, MenuState::None);
+
+        session.state.players[0].health = 10;
+        session.state.players[0].ammo[0] = 0;
+        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_F9));
+        session.tick_tics(1);
+        assert_eq!(session.state.players[0].health, 64);
+        assert_eq!(session.state.players[0].ammo[0], 23);
+        assert_eq!(session.ui.menu, MenuState::None);
+        // The classic melt wipe is restored, but runs at the native target
+        // resolution instead of stretching a 320x200 frame.
+        session.render_frame();
+        assert!(session.ui.wipe_active());
+        assert_eq!(
+            (session.ui.wipe.width(), session.ui.wipe.height()),
+            (1280, 720)
+        );
+        for _ in 0..300 {
+            if !session.ui.wipe_active() {
+                break;
+            }
+            session.tick_tics(1);
+            session.render_frame();
+        }
+        assert!(!session.ui.wipe_active());
+        assert_eq!(
+            session.state.level.as_ref().map(|l| l.name.as_str()),
+            Some("E1M1")
+        );
+        // Loading a normal F3 slot shows the same high-res melt transition.
+        session.state.players[0].health = 11;
+        session.save_game_to_slot(1, "F3 TEST").unwrap();
+        session.state.players[0].health = 50;
+        session.ui.set_gamestate(GameScreen::Level);
+        session.apply_ui_action(UiAction::LoadGame { slot: 1 });
+        assert_eq!(session.state.players[0].health, 11);
+        session.render_frame();
+        assert!(session.ui.wipe_active());
+        assert_eq!(
+            (session.ui.wipe.width(), session.ui.wipe.height()),
+            (1280, 720)
+        );
+        for _ in 0..300 {
+            if !session.ui.wipe_active() {
+                break;
+            }
+            session.tick_tics(1);
+            session.render_frame();
+        }
+        assert!(!session.ui.wipe_active());
+        assert_eq!(session.ui.menu, MenuState::None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automap_follow_and_pan_interpolate_at_native_resolution() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let mut session = DoomSession::new(
+            wads,
+            mode,
+            SessionSettings {
+                target: RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
+                start_map: Some("E1M1".into()),
+                ..SessionSettings::default()
+            },
+        )
+        .expect("session");
+        session.set_interpolation(true);
+        session.tick_tics(2);
+        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_TAB));
+        session.tick_tics(1);
+        assert!(session.ui.automap_active);
+        // Automap is rasterized natively at target resolution rather than
+        // upscaling the 320x200 logical frame (which creates 3px/4px blocks).
+        session.render_frame();
+        let mut crisp_edges = 0usize;
+        for y in 0..720 {
+            for x in 0..1279 {
+                if session.frame.get(x, y) != session.frame.get(x + 1, y)
+                    && (!(160..1120).contains(&x) || (x - 160) % 3 != 2)
+                {
+                    crisp_edges += 1;
+                }
+            }
+        }
+        assert!(
+            crisp_edges > 100,
+            "automap does not appear to be rendered at native resolution"
+        );
+        // Follow scrolling is interpolated between tics; zoom in enough that
+        // a sub-tic shift is visible in the rasterized map.
+        session.ui.automap_view.zoom_percent = 300;
+        session.on_platform_event(PlatformEvent::KeyDown(doom_platform::input::KEY_UPARROW));
+        session.tick_tics(8);
+        session.on_platform_event(PlatformEvent::KeyUp(doom_platform::input::KEY_UPARROW));
+        session.set_interpolation_alpha(0);
+        session.render_frame();
+        let h0 = session.frame.region_hash(0, 0, 1280, 720);
+        session.set_interpolation_alpha(600_000);
+        session.render_frame();
+        let hmid = session.frame.region_hash(0, 0, 1280, 720);
+        assert_ne!(h0, hmid, "automap follow did not interpolate between tics");
+        // Panning (follow off) is also interpolated per tic.
+        session.on_platform_event(PlatformEvent::KeyDown(b'f'));
+        session.tick_tics(1);
+        assert!(!session.ui.automap_view.follow_player);
+        session.on_platform_event(PlatformEvent::KeyDown(KEY_RIGHTARROW));
+        session.tick_tics(1);
+        session.on_platform_event(PlatformEvent::KeyUp(KEY_RIGHTARROW));
+        let trace = session.state.trace_hash();
+        session.set_interpolation_alpha(0);
+        session.render_frame();
+        let p0 = session.frame.region_hash(0, 0, 1280, 720);
+        session.set_interpolation_alpha(600_000);
+        session.render_frame();
+        let pmid = session.frame.region_hash(0, 0, 1280, 720);
+        assert_ne!(p0, pmid, "automap pan did not interpolate between tics");
+        assert_eq!(session.state.trace_hash(), trace);
     }
 }

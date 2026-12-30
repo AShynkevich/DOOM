@@ -367,27 +367,108 @@ impl GameState {
         true
     }
 
-    /// Simplified `P_TeleportMove`: move without line clipping, update sector heights.
+    /// `P_TeleportMove`: move without line clipping, stomping shootable
+    /// things occupying the destination.
     pub fn teleport_move(&mut self, thing: MobjId, x: Fixed, y: Fixed) -> bool {
-        if self.level.is_none() {
+        let Some(level) = self.level.as_ref() else {
             return false;
-        }
-        let ss = self.level.as_ref().unwrap().point_in_subsector(x, y);
-        let sector = self.level.as_ref().unwrap().subsectors[ss.index()].sector;
+        };
+        let (radius, flags) = {
+            let m = &self.mobjs[thing.index()];
+            (m.radius, m.flags)
+        };
+        let new_subsec = level.point_in_subsector(x, y);
+        let sector = level.subsectors[new_subsec.index()].sector;
         let (floor, ceil) = {
-            let s = &self.level.as_ref().unwrap().sectors[sector.index()];
+            let s = &level.sectors[sector.index()];
             (s.floor_height, s.ceiling_height)
         };
+        let (origin_x, origin_y, bmap_w, bmap_h) = {
+            let bm = &level.blockmap;
+            (bm.origin_x, bm.origin_y, bm.width as i32, bm.height as i32)
+        };
+        self.tm_thing = Some(thing);
+        self.tm_flags = flags;
+        self.tmx = x;
+        self.tmy = y;
+        self.tm_bbox = [
+            y.wrapping_add(radius),
+            y.wrapping_sub(radius),
+            x.wrapping_sub(radius),
+            x.wrapping_add(radius),
+        ];
+        self.ceiling_line = None;
+        self.tm_floor_z = floor;
+        self.tm_dropoff_z = floor;
+        self.tm_ceiling_z = ceil;
+        self.valid_count = self.valid_count.wrapping_add(1);
+        self.special_hits.clear();
+
+        let xl = self.tm_bbox[BOXLEFT]
+            .wrapping_sub(origin_x)
+            .wrapping_sub(MAXRADIUS)
+            >> MAPBLOCKSHIFT;
+        let xh = self.tm_bbox[BOXRIGHT]
+            .wrapping_sub(origin_x)
+            .wrapping_add(MAXRADIUS)
+            >> MAPBLOCKSHIFT;
+        let yl = self.tm_bbox[BOXBOTTOM]
+            .wrapping_sub(origin_y)
+            .wrapping_sub(MAXRADIUS)
+            >> MAPBLOCKSHIFT;
+        let yh = self.tm_bbox[BOXTOP]
+            .wrapping_sub(origin_y)
+            .wrapping_add(MAXRADIUS)
+            >> MAPBLOCKSHIFT;
+        for bx in xl..=xh {
+            for by in yl..=yh {
+                if bx < 0 || by < 0 || bx >= bmap_w || by >= bmap_h {
+                    continue;
+                }
+                let block = by as usize * bmap_w as usize + bx as usize;
+                let ids = self.level.as_ref().unwrap().blockmap.block_links[block].clone();
+                for id in ids {
+                    if !self.stomp_thing(thing, id, x, y) {
+                        return false;
+                    }
+                }
+            }
+        }
         self.unlink_thing(thing);
         {
             let m = &mut self.mobjs[thing.index()];
-            m.x = x;
-            m.y = y;
             m.floorz = floor;
             m.ceilingz = ceil;
-            m.z = floor;
+            m.x = x;
+            m.y = y;
         }
         self.link_thing(thing);
+        true
+    }
+
+    /// `PIT_StompThing`.
+    fn stomp_thing(&mut self, tm_thing: MobjId, thing_id: MobjId, x: Fixed, y: Fixed) -> bool {
+        let (thing_flags, thing_x, thing_y, thing_radius, thing_removed) = {
+            let t = &self.mobjs[thing_id.index()];
+            (t.flags, t.x, t.y, t.radius, t.removed)
+        };
+        if thing_removed || thing_flags & MF_SHOOTABLE == 0 {
+            return true;
+        }
+        let tm_radius = self.mobjs[tm_thing.index()].radius;
+        let blockdist = thing_radius.wrapping_add(tm_radius);
+        if thing_x.wrapping_sub(x).wrapping_abs() >= blockdist
+            || thing_y.wrapping_sub(y).wrapping_abs() >= blockdist
+        {
+            return true;
+        }
+        if thing_id == tm_thing {
+            return true;
+        }
+        if self.mobjs[tm_thing.index()].player.is_none() && self.gamemap != 30 {
+            return false;
+        }
+        self.damage_mobj(thing_id, Some(tm_thing), Some(tm_thing), 10000);
         true
     }
 

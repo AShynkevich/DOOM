@@ -12,8 +12,8 @@ use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed};
 use doom_core::info::{
     Action, MF_AMBUSH, MF_COUNTITEM, MF_COUNTKILL, MF_DROPPED, MF_NOBLOCKMAP, MF_NOSECTOR,
     MF_NOTDMATCH, MF_SHADOW, MF_SKULLFLY, MF_SPAWNCEILING, MF_SPECIAL, MF_TRANSSHIFT, MOBJ_INFO,
-    MT_INS, MT_INV, MT_PLAYER, MT_SKULL, MobjTypeId, NUMMOBJTYPES, S_NULL, STATES, SpriteId,
-    StateId,
+    MT_BRUISERSHOT, MT_HEADSHOT, MT_INS, MT_INV, MT_PLAYER, MT_SKULL, MT_TFOG, MT_TROOPSHOT,
+    MobjTypeId, NUMMOBJTYPES, S_NULL, S_SARG_PAIN2, S_SARG_RUN1, STATES, SpriteId, StateId,
 };
 use doom_core::map::MapThing;
 use doom_core::rng::RandomState;
@@ -25,6 +25,7 @@ use crate::maputl::{DivLine, Intercept};
 use crate::resources::Resources;
 use crate::sound::{SoundOrigin, SoundSystem, map_number_from_name, music_for_level};
 use crate::spec::{Button, CeilingMove, FloorMove, LightThinker, Plat, VerticalDoor};
+use doom_core::sounds::SFX_TELEPT;
 
 pub const MAXPLAYERS: usize = 4;
 pub const NUMCARDS: usize = 6;
@@ -40,6 +41,8 @@ pub const FLOATSPEED: Fixed = 4 * FRACUNIT;
 pub const PLAYERRADIUS: Fixed = 16 * FRACUNIT;
 pub const MAX_DEATHMATCH_STARTS: usize = 10;
 pub const ITEM_QUEUE_SIZE: usize = 128;
+pub const MAXBUTTONS: usize = 16;
+const SARG_TIC_STATES: usize = S_SARG_PAIN2 - S_SARG_RUN1 + 1;
 
 pub const ONFLOORZ: Fixed = i32::MIN;
 pub const ONCEILINGZ: Fixed = i32::MAX;
@@ -337,6 +340,25 @@ impl From<LevelError> for GameError {
     }
 }
 
+fn parse_episode_map(map_name: &str, game_mode: GameMode) -> (i32, i32) {
+    let upper = map_name.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("MAP")
+        && let Ok(map) = rest.parse::<i32>()
+    {
+        return (1, map.max(1));
+    }
+    if let Some(rest) = upper.strip_prefix('E')
+        && let Some((ep, map)) = rest.split_once('M')
+        && let (Ok(ep), Ok(map)) = (ep.parse::<i32>(), map.parse::<i32>())
+    {
+        if game_mode == GameMode::Commercial {
+            return (1, map.max(1));
+        }
+        return (ep.max(1), map.max(1));
+    }
+    (1, 1)
+}
+
 fn empty_map_thing() -> MapThing {
     MapThing {
         x: 0,
@@ -418,6 +440,23 @@ pub struct GameState {
     pub buttons: Vec<Button>,
     pub level_completed: bool,
     pub secret_exit: bool,
+    // C `gametic`/`gameepisode`/`gamemap` level-flow globals.
+    pub gametic: i32,
+    pub gameepisode: i32,
+    pub gamemap: i32,
+    // Boss-brain state (`p_enemy.c` globals/statics).
+    pub braintargets: Vec<MobjId>,
+    pub braintargeton: usize,
+    pub brain_spit_easy: bool,
+    // Line special 48 scroll list (`linespeciallist` in `p_spec.c`).
+    pub line_specials: Vec<LineId>,
+    // `plat_t::oldstatus` (kept out of `Plat` to preserve its save layout).
+    pub plat_old_status: Vec<i32>,
+    // Per-GameState fast/nightmare overrides (`G_InitNew` state/table quirks).
+    sarg_state_tics: [i32; SARG_TIC_STATES],
+    shot_speeds: [Fixed; 3],
+    init_new_skill: Skill,
+    fast_init_pending: bool,
 }
 
 impl GameState {
@@ -498,6 +537,22 @@ impl GameState {
             buttons: Vec::new(),
             level_completed: false,
             secret_exit: false,
+            gametic: 0,
+            gameepisode: 1,
+            gamemap: 1,
+            braintargets: Vec::new(),
+            braintargeton: 0,
+            brain_spit_easy: false,
+            line_specials: Vec::new(),
+            plat_old_status: Vec::new(),
+            sarg_state_tics: std::array::from_fn(|i| STATES[S_SARG_RUN1 + i].tics),
+            shot_speeds: [
+                MOBJ_INFO[MT_BRUISERSHOT].speed,
+                MOBJ_INFO[MT_HEADSHOT].speed,
+                MOBJ_INFO[MT_TROOPSHOT].speed,
+            ],
+            init_new_skill: Skill::Baby,
+            fast_init_pending: true,
         }
     }
 
@@ -505,14 +560,20 @@ impl GameState {
     /// (`G_InitNew`/`G_DoLoadLevel`/`P_SetupLevel` subset). Players are
     /// reborn with a fresh inventory, as for a new game/demo/death reload.
     pub fn load_level(&mut self, wad: &WadDirectory, map_name: &str) -> Result<(), GameError> {
-        self.load_level_inner(wad, map_name, true)
+        self.load_level_inner(wad, map_name, true, true)
     }
 
     /// Load the next map in a campaign while preserving the player's
     /// inventory/health/armor (C `G_DoLoadLevel` without `PST_REBORN`).
     /// Per-level kill/item/secret counters are reset by `P_SetupLevel`.
     pub fn load_next_level(&mut self, wad: &WadDirectory, map_name: &str) -> Result<(), GameError> {
-        self.load_level_inner(wad, map_name, false)
+        self.load_level_inner(wad, map_name, false, false)
+    }
+
+    /// Reload the current map after a player death (`G_DoReborn` ->
+    /// `G_DoLoadLevel`): reborn players, but preserve the RNG stream.
+    pub fn reload_level(&mut self, wad: &WadDirectory, map_name: &str) -> Result<(), GameError> {
+        self.load_level_inner(wad, map_name, true, false)
     }
 
     fn load_level_inner(
@@ -520,16 +581,28 @@ impl GameState {
         wad: &WadDirectory,
         map_name: &str,
         respawn_players: bool,
+        clear_rng: bool,
     ) -> Result<(), GameError> {
         let level = Level::load(wad, &self.resources, map_name)?;
+        let (episode, map) = parse_episode_map(map_name, self.game_mode);
+        self.gameepisode = episode;
+        self.gamemap = map;
         self.level = Some(level);
         self.mobjs.clear();
         self.thinkers.clear();
-        self.rng.clear();
+        if clear_rng {
+            self.rng.clear();
+            self.apply_init_new_effects();
+            self.fast_init_pending = false;
+        }
         self.leveltime = 0;
         self.totalkills = 0;
         self.totalitems = 0;
         self.totalsecret = 0;
+        self.braintargets.clear();
+        self.braintargeton = 0;
+        self.line_specials.clear();
+        self.plat_old_status.clear();
         self.player_starts = [None; MAXPLAYERS];
         self.deathmatch_starts.clear();
         self.ique_head = 0;
@@ -566,6 +639,75 @@ impl GameState {
         self.sound
             .change_music(music_for_level(self.game_mode, map_name), true);
         Ok(())
+    }
+
+    fn pending_init_shift(&self) -> bool {
+        if !(self.fast_init_pending && self.level.is_some()) {
+            return false;
+        }
+        self.fast_parm
+            || (self.skill == Skill::Nightmare && self.init_new_skill != Skill::Nightmare)
+            || (self.skill != Skill::Nightmare && self.init_new_skill == Skill::Nightmare)
+    }
+
+    /// Effective state tics (`states[]` with fast/nightmare overrides).
+    pub fn state_tics(&self, state: StateId) -> i32 {
+        if (S_SARG_RUN1..=S_SARG_PAIN2).contains(&state) {
+            let mut t = self.sarg_state_tics[state - S_SARG_RUN1];
+            if self.pending_init_shift() {
+                if self.fast_parm
+                    || (self.skill == Skill::Nightmare && self.init_new_skill != Skill::Nightmare)
+                {
+                    t >>= 1;
+                } else {
+                    t <<= 1;
+                }
+            }
+            t
+        } else {
+            STATES[state].tics
+        }
+    }
+
+    /// Effective mobj speed (`mobjinfo[].speed` with fast/nightmare
+    /// projectile overrides for the three monster fireballs).
+    pub fn mobj_speed(&self, mobj_type: MobjTypeId) -> Fixed {
+        let idx = match mobj_type {
+            MT_BRUISERSHOT => Some(0),
+            MT_HEADSHOT => Some(1),
+            MT_TROOPSHOT => Some(2),
+            _ => None,
+        };
+        if let Some(i) = idx {
+            if self.pending_init_shift()
+                && (self.fast_parm
+                    || (self.skill == Skill::Nightmare && self.init_new_skill != Skill::Nightmare))
+            {
+                return 20 * FRACUNIT;
+            }
+            self.shot_speeds[i]
+        } else {
+            MOBJ_INFO[mobj_type].speed
+        }
+    }
+
+    /// `G_InitNew`'s fast/nightmare table mutations, modeled per GameState.
+    fn apply_init_new_effects(&mut self) {
+        if self.fast_parm
+            || (self.skill == Skill::Nightmare && self.init_new_skill != Skill::Nightmare)
+        {
+            for t in &mut self.sarg_state_tics {
+                *t >>= 1;
+            }
+            self.shot_speeds = [20 * FRACUNIT; 3];
+        } else if self.skill != Skill::Nightmare && self.init_new_skill == Skill::Nightmare {
+            for t in &mut self.sarg_state_tics {
+                *t <<= 1;
+            }
+            self.shot_speeds = [15 * FRACUNIT, 10 * FRACUNIT, 10 * FRACUNIT];
+        }
+        self.init_new_skill = self.skill;
+        self.respawn_monsters = self.skill == Skill::Nightmare || self.respawn_parm;
     }
 
     /// `G_PlayerFinishLevel`: clear cards/powers and transient screen effects
@@ -741,6 +883,7 @@ impl GameState {
         let info = &MOBJ_INFO[mobj_type];
         let state_id = info.spawn_state;
         let state = &STATES[state_id];
+        let state_tics = self.state_tics(state_id);
         let reactiontime = if self.skill != Skill::Nightmare {
             info.reaction_time
         } else {
@@ -764,7 +907,7 @@ impl GameState {
             momz: 0,
             valid_count: 0,
             mobj_type,
-            tics: state.tics,
+            tics: state_tics,
             state: state_id,
             flags: info.flags,
             health: info.spawn_health,
@@ -889,10 +1032,11 @@ impl GameState {
                 return false;
             }
             let st = &STATES[next];
+            let tics = self.state_tics(next);
             {
                 let mo = &mut self.mobjs[id.index()];
                 mo.state = next;
-                mo.tics = st.tics;
+                mo.tics = tics;
                 mo.sprite = st.sprite;
                 mo.frame = st.frame;
             }
@@ -942,8 +1086,62 @@ impl GameState {
                 let _ = self.set_mobj_state(id, next_state);
             }
         } else if self.mobjs[id.index()].flags & MF_COUNTKILL != 0 && self.respawn_monsters {
-            // Nightmare respawn path (P_NightmareRespawn) lands with p_spec/p_map work.
+            let movecount = self.mobjs[id.index()].movecount.wrapping_add(1);
+            self.mobjs[id.index()].movecount = movecount;
+            if movecount >= 12 * 35 && self.leveltime & 31 == 0 && self.rng.p_random() <= 4 {
+                self.nightmare_respawn(id);
+            }
         }
+    }
+
+    /// `P_NightmareRespawn`.
+    pub fn nightmare_respawn(&mut self, mobj_id: MobjId) {
+        if self.mobjs[mobj_id.index()].removed {
+            return;
+        }
+        let spawnpoint = self.mobjs[mobj_id.index()].spawnpoint;
+        let x = Fixed::from(spawnpoint.x) << FRACBITS;
+        let y = Fixed::from(spawnpoint.y) << FRACBITS;
+        if !self.check_position(mobj_id, x, y) {
+            return;
+        }
+        let (old_x, old_y, old_sector, mobj_type) = {
+            let mo = &self.mobjs[mobj_id.index()];
+            let ss = mo.subsector;
+            let sector = self.level.as_ref().expect("level exists").subsectors[ss.index()].sector;
+            (mo.x, mo.y, sector, mo.mobj_type)
+        };
+        let old_floor = self.level.as_ref().unwrap().sectors[old_sector.index()].floor_height;
+        if let Ok(fog) = self.spawn_mobj(old_x, old_y, old_floor, MT_TFOG) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+        }
+        let new_ss = self
+            .level
+            .as_ref()
+            .expect("level exists")
+            .point_in_subsector(x, y);
+        let new_sector = self.level.as_ref().unwrap().subsectors[new_ss.index()].sector;
+        let new_floor = self.level.as_ref().unwrap().sectors[new_sector.index()].floor_height;
+        if let Ok(fog) = self.spawn_mobj(x, y, new_floor, MT_TFOG) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+        }
+        let flags = MOBJ_INFO[mobj_type].flags;
+        let z = if flags & MF_SPAWNCEILING != 0 {
+            ONCEILINGZ
+        } else {
+            ONFLOORZ
+        };
+        if let Ok(new_mo) = self.spawn_mobj(x, y, z, mobj_type) {
+            let turns = i32::from(spawnpoint.angle) / 45;
+            let mo = &mut self.mobjs[new_mo.index()];
+            mo.spawnpoint = spawnpoint;
+            mo.angle = doom_core::angle::ANG45.wrapping_mul(turns as u32);
+            if spawnpoint.options & MTF_AMBUSH != 0 {
+                mo.flags |= MF_AMBUSH;
+            }
+            mo.reactiontime = 18;
+        }
+        self.remove_mobj(mobj_id);
     }
 
     /// `P_RunThinkers`: lazily drop removed thinkers and run live ones.
@@ -982,6 +1180,12 @@ impl GameState {
         if self.paused {
             return;
         }
+        if self.fast_init_pending && self.level.is_some() {
+            // Savegame load (`G_InitFromSavegame` -> `G_InitNew`): reproduce
+            // the saved game's effective fast/nightmare table state.
+            self.apply_init_new_effects();
+            self.fast_init_pending = false;
+        }
         // C `G_Ticker` runs `ST_Ticker` after the previous tic's P_Ticker,
         // consuming one M_Random value. The oracle trace is emitted at the end
         // of P_Ticker, so consume the previous tic's status-bar random before
@@ -998,7 +1202,8 @@ impl GameState {
         self.update_specials();
         self.respawn_specials();
         self.leveltime += 1;
-        self.sound.gametic = self.sound.gametic.wrapping_add(1);
+        self.gametic = self.gametic.wrapping_add(1);
+        self.sound.gametic = self.gametic;
         let listener = self.listener_for_state();
         let origins = self.sound.active_origins();
         let points: Vec<(SoundOrigin, crate::sound::SoundPoint)> = origins

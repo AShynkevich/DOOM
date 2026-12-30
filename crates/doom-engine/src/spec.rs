@@ -6,29 +6,30 @@
 
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed, fixed_mul};
 use doom_core::info::{
-    MF_DROPPED, MF_SHOOTABLE, MF_SOLID, MOBJ_INFO, MT_BFG, MT_BLOOD, MT_BRUISERSHOT, MT_HEADSHOT,
-    MT_PLASMA, MT_ROCKET, MT_TELEPORTMAN, MT_TFOG, MT_TROOPSHOT, NUMMOBJTYPES, S_GIBS,
+    MF_DROPPED, MF_MISSILE, MF_SHOOTABLE, MF_SOLID, MF_SPAWNCEILING, MOBJ_INFO, MT_BFG, MT_BLOOD,
+    MT_BRUISERSHOT, MT_HEADSHOT, MT_IFOG, MT_PLASMA, MT_ROCKET, MT_TELEPORTMAN, MT_TFOG,
+    MT_TROOPSHOT, NUMMOBJTYPES, S_GIBS,
 };
 use doom_core::sounds::{
-    SFX_BDCLS, SFX_BDOPN, SFX_DORCLS, SFX_DOROPN, SFX_ITMBK, SFX_NONE, SFX_OOF, SFX_PSTART,
-    SFX_PSTOP, SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SFX_TELEPT,
+    SFX_BDCLS, SFX_BDOPN, SFX_DORCLS, SFX_DOROPN, SFX_ITMBK, SFX_OOF, SFX_PSTART, SFX_PSTOP,
+    SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SFX_TELEPT,
 };
 
-use crate::game::{CF_GODMODE, GameMode, GameState};
+use crate::game::{CF_GODMODE, GameMode, GameState, MAXBUTTONS};
 use crate::ids::{CeilingId, DoorId, FloorId, LightId, LineId, MobjId, PlatId, SectorId};
 use crate::level::{ML_SECRET, ML_TWOSIDED};
-use crate::maputl::point_on_side;
+use crate::maputl::{fine_angle_cos, fine_angle_sin};
 use crate::resources::FlatId;
 use crate::sound::SoundOrigin;
 
 // Door types (`vldoor_e`).
-const DOOR_NORMAL: i32 = 0;
+pub(crate) const DOOR_NORMAL: i32 = 0;
 const DOOR_CLOSE30THENOPEN: i32 = 1;
 const DOOR_CLOSE: i32 = 2;
-const DOOR_OPEN: i32 = 3;
+pub(crate) const DOOR_OPEN: i32 = 3;
 const DOOR_RAISEIN5MINS: i32 = 4;
 const DOOR_BLAZERAISE: i32 = 5;
-const DOOR_BLAZEOPEN: i32 = 6;
+pub(crate) const DOOR_BLAZEOPEN: i32 = 6;
 const DOOR_BLAZECLOSE: i32 = 7;
 
 const VDOORSPEED: Fixed = FRACUNIT * 2;
@@ -44,18 +45,21 @@ const PLAT_BLAZEDWUS: i32 = 4;
 const UP: i32 = 0;
 const DOWN: i32 = 1;
 const WAITING: i32 = 2;
+const IN_STASIS: i32 = 3;
 
-// Floor/ceiling types.
+// Floor/ceiling types (C `floor_e` numbering).
 const FLOOR_LOWERFLOOR: i32 = 0;
-const FLOOR_LOWERFLOORTOLOWEST: i32 = 1;
+pub(crate) const FLOOR_LOWERFLOORTOLOWEST: i32 = 1;
 const FLOOR_TURBOLOWER: i32 = 2;
 const FLOOR_RAISEFLOOR: i32 = 3;
 const FLOOR_RAISEFLOORTONEAREST: i32 = 4;
+pub(crate) const FLOOR_RAISETOTEXTURE: i32 = 5;
 const FLOOR_LOWERANDCHANGE: i32 = 6;
 const FLOOR_RAISEFLOOR24: i32 = 7;
 const FLOOR_RAISEFLOOR24ANDCHANGE: i32 = 8;
 const FLOOR_RAISEFLOORCRUSH: i32 = 9;
 const FLOOR_RAISEFLOORTURBO: i32 = 10;
+pub(crate) const FLOOR_DONUTRAISE: i32 = 11;
 const FLOOR_RAISEFLOOR512: i32 = 12;
 
 const CEIL_LOWERTOFLOOR: i32 = 0;
@@ -202,7 +206,9 @@ impl GameState {
     }
     fn push_plat(&mut self, p: Plat) -> PlatId {
         let id = PlatId(self.plats.len());
+        let status = p.status;
         self.plats.push(p);
+        self.plat_old_status.push(status);
         self.thinkers.push(crate::game::ThinkerEntry {
             kind: crate::game::ThinkerKind::Plat(id),
         });
@@ -247,6 +253,36 @@ impl GameState {
             .iter()
             .position(|f| f.sector == sector && !f.removed)
     }
+    fn ceiling_for_sector(&self, sector: SectorId) -> Option<usize> {
+        self.ceilings
+            .iter()
+            .position(|c| c.sector == sector && !c.removed)
+    }
+    /// C `sector->specialdata != NULL`: any active door/plat/floor/ceiling
+    /// mover on the sector.
+    fn sector_has_mover(&self, sector: SectorId) -> bool {
+        self.door_for_sector(sector).is_some()
+            || self.plat_for_sector(sector).is_some()
+            || self.floor_for_sector(sector).is_some()
+            || self.ceiling_for_sector(sector).is_some()
+    }
+    fn plat_old_status(&self, idx: usize) -> i32 {
+        self.plat_old_status.get(idx).copied().unwrap_or(UP)
+    }
+    fn set_plat_old_status(&mut self, idx: usize, status: i32) {
+        if self.plat_old_status.len() < self.plats.len() {
+            self.plat_old_status.resize(self.plats.len(), UP);
+        }
+        if idx < self.plat_old_status.len() {
+            self.plat_old_status[idx] = status;
+        }
+    }
+    fn texture_height(&self, texture: usize) -> Fixed {
+        self.resources
+            .textures
+            .get(texture)
+            .map_or(0, |t| t.height << FRACBITS)
+    }
 
     fn next_sector(&self, line_id: LineId, sector: SectorId) -> Option<SectorId> {
         let level = self.level.as_ref()?;
@@ -283,16 +319,28 @@ impl GameState {
     }
     fn next_highest_floor(&self, sector: SectorId, current: Fixed) -> Fixed {
         let level = self.level.as_ref().unwrap();
-        let mut heights = Vec::new();
+        let mut heights: Vec<Fixed> = Vec::new();
         for &line_id in &level.sectors[sector.index()].lines {
             if let Some(other) = self.next_sector(line_id, sector) {
                 let h = level.sectors[other.index()].floor_height;
-                if h > current && !heights.contains(&h) {
+                if h > current {
                     heights.push(h);
+                }
+                if heights.len() >= 20 {
+                    break;
                 }
             }
         }
-        heights.into_iter().min().unwrap_or(current)
+        let mut min = current;
+        if let Some(&first) = heights.first() {
+            min = first;
+            for &h in &heights[1..] {
+                if h < min {
+                    min = h;
+                }
+            }
+        }
+        min
     }
     fn lowest_ceiling_surrounding(&self, sector: SectorId) -> Fixed {
         let level = self.level.as_ref().unwrap();
@@ -404,11 +452,15 @@ impl GameState {
                 }
                 9 => self.totalsecret += 1,
                 10 => {
+                    // P_SpawnDoorCloseIn30
                     self.level.as_mut().unwrap().sectors[i].special = 0;
+                    let top = self
+                        .lowest_ceiling_surrounding(sector)
+                        .wrapping_sub(4 * FRACUNIT);
                     self.push_door(VerticalDoor {
                         sector,
-                        kind: DOOR_CLOSE,
-                        top_height: self.level.as_ref().unwrap().sectors[i].ceiling_height,
+                        kind: DOOR_NORMAL,
+                        top_height: top,
                         speed: VDOORSPEED,
                         direction: 0,
                         top_wait: VDOORWAIT,
@@ -446,7 +498,7 @@ impl GameState {
                         kind: DOOR_RAISEIN5MINS,
                         top_height: top,
                         speed: VDOORSPEED,
-                        direction: 0,
+                        direction: 2,
                         top_wait: VDOORWAIT,
                         top_countdown: 5 * 60 * 35,
                         removed: false,
@@ -460,7 +512,7 @@ impl GameState {
                         kind: LIGHT_FIREFLICKER,
                         count: 4,
                         max_light: light,
-                        min_light: min.min(light),
+                        min_light: min,
                         maxtime: 0,
                         mintime: 0,
                         darktime: 0,
@@ -472,94 +524,115 @@ impl GameState {
                 _ => {}
             }
         }
+
+        // Init line specials (scrolling walls, special 48).
+        self.line_specials.clear();
+        let scroll_lines: Vec<LineId> = self
+            .level
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.special == 48)
+            .map(|(i, _)| LineId(i))
+            .collect();
+        self.line_specials = scroll_lines;
     }
 
     /// Door line special handling (`EV_VerticalDoor`).
     pub fn ev_vertical_door(&mut self, line_id: LineId, thing: MobjId) -> bool {
-        let level = self.level.as_ref().unwrap();
-        let line = &level.lines[line_id.index()];
-        if line.back_sector.is_none() {
-            return false;
-        }
-        let side = point_on_side(
-            level,
-            self.mobjs[thing.index()].x,
-            self.mobjs[thing.index()].y,
-            line_id,
-        );
-        let sector = if side == 0 {
-            line.back_sector.unwrap()
-        } else {
-            line.front_sector.unwrap()
+        let (special, side1, front_sector) = {
+            let level = self.level.as_ref().unwrap();
+            let line = &level.lines[line_id.index()];
+            (line.special, line.side_num[1], line.front_sector)
         };
-        let special = line.special;
         let player_idx = self.mobjs[thing.index()].player;
-        let locked_key = match special {
+
+        // Check for locks (keycard OR skull key).
+        let lock = match special {
             26 | 32 => Some(0usize),
-            27 | 34 => Some(1),
-            28 | 33 => Some(2),
+            27 | 34 => Some(1usize),
+            28 | 33 => Some(2usize),
             _ => None,
         };
-        if let Some(key) = locked_key {
-            if player_idx.is_none() {
+        if let Some(color) = lock {
+            let Some(pi) = player_idx else {
                 return false;
-            }
-            if !self.players[player_idx.unwrap()].cards[key] {
-                if let Some(pi) = player_idx {
-                    self.players[pi].message = Some("You need a key.".into());
-                }
+            };
+            let have = match color {
+                0 => self.players[pi].cards[0] || self.players[pi].cards[3],
+                1 => self.players[pi].cards[1] || self.players[pi].cards[4],
+                _ => self.players[pi].cards[2] || self.players[pi].cards[5],
+            };
+            if !have {
+                let msg = match color {
+                    0 => "You need a blue key to open this door",
+                    1 => "You need a yellow key to open this door",
+                    _ => "You need a red key to open this door",
+                };
+                self.players[pi].message = Some(msg.to_string());
                 self.start_sound(None, SFX_OOF);
                 return false;
             }
         }
-        let kind = match special {
-            117 => DOOR_BLAZERAISE,
-            118 => DOOR_BLAZEOPEN,
-            31..=34 => DOOR_OPEN,
-            26..=28 => DOOR_NORMAL,
-            _ => DOOR_NORMAL,
+
+        let sector = match usize::try_from(side1) {
+            Ok(si) if si < self.level.as_ref().unwrap().sides.len() => {
+                Some(self.level.as_ref().unwrap().sides[si].sector)
+            }
+            _ => None,
+        }
+        .or(front_sector);
+        let Some(sector) = sector else {
+            return false;
         };
-        if let Some(idx) = self.door_for_sector(sector) {
-            match special {
-                1 | 26 | 27 | 28 | 117 => {
-                    if self.doors[idx].direction == -1 {
-                        self.doors[idx].direction = 1;
-                        return true;
-                    }
-                    if player_idx.is_none() {
+
+        // If the sector has an active door, use it for the "use" door
+        // specials (C `sec->specialdata` branch).
+        if matches!(special, 1 | 26 | 27 | 28 | 117) {
+            if let Some(idx) = self.door_for_sector(sector) {
+                if self.doors[idx].direction == -1 {
+                    self.doors[idx].direction = 1;
+                } else {
+                    if self.mobjs[thing.index()].player.is_none() {
                         return false;
                     }
                     self.doors[idx].direction = -1;
-                    return true;
                 }
-                _ => return false,
+                return true;
             }
+            if self.sector_has_mover(sector) {
+                return false;
+            }
+        }
+
+        let sound = match special {
+            117 | 118 => SFX_BDOPN,
+            _ => SFX_DOROPN,
+        };
+        self.start_sound(Some(SoundOrigin::Sector(sector)), sound);
+
+        let (kind, speed, clear_special) = match special {
+            1 | 26 | 27 | 28 => (DOOR_NORMAL, VDOORSPEED, false),
+            31..=34 => (DOOR_OPEN, VDOORSPEED, true),
+            117 => (DOOR_BLAZERAISE, VDOORSPEED * 4, false),
+            118 => (DOOR_BLAZEOPEN, VDOORSPEED * 4, true),
+            _ => (DOOR_NORMAL, VDOORSPEED, false),
+        };
+        if clear_special {
+            self.level.as_mut().unwrap().lines[line_id.index()].special = 0;
         }
         let top = self
             .lowest_ceiling_surrounding(sector)
             .wrapping_sub(4 * FRACUNIT);
-        if top <= self.level.as_ref().unwrap().sectors[sector.index()].ceiling_height {
-            return false;
-        }
-        let speed = if kind >= DOOR_BLAZERAISE {
-            VDOORSPEED * 4
-        } else {
-            VDOORSPEED
-        };
-        let top_wait = VDOORWAIT;
-        let sound = if special == 117 || special == 118 {
-            SFX_BDOPN
-        } else {
-            SFX_DOROPN
-        };
-        self.start_sound(Some(SoundOrigin::Sector(sector)), sound);
         self.push_door(VerticalDoor {
             sector,
             kind,
             top_height: top,
             speed,
             direction: 1,
-            top_wait,
+            top_wait: VDOORWAIT,
             top_countdown: 0,
             removed: false,
         });
@@ -568,49 +641,52 @@ impl GameState {
 
     fn ev_do_door_tag(&mut self, line_id: LineId, kind: i32) -> bool {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
+        self.ev_do_door_tag_value(tag, kind)
+    }
+
+    pub(crate) fn ev_do_door_tag_value(&mut self, tag: i16, kind: i32) -> bool {
         let sectors = self.sectors_with_tag(tag);
-        let mut any = false;
+        let mut rtn = false;
         for sector in sectors {
-            if self.door_for_sector(sector).is_some() {
+            if self.sector_has_mover(sector) {
                 continue;
             }
-            let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
-            let ceiling_height = sec.ceiling_height;
+            let sec_ceiling = self.level.as_ref().unwrap().sectors[sector.index()].ceiling_height;
             let top = self
                 .lowest_ceiling_surrounding(sector)
                 .wrapping_sub(4 * FRACUNIT);
-            let (speed, top_wait, direction, top_height) = match kind {
-                DOOR_BLAZECLOSE => (VDOORSPEED * 4, VDOORWAIT, -1, top),
-                DOOR_CLOSE => (VDOORSPEED, VDOORWAIT, -1, top),
-                DOOR_CLOSE30THENOPEN => (VDOORSPEED, VDOORWAIT, -1, sec.ceiling_height),
-                DOOR_BLAZERAISE | DOOR_BLAZEOPEN => (VDOORSPEED * 4, VDOORWAIT, 1, top),
-                _ => (VDOORSPEED, VDOORWAIT, 1, top),
+            let (speed, direction, top_height) = match kind {
+                DOOR_BLAZECLOSE => (VDOORSPEED * 4, -1, top),
+                DOOR_CLOSE => (VDOORSPEED, -1, top),
+                DOOR_CLOSE30THENOPEN => (VDOORSPEED, -1, sec_ceiling),
+                DOOR_BLAZERAISE | DOOR_BLAZEOPEN => (VDOORSPEED * 4, 1, top),
+                _ => (VDOORSPEED, 1, top),
             };
+            rtn = true;
+            let origin = Some(SoundOrigin::Sector(sector));
+            match kind {
+                DOOR_BLAZECLOSE => self.start_sound(origin, SFX_BDCLS),
+                DOOR_CLOSE | DOOR_CLOSE30THENOPEN => self.start_sound(origin, SFX_DORCLS),
+                DOOR_BLAZERAISE | DOOR_BLAZEOPEN if top_height != sec_ceiling => {
+                    self.start_sound(origin, SFX_BDOPN);
+                }
+                DOOR_NORMAL | DOOR_OPEN if top_height != sec_ceiling => {
+                    self.start_sound(origin, SFX_DOROPN);
+                }
+                _ => {}
+            }
             self.push_door(VerticalDoor {
                 sector,
                 kind,
                 top_height,
                 speed,
                 direction,
-                top_wait,
+                top_wait: VDOORWAIT,
                 top_countdown: 0,
                 removed: false,
             });
-            let origin = Some(SoundOrigin::Sector(sector));
-            match kind {
-                DOOR_BLAZECLOSE => self.start_sound(origin, SFX_BDCLS),
-                DOOR_CLOSE | DOOR_CLOSE30THENOPEN => self.start_sound(origin, SFX_DORCLS),
-                DOOR_BLAZERAISE | DOOR_BLAZEOPEN if top_height != ceiling_height => {
-                    self.start_sound(origin, SFX_BDOPN);
-                }
-                DOOR_NORMAL | DOOR_OPEN if top_height != ceiling_height => {
-                    self.start_sound(origin, SFX_DOROPN);
-                }
-                _ => {}
-            }
-            any = true;
         }
-        any
+        rtn
     }
 
     pub fn run_door(&mut self, id: DoorId) {
@@ -822,9 +898,7 @@ impl GameState {
                 }
                 let block = y as usize * width as usize + x as usize;
                 for id in &self.level.as_ref().unwrap().blockmap.block_links[block] {
-                    if !ids.contains(id) {
-                        ids.push(*id);
-                    }
+                    ids.push(*id);
                 }
             }
         }
@@ -908,10 +982,12 @@ impl GameState {
             self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
         }
         if result == 2 {
-            if kind == FLOOR_LOWERANDCHANGE || kind == FLOOR_RAISEFLOOR24ANDCHANGE {
+            if (direction == 1 && kind == FLOOR_DONUTRAISE)
+                || (direction == -1 && kind == FLOOR_LOWERANDCHANGE)
+            {
                 let s = &mut self.level.as_mut().unwrap().sectors[sector.index()];
-                s.floor_pic = texture;
                 s.special = newspecial;
+                s.floor_pic = texture;
             }
             self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
             self.floors[id.index()].removed = true;
@@ -919,56 +995,86 @@ impl GameState {
     }
 
     pub fn run_ceiling(&mut self, id: CeilingId) {
-        let (sector, speed, dest, direction, kind) = {
+        let (sector, kind, direction) = {
             let c = &self.ceilings[id.index()];
-            (
-                c.sector,
-                c.speed,
-                if c.direction == 1 {
-                    c.top_height
-                } else {
-                    c.bottom_height
-                },
-                c.direction,
-                c.kind,
-            )
+            (c.sector, c.kind, c.direction)
         };
-        let crush = self.ceilings[id.index()].crush;
-        let result = self.plane_move(sector, speed, dest, crush, false, direction);
-        if direction != 0 && self.leveltime & 7 == 0 && kind != CEIL_SILENTCRUSHANDRAISE {
-            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
-        }
-        if result == 2 {
-            let removed = !matches!(
-                kind,
-                CEIL_CRUSHANDRAISE | CEIL_FASTCRUSHANDRAISE | CEIL_SILENTCRUSHANDRAISE
-            );
-            if removed {
-                self.ceilings[id.index()].removed = true;
-            } else {
-                if kind == CEIL_SILENTCRUSHANDRAISE {
-                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
+        match direction {
+            0 => {}
+            1 => {
+                let (speed, dest) = {
+                    let c = &self.ceilings[id.index()];
+                    (c.speed, c.top_height)
+                };
+                let res = self.plane_move(sector, speed, dest, false, false, 1);
+                if self.leveltime & 7 == 0 && kind != CEIL_SILENTCRUSHANDRAISE {
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
                 }
-                let c = &mut self.ceilings[id.index()];
-                c.direction = -c.direction;
-                let (bottom, top) = (c.bottom_height, c.top_height);
-                if c.direction == 1 {
-                    /* now raising */
-                    c.top_height = top;
-                } else {
-                    c.bottom_height = bottom;
+                if res == 2 {
+                    match kind {
+                        CEIL_RAISETOHIGHEST => {
+                            self.ceilings[id.index()].removed = true;
+                        }
+                        CEIL_SILENTCRUSHANDRAISE => {
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
+                            self.ceilings[id.index()].direction = -1;
+                        }
+                        CEIL_FASTCRUSHANDRAISE | CEIL_CRUSHANDRAISE => {
+                            self.ceilings[id.index()].direction = -1;
+                        }
+                        _ => {}
+                    }
                 }
             }
+            -1 => {
+                let (speed, dest, crush) = {
+                    let c = &self.ceilings[id.index()];
+                    (c.speed, c.bottom_height, c.crush)
+                };
+                let res = self.plane_move(sector, speed, dest, crush, false, -1);
+                if self.leveltime & 7 == 0 && kind != CEIL_SILENTCRUSHANDRAISE {
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
+                }
+                if res == 2 {
+                    match kind {
+                        CEIL_SILENTCRUSHANDRAISE => {
+                            self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTOP);
+                            self.ceilings[id.index()].speed = FRACUNIT;
+                            self.ceilings[id.index()].direction = 1;
+                        }
+                        CEIL_CRUSHANDRAISE => {
+                            self.ceilings[id.index()].speed = FRACUNIT;
+                            self.ceilings[id.index()].direction = 1;
+                        }
+                        CEIL_FASTCRUSHANDRAISE => {
+                            self.ceilings[id.index()].direction = 1;
+                        }
+                        CEIL_LOWERANDCRUSH | CEIL_LOWERTOFLOOR => {
+                            self.ceilings[id.index()].removed = true;
+                        }
+                        _ => {}
+                    }
+                } else if res == 1 {
+                    match kind {
+                        CEIL_SILENTCRUSHANDRAISE | CEIL_CRUSHANDRAISE | CEIL_LOWERANDCRUSH => {
+                            self.ceilings[id.index()].speed = FRACUNIT / 8;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
     pub fn run_plat(&mut self, id: PlatId) {
-        let (sector, speed, low, high, wait, mut count, mut status, kind, crush) = {
+        let (sector, speed, low, high, wait, mut count, mut status, kind) = {
             let p = &self.plats[id.index()];
             (
-                p.sector, p.speed, p.low, p.high, p.wait, p.count, p.status, p.kind, p.crush,
+                p.sector, p.speed, p.low, p.high, p.wait, p.count, p.status, p.kind,
             )
         };
+        let crush = self.plats[id.index()].crush;
         let mut removed = false;
         match status {
             UP => {
@@ -1013,6 +1119,7 @@ impl GameState {
                     self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
                 }
             }
+            IN_STASIS => {}
             _ => {}
         }
         let p = &mut self.plats[id.index()];
@@ -1102,72 +1209,145 @@ impl GameState {
     }
 
     fn ev_do_floor_tag(&mut self, line_id: LineId, kind: i32) -> bool {
-        let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
+        let (tag, front_sector) = {
+            let level = self.level.as_ref().unwrap();
+            let line = &level.lines[line_id.index()];
+            let front = line.front_sector.or_else(|| {
+                usize::try_from(line.side_num[0])
+                    .ok()
+                    .filter(|&i| i < level.sides.len())
+                    .map(|i| level.sides[i].sector)
+            });
+            (line.tag, front)
+        };
+        self.ev_do_floor_tag_value(tag, kind, front_sector)
+    }
+
+    pub(crate) fn ev_do_floor_tag_value(
+        &mut self,
+        tag: i16,
+        kind: i32,
+        front_sector: Option<SectorId>,
+    ) -> bool {
         let sectors = self.sectors_with_tag(tag);
-        let mut any = false;
+        let mut rtn = false;
         for sector in sectors {
-            if self.floor_for_sector(sector).is_some() {
+            if self.sector_has_mover(sector) {
                 continue;
             }
-            let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
-            let (dest, direction, speed, newspecial, texture) = match kind {
-                FLOOR_LOWERFLOORTOLOWEST => (
-                    self.lowest_floor_surrounding(sector),
-                    -1,
-                    FRACUNIT,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_TURBOLOWER => (
-                    self.highest_floor_surrounding(sector),
-                    -1,
-                    FRACUNIT * 4,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_LOWERFLOOR | FLOOR_LOWERANDCHANGE => (
-                    self.highest_floor_surrounding(sector),
-                    -1,
-                    FRACUNIT,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_RAISEFLOOR => (sec.ceiling_height, 1, FRACUNIT, 0, sec.floor_pic),
-                FLOOR_RAISEFLOORTONEAREST => (
-                    self.next_highest_floor(sector, sec.floor_height),
-                    1,
-                    FRACUNIT,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_RAISEFLOOR24 | FLOOR_RAISEFLOOR24ANDCHANGE => (
-                    sec.floor_height.wrapping_add(24 * FRACUNIT),
-                    1,
-                    FRACUNIT,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_RAISEFLOORCRUSH => (
-                    sec.ceiling_height.wrapping_sub(8 * FRACUNIT),
-                    1,
-                    FRACUNIT * 2,
-                    0,
-                    sec.floor_pic,
-                ),
-                FLOOR_RAISEFLOORTURBO => (sec.ceiling_height, 1, FRACUNIT * 4, 0, sec.floor_pic),
-                FLOOR_RAISEFLOOR512 => (
-                    sec.floor_height.wrapping_add(512 * FRACUNIT),
-                    1,
-                    FRACUNIT * 2,
-                    0,
-                    sec.floor_pic,
-                ),
-                _ => (sec.floor_height, 1, FRACUNIT, 0, sec.floor_pic),
+            let (sec_floor, sec_ceil, sec_floor_pic) = {
+                let s = &self.level.as_ref().unwrap().sectors[sector.index()];
+                (s.floor_height, s.ceiling_height, s.floor_pic)
             };
+            let mut newspecial: i16 = 0;
+            let mut texture = sec_floor_pic;
+            let (dest, direction, speed, crush) = match kind {
+                FLOOR_LOWERFLOOR => (self.highest_floor_surrounding(sector), -1, FRACUNIT, false),
+                FLOOR_LOWERFLOORTOLOWEST => {
+                    (self.lowest_floor_surrounding(sector), -1, FRACUNIT, false)
+                }
+                FLOOR_TURBOLOWER => {
+                    let mut dest = self.highest_floor_surrounding(sector);
+                    if dest != sec_floor {
+                        dest = dest.wrapping_add(8 * FRACUNIT);
+                    }
+                    (dest, -1, FRACUNIT * 4, false)
+                }
+                FLOOR_RAISEFLOOR | FLOOR_RAISEFLOORCRUSH => {
+                    let mut dest = self.lowest_ceiling_surrounding(sector);
+                    if dest > sec_ceil {
+                        dest = sec_ceil;
+                    }
+                    if kind == FLOOR_RAISEFLOORCRUSH {
+                        dest = dest.wrapping_sub(8 * FRACUNIT);
+                    }
+                    (dest, 1, FRACUNIT, kind == FLOOR_RAISEFLOORCRUSH)
+                }
+                FLOOR_RAISEFLOORTURBO => (
+                    self.next_highest_floor(sector, sec_floor),
+                    1,
+                    FRACUNIT * 4,
+                    false,
+                ),
+                FLOOR_RAISEFLOORTONEAREST => (
+                    self.next_highest_floor(sector, sec_floor),
+                    1,
+                    FRACUNIT,
+                    false,
+                ),
+                FLOOR_RAISEFLOOR24 => (sec_floor.wrapping_add(24 * FRACUNIT), 1, FRACUNIT, false),
+                FLOOR_RAISEFLOOR512 => (sec_floor.wrapping_add(512 * FRACUNIT), 1, FRACUNIT, false),
+                FLOOR_RAISEFLOOR24ANDCHANGE => {
+                    if let Some(fs) = front_sector {
+                        let s = &self.level.as_ref().unwrap().sectors[fs.index()];
+                        texture = s.floor_pic;
+                        newspecial = s.special;
+                        let target = &mut self.level.as_mut().unwrap().sectors[sector.index()];
+                        target.floor_pic = texture;
+                        target.special = newspecial;
+                    }
+                    (sec_floor.wrapping_add(24 * FRACUNIT), 1, FRACUNIT, false)
+                }
+                FLOOR_RAISETOTEXTURE => {
+                    let mut minsize: Fixed = i32::MAX;
+                    let level = self.level.as_ref().unwrap();
+                    let lines = level.sectors[sector.index()].lines.clone();
+                    for line_id in lines {
+                        let line = &level.lines[line_id.index()];
+                        if line.flags & ML_TWOSIDED == 0 {
+                            continue;
+                        }
+                        for &raw_side in &line.side_num {
+                            if let Ok(si) = usize::try_from(raw_side)
+                                && si < level.sides.len()
+                            {
+                                let tex = level.sides[si].bottom_texture;
+                                let h = self.texture_height(tex);
+                                if h < minsize {
+                                    minsize = h;
+                                }
+                            }
+                        }
+                    }
+                    (sec_floor.wrapping_add(minsize), 1, FRACUNIT, false)
+                }
+                FLOOR_LOWERANDCHANGE => {
+                    let dest = self.lowest_floor_surrounding(sector);
+                    texture = sec_floor_pic;
+                    let level = self.level.as_ref().unwrap();
+                    let lines = level.sectors[sector.index()].lines.clone();
+                    for line_id in lines {
+                        let line = &level.lines[line_id.index()];
+                        if line.flags & ML_TWOSIDED == 0 {
+                            continue;
+                        }
+                        let s0 = usize::try_from(line.side_num[0])
+                            .ok()
+                            .and_then(|i| level.sides.get(i))
+                            .map(|s| s.sector);
+                        let s1 = usize::try_from(line.side_num[1])
+                            .ok()
+                            .and_then(|i| level.sides.get(i))
+                            .map(|s| s.sector);
+                        let other = if s0 == Some(sector) { s1 } else { s0 };
+                        if let Some(other) = other {
+                            let other_sec = &level.sectors[other.index()];
+                            if other_sec.floor_height == dest {
+                                texture = other_sec.floor_pic;
+                                newspecial = other_sec.special;
+                                break;
+                            }
+                        }
+                    }
+                    (dest, -1, FRACUNIT, false)
+                }
+                _ => (sec_floor, 1, FRACUNIT, false),
+            };
+            rtn = true;
             self.push_floor(FloorMove {
                 sector,
                 kind,
-                crush: kind == FLOOR_RAISEFLOORCRUSH,
+                crush,
                 direction,
                 newspecial,
                 texture,
@@ -1175,53 +1355,98 @@ impl GameState {
                 speed,
                 removed: false,
             });
-            any = true;
         }
-        any
+        rtn
     }
 
     fn ev_build_stairs(&mut self, line_id: LineId, turbo: bool) -> bool {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
         let sectors = self.sectors_with_tag(tag);
-        if sectors.is_empty() {
-            return false;
-        }
-        let mut height = self.level.as_ref().unwrap().sectors[sectors[0].index()].floor_height;
-        let step = if turbo { 16 * FRACUNIT } else { 8 * FRACUNIT };
-        let speed = if turbo { FRACUNIT * 2 } else { FRACUNIT / 4 };
-        let mut any = false;
-        for sector in sectors {
-            if self.floor_for_sector(sector).is_some() {
+        let (stairsize, speed) = if turbo {
+            (16 * FRACUNIT, FRACUNIT * 4)
+        } else {
+            (8 * FRACUNIT, FRACUNIT / 4)
+        };
+        let mut rtn = false;
+        for start in sectors {
+            if self.sector_has_mover(start) {
                 continue;
             }
-            height = height.wrapping_add(step);
-            let s = &self.level.as_ref().unwrap().sectors[sector.index()];
-            let texture = s.floor_pic;
-            let newspecial = s.special;
+            let start_floor = self.level.as_ref().unwrap().sectors[start.index()].floor_height;
+            let texture = self.level.as_ref().unwrap().sectors[start.index()].floor_pic;
+            let mut height = start_floor.wrapping_add(stairsize);
+            rtn = true;
+            let mut current = start;
             self.push_floor(FloorMove {
-                sector,
+                sector: current,
                 kind: FLOOR_RAISEFLOOR,
                 crush: false,
                 direction: 1,
-                newspecial,
+                newspecial: 0,
                 texture,
                 dest_height: height,
                 speed,
                 removed: false,
             });
-            any = true;
+            loop {
+                let mut next_sector = None;
+                let lines = self.level.as_ref().unwrap().sectors[current.index()]
+                    .lines
+                    .clone();
+                for line_id in lines {
+                    let (twosided, front, back) = {
+                        let level = self.level.as_ref().unwrap();
+                        let line = &level.lines[line_id.index()];
+                        (
+                            line.flags & ML_TWOSIDED != 0,
+                            line.front_sector,
+                            line.back_sector,
+                        )
+                    };
+                    if !twosided {
+                        continue;
+                    }
+                    if front != Some(current) {
+                        continue;
+                    }
+                    let Some(back) = back else { continue };
+                    if self.level.as_ref().unwrap().sectors[back.index()].floor_pic != texture {
+                        continue;
+                    }
+                    height = height.wrapping_add(stairsize);
+                    if self.sector_has_mover(back) {
+                        continue;
+                    }
+                    next_sector = Some(back);
+                    break;
+                }
+                let Some(next) = next_sector else { break };
+                self.push_floor(FloorMove {
+                    sector: next,
+                    kind: FLOOR_RAISEFLOOR,
+                    crush: false,
+                    direction: 1,
+                    newspecial: 0,
+                    texture,
+                    dest_height: height,
+                    speed,
+                    removed: false,
+                });
+                current = next;
+            }
         }
-        any
+        rtn
     }
 
     fn ev_do_donut(&mut self, line_id: LineId) -> bool {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
         let sectors = self.sectors_with_tag(tag);
-        let mut any = false;
+        let mut rtn = false;
         for s1 in sectors {
-            if self.floor_for_sector(s1).is_some() {
+            if self.sector_has_mover(s1) {
                 continue;
             }
+            rtn = true;
             let Some(first_line) = self.level.as_ref().unwrap().sectors[s1.index()]
                 .lines
                 .first()
@@ -1244,17 +1469,17 @@ impl GameState {
                     continue;
                 }
                 let Some(s3) = back else { continue };
-                let (s3_floor, s3_floor_pic) = {
+                let (s3_floor, s3_pic) = {
                     let sec = &self.level.as_ref().unwrap().sectors[s3.index()];
                     (sec.floor_height, sec.floor_pic)
                 };
                 self.push_floor(FloorMove {
                     sector: s2,
-                    kind: FLOOR_RAISEFLOOR,
+                    kind: FLOOR_DONUTRAISE,
                     crush: false,
                     direction: 1,
                     newspecial: 0,
-                    texture: s3_floor_pic,
+                    texture: s3_pic,
                     dest_height: s3_floor,
                     speed: FRACUNIT / 2,
                     removed: false,
@@ -1265,101 +1490,194 @@ impl GameState {
                     crush: false,
                     direction: -1,
                     newspecial: 0,
-                    texture: s3_floor_pic,
+                    texture: s3_pic,
                     dest_height: s3_floor,
                     speed: FRACUNIT / 2,
                     removed: false,
                 });
-                any = true;
                 break;
             }
         }
-        any
+        rtn
     }
 
     fn ev_do_ceiling_tag(&mut self, line_id: LineId, kind: i32) -> bool {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
-        let sectors = self.sectors_with_tag(tag);
-        let mut any = false;
-        for sector in sectors {
-            let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
-            let (bottom, top, direction, speed) = match kind {
-                CEIL_LOWERTOFLOOR | CEIL_LOWERANDCRUSH => {
-                    (sec.floor_height, sec.ceiling_height, -1, FRACUNIT)
+        self.ev_do_ceiling_tag_value(tag, kind)
+    }
+
+    fn ev_do_ceiling_tag_value(&mut self, tag: i16, kind: i32) -> bool {
+        if matches!(
+            kind,
+            CEIL_FASTCRUSHANDRAISE | CEIL_SILENTCRUSHANDRAISE | CEIL_CRUSHANDRAISE
+        ) {
+            for c in &mut self.ceilings {
+                if !c.removed && c.tag == i32::from(tag) && c.direction == 0 {
+                    c.direction = c.old_direction;
                 }
+            }
+        }
+        let sectors = self.sectors_with_tag(tag);
+        let mut rtn = false;
+        for sector in sectors {
+            if self.sector_has_mover(sector) {
+                continue;
+            }
+            let (sec_floor, sec_ceil, sec_tag) = {
+                let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
+                (sec.floor_height, sec.ceiling_height, sec.tag)
+            };
+            let (bottom, top, direction, speed, crush) = match kind {
+                CEIL_FASTCRUSHANDRAISE => (
+                    sec_floor.wrapping_add(8 * FRACUNIT),
+                    sec_ceil,
+                    -1,
+                    FRACUNIT * 2,
+                    true,
+                ),
+                CEIL_SILENTCRUSHANDRAISE | CEIL_CRUSHANDRAISE => (
+                    sec_floor.wrapping_add(8 * FRACUNIT),
+                    sec_ceil,
+                    -1,
+                    FRACUNIT,
+                    true,
+                ),
+                CEIL_LOWERANDCRUSH => (
+                    sec_floor.wrapping_add(8 * FRACUNIT),
+                    sec_ceil,
+                    -1,
+                    FRACUNIT,
+                    false,
+                ),
+                CEIL_LOWERTOFLOOR => (sec_floor, sec_ceil, -1, FRACUNIT, false),
                 CEIL_RAISETOHIGHEST => (
-                    sec.ceiling_height,
+                    sec_floor,
                     self.highest_ceiling_surrounding(sector),
                     1,
                     FRACUNIT,
+                    false,
                 ),
-                CEIL_FASTCRUSHANDRAISE => (sec.floor_height, sec.ceiling_height, -1, FRACUNIT * 4),
-                _ => (sec.floor_height, sec.ceiling_height, -1, FRACUNIT),
+                _ => (sec_floor, sec_ceil, -1, FRACUNIT, false),
             };
+            rtn = true;
+            let old_direction = direction;
             self.push_ceiling(CeilingMove {
                 sector,
                 kind,
                 bottom_height: bottom,
                 top_height: top,
                 speed,
-                crush: kind != CEIL_RAISETOHIGHEST,
+                crush,
                 direction,
-                tag: self.level.as_ref().unwrap().lines[line_id.index()].tag as i32,
-                old_direction: direction,
+                tag: i32::from(sec_tag),
+                old_direction,
                 removed: false,
             });
-            any = true;
         }
-        any
+        rtn
     }
 
     fn ev_do_plat_tag(&mut self, line_id: LineId, kind: i32, amount: i32) -> bool {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
-        let sectors = self.sectors_with_tag(tag);
         let front_floor_pic = {
-            let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-            let side_idx = usize::try_from(line.side_num[0]).unwrap_or(0);
-            let side = &self.level.as_ref().unwrap().sides[side_idx];
-            let sec = side.sector;
-            self.level.as_ref().unwrap().sectors[sec.index()].floor_pic
+            let level = self.level.as_ref().unwrap();
+            let line = &level.lines[line_id.index()];
+            usize::try_from(line.side_num[0])
+                .ok()
+                .and_then(|i| level.sides.get(i))
+                .map(|s| level.sectors[s.sector.index()].floor_pic)
+                .unwrap_or_else(|| {
+                    line.front_sector
+                        .map(|s| level.sectors[s.index()].floor_pic)
+                        .unwrap_or(0)
+                })
         };
-        let mut any = false;
+        if kind == PLAT_PERPETUALRAISE {
+            let len = self.plats.len();
+            for i in 0..len {
+                if !self.plats[i].removed
+                    && self.plats[i].tag == i32::from(tag)
+                    && self.plats[i].status == IN_STASIS
+                {
+                    let old = self.plat_old_status(i);
+                    self.plats[i].status = old;
+                }
+            }
+        }
+        let sectors = self.sectors_with_tag(tag);
+        let mut rtn = false;
         for sector in sectors {
-            if self.plat_for_sector(sector).is_some() {
+            if self.sector_has_mover(sector) {
                 continue;
             }
-            let (floor_h, ceil_h) = {
-                let sec = &self.level.as_ref().unwrap().sectors[sector.index()];
-                (sec.floor_height, sec.ceiling_height)
-            };
-            let _ = ceil_h;
-            let mut low = self.lowest_floor_surrounding(sector);
-            if low > floor_h {
-                low = floor_h;
-            }
-            let mut high = self.highest_floor_surrounding(sector);
-            if high < floor_h {
-                high = floor_h;
-            }
-            let (speed, wait, status) = match kind {
+            let floor_h = self.level.as_ref().unwrap().sectors[sector.index()].floor_height;
+            let mut low = 0;
+            let mut high = 0;
+            let speed;
+            let mut wait = 0;
+            let status;
+            match kind {
                 PLAT_RAISETONEARESTANDCHANGE => {
+                    speed = FRACUNIT / 2;
                     high = self.next_highest_floor(sector, floor_h);
+                    wait = 0;
+                    status = UP;
                     let sec = &mut self.level.as_mut().unwrap().sectors[sector.index()];
                     sec.floor_pic = front_floor_pic;
                     sec.special = 0;
-                    (FRACUNIT / 2, 0, UP)
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
                 }
                 PLAT_RAISEANDCHANGE => {
-                    high = floor_h.wrapping_add(amount * FRACUNIT);
-                    let sec = &mut self.level.as_mut().unwrap().sectors[sector.index()];
-                    sec.floor_pic = front_floor_pic;
-                    (FRACUNIT / 2, 0, UP)
+                    speed = FRACUNIT / 2;
+                    high = floor_h.wrapping_add(amount.wrapping_mul(FRACUNIT));
+                    wait = 0;
+                    status = UP;
+                    self.level.as_mut().unwrap().sectors[sector.index()].floor_pic =
+                        front_floor_pic;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_STNMOV);
                 }
-                PLAT_DOWNWAITUPSTAY => (FRACUNIT * 4, 35 * PLATWAIT, DOWN),
-                PLAT_BLAZEDWUS => (FRACUNIT * 8, 35 * PLATWAIT, DOWN),
-                PLAT_PERPETUALRAISE => (FRACUNIT, 35 * PLATWAIT, self.rng.p_random() & 1),
-                _ => (FRACUNIT, 35 * PLATWAIT, DOWN),
-            };
+                PLAT_DOWNWAITUPSTAY => {
+                    speed = FRACUNIT * 4;
+                    low = self.lowest_floor_surrounding(sector);
+                    if low > floor_h {
+                        low = floor_h;
+                    }
+                    high = floor_h;
+                    wait = 35 * PLATWAIT;
+                    status = DOWN;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
+                }
+                PLAT_BLAZEDWUS => {
+                    speed = FRACUNIT * 8;
+                    low = self.lowest_floor_surrounding(sector);
+                    if low > floor_h {
+                        low = floor_h;
+                    }
+                    high = floor_h;
+                    wait = 35 * PLATWAIT;
+                    status = DOWN;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
+                }
+                PLAT_PERPETUALRAISE => {
+                    speed = FRACUNIT;
+                    low = self.lowest_floor_surrounding(sector);
+                    if low > floor_h {
+                        low = floor_h;
+                    }
+                    high = self.highest_floor_surrounding(sector);
+                    if high < floor_h {
+                        high = floor_h;
+                    }
+                    wait = 35 * PLATWAIT;
+                    status = self.rng.p_random() & 1;
+                    self.start_sound(Some(SoundOrigin::Sector(sector)), SFX_PSTART);
+                }
+                _ => {
+                    speed = FRACUNIT;
+                    status = DOWN;
+                }
+            }
+            rtn = true;
             self.push_plat(Plat {
                 sector,
                 kind,
@@ -1370,49 +1688,113 @@ impl GameState {
                 count: 0,
                 status,
                 crush: false,
-                tag: tag as i32,
+                tag: i32::from(tag),
                 removed: false,
             });
-            let sound = match kind {
-                PLAT_RAISETONEARESTANDCHANGE | PLAT_RAISEANDCHANGE => SFX_STNMOV,
-                PLAT_DOWNWAITUPSTAY | PLAT_BLAZEDWUS | PLAT_PERPETUALRAISE => SFX_PSTART,
-                _ => SFX_NONE,
-            };
-            if sound != SFX_NONE {
-                self.start_sound(Some(SoundOrigin::Sector(sector)), sound);
-            }
-            any = true;
         }
-        any
+        rtn
+    }
+
+    fn ev_stop_plat(&mut self, line_id: LineId) {
+        let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
+        let len = self.plats.len();
+        if self.plat_old_status.len() < len {
+            self.plat_old_status.resize(len, UP);
+        }
+        for i in 0..len {
+            if !self.plats[i].removed
+                && self.plats[i].status != IN_STASIS
+                && self.plats[i].tag == i32::from(tag)
+            {
+                let status = self.plats[i].status;
+                self.set_plat_old_status(i, status);
+                self.plats[i].status = IN_STASIS;
+            }
+        }
+    }
+
+    fn ev_ceiling_crush_stop(&mut self, line_id: LineId) -> bool {
+        let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
+        let mut rtn = false;
+        for c in &mut self.ceilings {
+            if !c.removed && c.tag == i32::from(tag) && c.direction != 0 {
+                c.old_direction = c.direction;
+                c.direction = 0;
+                rtn = true;
+            }
+        }
+        rtn
+    }
+
+    fn ev_start_light_strobing(&mut self, line_id: LineId) {
+        let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
+        let sectors = self.sectors_with_tag(tag);
+        for sector in sectors {
+            if self.sector_has_mover(sector) {
+                continue;
+            }
+            let light = self.level.as_ref().unwrap().sectors[sector.index()].light_level as i32;
+            let mut min = self.min_surrounding_light(sector, light);
+            if min == light {
+                min = 0;
+            }
+            self.level.as_mut().unwrap().sectors[sector.index()].special = 0;
+            let count = (self.rng.p_random() & 7) + 1;
+            self.push_light(LightThinker {
+                sector,
+                kind: LIGHT_STROBE,
+                count,
+                max_light: light,
+                min_light: min,
+                maxtime: 0,
+                mintime: 0,
+                darktime: 35,
+                brighttime: 5,
+                direction: 0,
+                removed: false,
+            });
+        }
     }
 
     fn ev_light_turn_on(&mut self, line_id: LineId, bright: i32) {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
-        let sectors = self.sectors_with_tag(tag);
-        let mut max = 0i32;
-        if bright == 0 {
-            for s in &sectors {
-                max = max.max(self.level.as_ref().unwrap().sectors[s.index()].light_level as i32);
+        let mut bright = bright;
+        let num_sectors = self.level.as_ref().unwrap().sectors.len();
+        for i in 0..num_sectors {
+            if self.level.as_ref().unwrap().sectors[i].tag != tag {
+                continue;
             }
-        }
-        for s in sectors {
-            let light = if bright != 0 { bright } else { max };
-            self.level.as_mut().unwrap().sectors[s.index()].light_level = light as i16;
+            let sector = SectorId(i);
+            if bright == 0 {
+                let lines = self.level.as_ref().unwrap().sectors[i].lines.clone();
+                for line_id in lines {
+                    if let Some(other) = self.next_sector(line_id, sector) {
+                        let level =
+                            self.level.as_ref().unwrap().sectors[other.index()].light_level as i32;
+                        if level > bright {
+                            bright = level;
+                        }
+                    }
+                }
+            }
+            self.level.as_mut().unwrap().sectors[i].light_level = bright as i16;
         }
     }
 
     fn ev_turn_tag_lights_off(&mut self, line_id: LineId) {
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
-        let sectors = self.sectors_with_tag(tag);
-        let levels: Vec<i16> = sectors
-            .iter()
-            .map(|s| self.level.as_ref().unwrap().sectors[s.index()].light_level)
-            .collect();
-        for (idx, s) in sectors.iter().enumerate() {
-            let min = self.min_surrounding_light(*s, levels[idx] as i32);
-            self.level.as_mut().unwrap().sectors[s.index()].light_level = min as i16;
+        let num_sectors = self.level.as_ref().unwrap().sectors.len();
+        for i in 0..num_sectors {
+            if self.level.as_ref().unwrap().sectors[i].tag != tag {
+                continue;
+            }
+            let sector = SectorId(i);
+            let cur = self.level.as_ref().unwrap().sectors[i].light_level as i32;
+            let min = self.min_surrounding_light(sector, cur);
+            self.level.as_mut().unwrap().sectors[i].light_level = min as i16;
         }
     }
+
     fn min_surrounding_light(&self, sector: SectorId, max: i32) -> i32 {
         let mut min = max;
         let level = self.level.as_ref().unwrap();
@@ -1424,19 +1806,34 @@ impl GameState {
         min
     }
 
+    fn start_button(&mut self, line_id: LineId, where_: u8, btexture: usize) {
+        if self.buttons.iter().any(|b| b.line == line_id) {
+            return;
+        }
+        if self.buttons.len() >= MAXBUTTONS {
+            return;
+        }
+        self.buttons.push(Button {
+            line: line_id,
+            where_,
+            btexture,
+            timer: 35,
+        });
+    }
+
     pub fn change_switch_texture(&mut self, line_id: LineId, use_again: bool) {
         if !use_again {
             self.level.as_mut().unwrap().lines[line_id.index()].special = 0;
         }
-        let side_idx = {
-            let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-            match usize::try_from(line.side_num[0]) {
-                Ok(i) => i,
-                Err(_) => return,
-            }
+        let (side_idx, line_special, front_sector) = {
+            let level = self.level.as_ref().unwrap();
+            let line = &level.lines[line_id.index()];
+            let side_idx = match usize::try_from(line.side_num[0]) {
+                Ok(i) if i < level.sides.len() => i,
+                _ => return,
+            };
+            (side_idx, line.special, line.front_sector)
         };
-        let line_special = self.level.as_ref().unwrap().lines[line_id.index()].special;
-        let front_sector = self.level.as_ref().unwrap().lines[line_id.index()].front_sector;
         let sound = if line_special == 11 {
             SFX_SWTCHX
         } else {
@@ -1447,57 +1844,83 @@ impl GameState {
             (s.top_texture, s.mid_texture, s.bottom_texture)
         };
         let episode = match self.game_mode {
-            GameMode::Shareware => 1,
+            GameMode::Registered => 2,
             GameMode::Commercial => 3,
-            _ => 2,
+            _ => 1,
         };
+        let mut entries: Vec<(usize, usize)> = Vec::new();
         for (name1, name2, ep) in SWITCHES {
             if *ep > episode {
                 continue;
             }
-            let id1 = match self.resources.check_texture_num_for_name(name1) {
-                Some(v) => v,
-                None => continue,
-            };
-            let id2 = match self.resources.check_texture_num_for_name(name2) {
-                Some(v) => v,
-                None => continue,
-            };
-            let (where_, which) = if top == id1 {
-                (0u8, 0usize)
-            } else if mid == id1 {
-                (1, 1)
-            } else if bot == id1 {
-                (2, 2)
-            } else {
+            let Some(id1) = self.resources.check_texture_num_for_name(name1) else {
                 continue;
             };
-            let texture = if which == 0 {
-                &mut self.level.as_mut().unwrap().sides[side_idx].top_texture
-            } else if which == 1 {
-                &mut self.level.as_mut().unwrap().sides[side_idx].mid_texture
-            } else {
-                &mut self.level.as_mut().unwrap().sides[side_idx].bottom_texture
+            let Some(id2) = self.resources.check_texture_num_for_name(name2) else {
+                continue;
             };
-            *texture = id2;
-            if use_again && !self.buttons.iter().any(|b| b.line == line_id) {
-                self.buttons.push(Button {
-                    line: line_id,
-                    where_,
-                    btexture: id1,
-                    timer: 35,
-                });
+            entries.push((id1, id2));
+            entries.push((id2, id1));
+        }
+        for (src, dst) in entries {
+            if top == src {
+                self.level.as_mut().unwrap().sides[side_idx].top_texture = dst;
+                if use_again {
+                    self.start_button(line_id, 0, src);
+                }
+                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
+                return;
+            } else if mid == src {
+                self.level.as_mut().unwrap().sides[side_idx].mid_texture = dst;
+                if use_again {
+                    self.start_button(line_id, 1, src);
+                }
+                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
+                return;
+            } else if bot == src {
+                self.level.as_mut().unwrap().sides[side_idx].bottom_texture = dst;
+                if use_again {
+                    self.start_button(line_id, 2, src);
+                }
+                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
+                return;
             }
-            self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
-            return;
         }
     }
 
-    /// `P_UseSpecialLine`. Returns whether the line was usable/relevant.
+    pub(crate) fn ev_do_locked_door(&mut self, line_id: LineId, kind: i32, thing: MobjId) -> bool {
+        let special = self.level.as_ref().unwrap().lines[line_id.index()].special;
+        let Some(pi) = self.mobjs[thing.index()].player else {
+            return false;
+        };
+        let (msg, have) = match special {
+            99 | 133 => (
+                "You need a blue key to activate this object",
+                self.players[pi].cards[0] || self.players[pi].cards[3],
+            ),
+            134 | 135 => (
+                "You need a red key to activate this object",
+                self.players[pi].cards[2] || self.players[pi].cards[5],
+            ),
+            136 | 137 => (
+                "You need a yellow key to activate this object",
+                self.players[pi].cards[1] || self.players[pi].cards[4],
+            ),
+            _ => ("", true),
+        };
+        if !have {
+            self.players[pi].message = Some(msg.to_string());
+            self.start_sound(None, SFX_OOF);
+            return false;
+        }
+        self.ev_do_door_tag(line_id, kind)
+    }
+
+    /// `P_UseSpecialLine` per `p_switch.c`.
     pub fn use_special_line(&mut self, thing: MobjId, line_id: LineId, side: usize) -> bool {
-        let (special, flags, tag) = {
+        let (special, flags) = {
             let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-            (line.special, line.flags, line.tag)
+            (line.special, line.flags)
         };
         if side != 0 && special != 124 {
             return false;
@@ -1511,141 +1934,241 @@ impl GameState {
                 return false;
             }
         }
-        let _ = tag;
         match special {
             1 | 26 | 27 | 28 | 31 | 32 | 33 | 34 | 117 | 118 => {
                 self.ev_vertical_door(line_id, thing);
             }
-            29 | 103 | 111 | 112 | 113 => {
-                let kind = if special == 112 {
-                    DOOR_BLAZEOPEN
-                } else if special == 113 {
-                    DOOR_BLAZECLOSE
-                } else if special == 111 {
-                    DOOR_BLAZERAISE
-                } else {
-                    DOOR_OPEN
-                };
-                if self.ev_do_door_tag(line_id, kind) {
+            7 => {
+                if self.ev_build_stairs(line_id, false) {
                     self.change_switch_texture(line_id, false);
                 }
             }
-            42 | 61 | 63 | 50 => {
-                let kind = if special == 42 {
-                    DOOR_CLOSE
-                } else if special == 61 {
-                    DOOR_OPEN
-                } else {
-                    DOOR_NORMAL
-                };
-                if self.ev_do_door_tag(line_id, kind) {
-                    self.change_switch_texture(line_id, special == 42);
+            9 => {
+                if self.ev_do_donut(line_id) {
+                    self.change_switch_texture(line_id, false);
                 }
             }
-            75 | 76 | 90 | 105 | 106 | 107 | 109 | 110 => {
-                let kind = match special {
-                    75 => DOOR_CLOSE,
-                    76 => DOOR_CLOSE30THENOPEN,
-                    90 => DOOR_NORMAL,
-                    105 => DOOR_BLAZERAISE,
-                    106 => DOOR_BLAZEOPEN,
-                    107 | 110 => DOOR_BLAZECLOSE,
-                    _ => DOOR_OPEN,
-                };
-                self.ev_do_door_tag(line_id, kind);
+            11 => {
+                self.change_switch_texture(line_id, false);
+                self.set_level_exit(false);
             }
-            114..=116 => {
-                let kind = if special == 114 {
-                    DOOR_BLAZERAISE
-                } else if special == 115 {
-                    DOOR_BLAZEOPEN
-                } else {
-                    DOOR_BLAZECLOSE
-                };
-                if self.ev_do_door_tag(line_id, kind) {
+            14 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISEANDCHANGE, 32) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            15 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISEANDCHANGE, 24) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            18 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTONEAREST) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            20 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            21 => {
+                if self.ev_do_plat_tag(line_id, PLAT_DOWNWAITUPSTAY, 0) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            23 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            29 => {
+                if self.ev_do_door_tag(line_id, DOOR_NORMAL) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            41 => {
+                if self.ev_do_ceiling_tag(line_id, CEIL_LOWERTOFLOOR) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            71 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_TURBOLOWER) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            49 => {
+                if self.ev_do_ceiling_tag(line_id, CEIL_CRUSHANDRAISE) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            50 => {
+                if self.ev_do_door_tag(line_id, DOOR_CLOSE) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            51 => {
+                self.change_switch_texture(line_id, false);
+                self.set_level_exit(true);
+            }
+            55 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORCRUSH) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            101 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            102 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOOR) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            103 => {
+                if self.ev_do_door_tag(line_id, DOOR_OPEN) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            111 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZERAISE) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            112 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZEOPEN) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            113 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZECLOSE) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            122 => {
+                if self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            127 => {
+                if self.ev_build_stairs(line_id, true) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            131 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTURBO) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            133 | 135 | 137 => {
+                if self.ev_do_locked_door(line_id, DOOR_BLAZEOPEN, thing) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            140 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR512) {
+                    self.change_switch_texture(line_id, false);
+                }
+            }
+            42 => {
+                if self.ev_do_door_tag(line_id, DOOR_CLOSE) {
                     self.change_switch_texture(line_id, true);
                 }
             }
-            18 | 23 | 69 | 70 | 102 | 132 => {
-                let kind = match special {
-                    18 | 69 => FLOOR_RAISEFLOORTONEAREST,
-                    23 => FLOOR_LOWERFLOORTOLOWEST,
-                    70 => FLOOR_TURBOLOWER,
-                    102 => FLOOR_LOWERFLOOR,
-                    132 => FLOOR_RAISEFLOORTURBO,
-                    _ => FLOOR_RAISEFLOORTONEAREST,
-                };
-                if self.ev_do_floor_tag(line_id, kind) {
-                    self.change_switch_texture(line_id, matches!(special, 69 | 70 | 132));
+            43 => {
+                if self.ev_do_ceiling_tag(line_id, CEIL_LOWERTOFLOOR) {
+                    self.change_switch_texture(line_id, true);
                 }
             }
-            45 | 60 | 71 | 101 | 131 | 140 => {
-                let kind = match special {
-                    45 => FLOOR_LOWERFLOOR,
-                    60 => FLOOR_LOWERFLOORTOLOWEST,
-                    71 => FLOOR_TURBOLOWER,
-                    101 => FLOOR_RAISEFLOOR,
-                    131 => FLOOR_RAISEFLOORTURBO,
-                    _ => FLOOR_RAISEFLOOR512,
-                };
-                if self.ev_do_floor_tag(line_id, kind) {
-                    self.change_switch_texture(line_id, special == 45 || special == 60);
+            45 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOOR) {
+                    self.change_switch_texture(line_id, true);
                 }
             }
-            55 | 64 | 65 => {
+            60 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            61 => {
+                if self.ev_do_door_tag(line_id, DOOR_OPEN) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            62 => {
+                if self.ev_do_plat_tag(line_id, PLAT_DOWNWAITUPSTAY, 1) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            63 => {
+                if self.ev_do_door_tag(line_id, DOOR_NORMAL) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            64 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            65 => {
                 if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORCRUSH) {
-                    self.change_switch_texture(line_id, special == 64 || special == 65);
+                    self.change_switch_texture(line_id, true);
                 }
             }
-            5 | 36 | 38 | 82 | 83 | 84 | 98 | 119 | 128 | 129 | 37 | 56 | 58 | 59 | 92 | 93
-            | 94 | 96 => {
-                let kind = match special {
-                    5 | 91 => FLOOR_RAISEFLOOR,
-                    36 | 98 | 70 => FLOOR_TURBOLOWER,
-                    38 | 82 => FLOOR_LOWERFLOORTOLOWEST,
-                    83 => FLOOR_LOWERFLOOR,
-                    84 | 37 => FLOOR_LOWERANDCHANGE,
-                    119 | 128 => FLOOR_RAISEFLOORTONEAREST,
-                    129 | 130 => FLOOR_RAISEFLOORTURBO,
-                    56 | 94 => FLOOR_RAISEFLOORCRUSH,
-                    58 | 92 => FLOOR_RAISEFLOOR24,
-                    59 | 93 => FLOOR_RAISEFLOOR24ANDCHANGE,
-                    _ => FLOOR_RAISEFLOOR,
-                };
-                self.ev_do_floor_tag(line_id, kind);
-            }
-            14 | 15 | 20 | 21 | 62 | 66 | 67 | 68 | 122 | 123 | 22 | 53 | 87 | 88 | 95 => {
-                let kind = match special {
-                    14 | 15 | 66 | 67 => PLAT_RAISEANDCHANGE,
-                    20 | 68 | 95 => PLAT_RAISETONEARESTANDCHANGE,
-                    21 | 62 | 88 | 22 => PLAT_DOWNWAITUPSTAY,
-                    120..=123 => PLAT_BLAZEDWUS,
-                    53 | 87 => PLAT_PERPETUALRAISE,
-                    _ => PLAT_DOWNWAITUPSTAY,
-                };
-                let amount = if matches!(special, 14 | 66 | 67) {
-                    32
-                } else if matches!(special, 15) {
-                    24
-                } else {
-                    0
-                };
-                if self.ev_do_plat_tag(line_id, kind, amount) {
-                    self.change_switch_texture(line_id, matches!(special, 62 | 66 | 67 | 68 | 123));
+            66 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISEANDCHANGE, 24) {
+                    self.change_switch_texture(line_id, true);
                 }
             }
-            41 | 43 | 44 | 49 | 6 | 25 | 40 | 72 | 73 | 77 | 141 => {
-                let kind = match special {
-                    41 | 43 => CEIL_LOWERTOFLOOR,
-                    49 | 73 => CEIL_CRUSHANDRAISE,
-                    6 | 77 => CEIL_FASTCRUSHANDRAISE,
-                    44 | 72 => CEIL_LOWERANDCRUSH,
-                    40 => CEIL_RAISETOHIGHEST,
-                    141 => CEIL_SILENTCRUSHANDRAISE,
-                    _ => CEIL_RAISETOHIGHEST,
-                };
-                if self.ev_do_ceiling_tag(line_id, kind) {
-                    self.change_switch_texture(line_id, special == 43);
+            67 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISEANDCHANGE, 32) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            68 => {
+                if self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            69 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTONEAREST) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            70 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_TURBOLOWER) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            114 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZERAISE) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            115 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZEOPEN) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            116 => {
+                if self.ev_do_door_tag(line_id, DOOR_BLAZECLOSE) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            123 => {
+                if self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            132 => {
+                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTURBO) {
+                    self.change_switch_texture(line_id, true);
+                }
+            }
+            99 | 134 | 136 => {
+                if self.ev_do_locked_door(line_id, DOOR_BLAZEOPEN, thing) {
+                    self.change_switch_texture(line_id, true);
                 }
             }
             138 => {
@@ -1656,93 +2179,22 @@ impl GameState {
                 self.ev_light_turn_on(line_id, 35);
                 self.change_switch_texture(line_id, true);
             }
-            11 | 51 => {
-                self.change_switch_texture(line_id, false);
-                self.line_special_exit(special);
-            }
-            52 | 124 => {
-                self.line_special_exit(special);
-            }
-            17 => {}
-            54 | 89 => {
-                self.stop_plats(tag);
-            }
-            57 | 74 => {
-                self.stop_ceilings(tag);
-            }
-            7 => {
-                if self.ev_build_stairs(line_id, false) {
-                    self.change_switch_texture(line_id, false);
-                }
-            }
-            8 => {
-                self.ev_build_stairs(line_id, false);
-            }
-            9 => {
-                if self.ev_do_donut(line_id) {
-                    self.change_switch_texture(line_id, false);
-                }
-            }
-            100 => {
-                self.ev_build_stairs(line_id, true);
-            }
-            127 => {
-                if self.ev_build_stairs(line_id, true) {
-                    self.change_switch_texture(line_id, false);
-                }
-            }
-            _ => {
-                // Cross-only doors/triggers can still be used manually in many maps.
-                if matches!(special, 2 | 3 | 4 | 16 | 86 | 108 | 110) {
-                    let kind = if matches!(special, 3) {
-                        DOOR_CLOSE
-                    } else if special == 16 {
-                        DOOR_CLOSE30THENOPEN
-                    } else if special == 108 {
-                        DOOR_BLAZERAISE
-                    } else if special == 109 {
-                        DOOR_BLAZEOPEN
-                    } else if special == 110 {
-                        DOOR_BLAZECLOSE
-                    } else {
-                        DOOR_OPEN
-                    };
-                    self.ev_do_door_tag(line_id, kind);
-                }
-            }
+            _ => {}
         }
         true
     }
 
-    fn line_special_exit(&mut self, special: i16) {
+    fn set_level_exit(&mut self, secret: bool) {
         self.level_completed = true;
-        self.secret_exit = special == 51 || special == 124;
-    }
-    fn stop_plats(&mut self, tag: i16) {
-        for p in &mut self.plats {
-            if p.tag == tag as i32 && !p.removed {
-                p.removed = true;
-            }
-        }
-    }
-    fn stop_ceilings(&mut self, _tag: i16) {
-        for c in &mut self.ceilings {
-            if !c.removed {
-                c.removed = true;
-            }
-        }
+        self.secret_exit = secret;
     }
 
-    /// `P_CrossSpecialLine`.
+    /// `P_CrossSpecialLine` per `p_spec.c`.
     pub fn cross_special_line(&mut self, line_id: LineId, side: usize, thing: MobjId) {
-        let (special, tag) = {
-            let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-            (line.special, line.tag)
-        };
-        let _ = side;
+        let special = self.level.as_ref().unwrap().lines[line_id.index()].special;
         let is_player = self.mobjs[thing.index()].player.is_some();
-        let thing_type = self.mobjs[thing.index()].mobj_type;
         if !is_player {
+            let thing_type = self.mobjs[thing.index()].mobj_type;
             if matches!(
                 thing_type,
                 MT_ROCKET | MT_PLASMA | MT_BFG | MT_TROOPSHOT | MT_HEADSHOT | MT_BRUISERSHOT
@@ -1753,190 +2205,265 @@ impl GameState {
                 return;
             }
         }
-        let _ = tag;
         match special {
-            2 | 86 => {
-                if self.ev_do_door_tag(line_id, DOOR_OPEN) {
-                    self.clear_line_special(line_id);
-                }
+            2 => {
+                self.ev_do_door_tag(line_id, DOOR_OPEN);
+                self.clear_line_special(line_id);
             }
-            3 | 75 => {
-                if self.ev_do_door_tag(line_id, DOOR_CLOSE) {
-                    self.clear_line_special(line_id);
-                }
+            3 => {
+                self.ev_do_door_tag(line_id, DOOR_CLOSE);
+                self.clear_line_special(line_id);
             }
-            4 | 90 => {
-                if self.ev_do_door_tag(line_id, DOOR_NORMAL) {
-                    self.clear_line_special(line_id);
-                }
+            4 => {
+                self.ev_do_door_tag(line_id, DOOR_NORMAL);
+                self.clear_line_special(line_id);
             }
-            16 | 76 => {
-                if self.ev_do_door_tag(line_id, DOOR_CLOSE30THENOPEN) {
-                    self.clear_line_special(line_id);
-                }
+            5 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR);
+                self.clear_line_special(line_id);
             }
-            5 | 91 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR) {
-                    self.clear_line_special(line_id);
-                }
-            }
-            6 | 77 => {
-                if self.ev_do_ceiling_tag(line_id, CEIL_FASTCRUSHANDRAISE) {
-                    self.clear_line_special(line_id);
-                }
+            6 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_FASTCRUSHANDRAISE);
+                self.clear_line_special(line_id);
             }
             8 => {
                 self.ev_build_stairs(line_id, false);
                 self.clear_line_special(line_id);
             }
-            100 => {
-                self.ev_build_stairs(line_id, true);
+            10 => {
+                self.ev_do_plat_tag(line_id, PLAT_DOWNWAITUPSTAY, 0);
                 self.clear_line_special(line_id);
             }
-            7 => {
-                self.ev_do_donut(line_id);
-                self.clear_line_special(line_id);
-            }
-            10 | 88 => {
-                if self.ev_do_plat_tag(line_id, PLAT_DOWNWAITUPSTAY, 0) {
-                    self.clear_line_special(line_id);
-                }
-            }
-            12 | 80 => {
+            12 => {
                 self.ev_light_turn_on(line_id, 0);
                 self.clear_line_special(line_id);
             }
-            13 | 81 => {
+            13 => {
                 self.ev_light_turn_on(line_id, 255);
                 self.clear_line_special(line_id);
             }
-            17 => {
+            16 => {
+                self.ev_do_door_tag(line_id, DOOR_CLOSE30THENOPEN);
                 self.clear_line_special(line_id);
             }
-            19 | 83 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOOR) {
-                    self.clear_line_special(line_id);
-                }
+            17 => {
+                self.ev_start_light_strobing(line_id);
+                self.clear_line_special(line_id);
             }
-            22 | 95 => {
-                if self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0) {
-                    self.clear_line_special(line_id);
-                }
+            19 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOOR);
+                self.clear_line_special(line_id);
             }
-            25 | 73 => {
-                if self.ev_do_ceiling_tag(line_id, CEIL_CRUSHANDRAISE) {
-                    self.clear_line_special(line_id);
-                }
+            22 => {
+                self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0);
+                self.clear_line_special(line_id);
+            }
+            25 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_CRUSHANDRAISE);
+                self.clear_line_special(line_id);
             }
             30 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR) {
-                    self.clear_line_special(line_id);
-                }
+                self.ev_do_floor_tag(line_id, FLOOR_RAISETOTEXTURE);
+                self.clear_line_special(line_id);
             }
-            35 | 79 => {
+            35 => {
                 self.ev_light_turn_on(line_id, 35);
                 self.clear_line_special(line_id);
             }
-            36 | 98 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_TURBOLOWER) {
-                    self.clear_line_special(line_id);
-                }
+            36 => {
+                self.ev_do_floor_tag(line_id, FLOOR_TURBOLOWER);
+                self.clear_line_special(line_id);
             }
-            37 | 84 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_LOWERANDCHANGE) {
-                    self.clear_line_special(line_id);
-                }
+            37 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERANDCHANGE);
+                self.clear_line_special(line_id);
             }
-            38 | 82 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST) {
-                    self.clear_line_special(line_id);
-                }
+            38 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST);
+                self.clear_line_special(line_id);
+            }
+            39 => {
+                self.ev_teleport(line_id, side, thing);
+                self.clear_line_special(line_id);
             }
             40 => {
                 self.ev_do_ceiling_tag(line_id, CEIL_RAISETOHIGHEST);
                 self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST);
                 self.clear_line_special(line_id);
             }
-            44 | 72 => {
-                if self.ev_do_ceiling_tag(line_id, CEIL_LOWERANDCRUSH) {
-                    self.clear_line_special(line_id);
-                }
+            44 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_LOWERANDCRUSH);
+                self.clear_line_special(line_id);
             }
             52 => {
-                self.line_special_exit(special);
+                self.set_level_exit(false);
             }
-            53 | 87 => {
-                if self.ev_do_plat_tag(line_id, PLAT_PERPETUALRAISE, 0) {
-                    self.clear_line_special(line_id);
-                }
+            53 => {
+                self.ev_do_plat_tag(line_id, PLAT_PERPETUALRAISE, 0);
+                self.clear_line_special(line_id);
             }
-            56 | 94 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORCRUSH) {
-                    self.clear_line_special(line_id);
-                }
+            54 => {
+                self.ev_stop_plat(line_id);
+                self.clear_line_special(line_id);
             }
-            58 | 92 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24) {
-                    self.clear_line_special(line_id);
-                }
+            56 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORCRUSH);
+                self.clear_line_special(line_id);
             }
-            59 | 93 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24ANDCHANGE) {
-                    self.clear_line_special(line_id);
-                }
+            57 => {
+                self.ev_ceiling_crush_stop(line_id);
+                self.clear_line_special(line_id);
+            }
+            58 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24);
+                self.clear_line_special(line_id);
+            }
+            59 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24ANDCHANGE);
+                self.clear_line_special(line_id);
             }
             104 => {
                 self.ev_turn_tag_lights_off(line_id);
                 self.clear_line_special(line_id);
             }
-            108 | 105 => {
-                if self.ev_do_door_tag(line_id, DOOR_BLAZERAISE) {
-                    self.clear_line_special(line_id);
-                }
+            108 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZERAISE);
+                self.clear_line_special(line_id);
             }
-            109 | 106 => {
-                if self.ev_do_door_tag(line_id, DOOR_BLAZEOPEN) {
-                    self.clear_line_special(line_id);
-                }
+            109 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZEOPEN);
+                self.clear_line_special(line_id);
             }
-            110 | 107 => {
-                if self.ev_do_door_tag(line_id, DOOR_BLAZECLOSE) {
-                    self.clear_line_special(line_id);
-                }
+            100 => {
+                self.ev_build_stairs(line_id, true);
+                self.clear_line_special(line_id);
             }
-            119 | 128 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTONEAREST) {
-                    self.clear_line_special(line_id);
-                }
+            110 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZECLOSE);
+                self.clear_line_special(line_id);
             }
-            120 | 121 => {
-                if self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0) {
-                    self.clear_line_special(line_id);
-                }
+            119 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTONEAREST);
+                self.clear_line_special(line_id);
             }
-            122 | 123 => {
-                if self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0) {
-                    self.clear_line_special(line_id);
-                }
+            121 => {
+                self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0);
+                self.clear_line_special(line_id);
             }
             124 => {
-                self.line_special_exit(special);
+                self.set_level_exit(true);
             }
-            129 | 130 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTURBO) {
+            125 => {
+                if !is_player {
+                    self.ev_teleport(line_id, side, thing);
                     self.clear_line_special(line_id);
                 }
+            }
+            130 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTURBO);
+                self.clear_line_special(line_id);
             }
             141 => {
-                if self.ev_do_ceiling_tag(line_id, CEIL_SILENTCRUSHANDRAISE) {
-                    self.clear_line_special(line_id);
+                self.ev_do_ceiling_tag(line_id, CEIL_SILENTCRUSHANDRAISE);
+                self.clear_line_special(line_id);
+            }
+            72 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_LOWERANDCRUSH);
+            }
+            73 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_CRUSHANDRAISE);
+            }
+            74 => {
+                self.ev_ceiling_crush_stop(line_id);
+            }
+            75 => {
+                self.ev_do_door_tag(line_id, DOOR_CLOSE);
+            }
+            76 => {
+                self.ev_do_door_tag(line_id, DOOR_CLOSE30THENOPEN);
+            }
+            77 => {
+                self.ev_do_ceiling_tag(line_id, CEIL_FASTCRUSHANDRAISE);
+            }
+            79 => {
+                self.ev_light_turn_on(line_id, 35);
+            }
+            80 => {
+                self.ev_light_turn_on(line_id, 0);
+            }
+            81 => {
+                self.ev_light_turn_on(line_id, 255);
+            }
+            82 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOORTOLOWEST);
+            }
+            83 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERFLOOR);
+            }
+            84 => {
+                self.ev_do_floor_tag(line_id, FLOOR_LOWERANDCHANGE);
+            }
+            86 => {
+                self.ev_do_door_tag(line_id, DOOR_OPEN);
+            }
+            87 => {
+                self.ev_do_plat_tag(line_id, PLAT_PERPETUALRAISE, 0);
+            }
+            88 => {
+                self.ev_do_plat_tag(line_id, PLAT_DOWNWAITUPSTAY, 0);
+            }
+            89 => {
+                self.ev_stop_plat(line_id);
+            }
+            90 => {
+                self.ev_do_door_tag(line_id, DOOR_NORMAL);
+            }
+            91 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR);
+            }
+            92 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24);
+            }
+            93 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR24ANDCHANGE);
+            }
+            94 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORCRUSH);
+            }
+            95 => {
+                self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0);
+            }
+            96 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISETOTEXTURE);
+            }
+            97 => {
+                self.ev_teleport(line_id, side, thing);
+            }
+            98 => {
+                self.ev_do_floor_tag(line_id, FLOOR_TURBOLOWER);
+            }
+            105 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZERAISE);
+            }
+            106 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZEOPEN);
+            }
+            107 => {
+                self.ev_do_door_tag(line_id, DOOR_BLAZECLOSE);
+            }
+            120 => {
+                self.ev_do_plat_tag(line_id, PLAT_BLAZEDWUS, 0);
+            }
+            126 => {
+                if !is_player {
+                    self.ev_teleport(line_id, side, thing);
                 }
             }
-            39 | 97 | 125 | 126 => {
-                self.ev_teleport(line_id, side, thing);
-                if special != 97 && special != 126 {
-                    self.clear_line_special(line_id);
-                }
+            128 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTONEAREST);
+            }
+            129 => {
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOORTURBO);
             }
             _ => {}
         }
@@ -1946,81 +2473,99 @@ impl GameState {
         self.level.as_mut().unwrap().lines[line_id.index()].special = 0;
     }
 
-    /// `P_ShootSpecialLine`.
+    /// `P_ShootSpecialLine` using the active `shoot_thing` global.
     pub fn shoot_special_line(&mut self, line_id: LineId) {
-        let (special, tag) = {
-            let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-            (line.special, line.tag)
-        };
-        let _ = tag;
+        let thing = self.shoot_thing;
+        self.shoot_special_line_from(thing, line_id);
+    }
+
+    /// `P_ShootSpecialLine` with an explicit shooter (needed by tests/tools).
+    pub fn shoot_special_line_from(&mut self, thing: Option<MobjId>, line_id: LineId) {
+        let special = self.level.as_ref().unwrap().lines[line_id.index()].special;
+        if let Some(id) = thing
+            && self.mobjs[id.index()].player.is_none()
+            && special != 46
+        {
+            return;
+        }
         match special {
             24 => {
-                if self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR) {
-                    self.change_switch_texture(line_id, false);
-                }
+                self.ev_do_floor_tag(line_id, FLOOR_RAISEFLOOR);
+                self.change_switch_texture(line_id, false);
             }
             46 => {
-                if self.ev_do_door_tag(line_id, DOOR_OPEN) {
-                    self.change_switch_texture(line_id, true);
-                }
+                self.ev_do_door_tag(line_id, DOOR_OPEN);
+                self.change_switch_texture(line_id, true);
             }
             47 => {
-                if self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0) {
-                    self.change_switch_texture(line_id, false);
-                }
+                self.ev_do_plat_tag(line_id, PLAT_RAISETONEARESTANDCHANGE, 0);
+                self.change_switch_texture(line_id, false);
             }
             _ => {}
         }
     }
 
     fn ev_teleport(&mut self, line_id: LineId, side: usize, thing: MobjId) {
-        if self.mobjs[thing.index()].flags & doom_core::info::MF_MISSILE != 0 || side == 1 {
+        if self.mobjs[thing.index()].flags & MF_MISSILE != 0 || side == 1 {
             return;
         }
         let tag = self.level.as_ref().unwrap().lines[line_id.index()].tag;
-        let mut target = None;
-        for (idx, m) in self.mobjs.iter().enumerate() {
-            if m.removed || m.mobj_type != MT_TELEPORTMAN {
+        let num_sectors = self.level.as_ref().unwrap().sectors.len();
+        for i in 0..num_sectors {
+            if self.level.as_ref().unwrap().sectors[i].tag != tag {
                 continue;
             }
-            let ss = m.subsector;
-            let sector = self.level.as_ref().unwrap().subsectors[ss.index()].sector;
-            if self.level.as_ref().unwrap().sectors[sector.index()].tag == tag {
+            let mut target = None;
+            for (idx, m) in self.mobjs.iter().enumerate() {
+                if m.removed || m.mobj_type != MT_TELEPORTMAN {
+                    continue;
+                }
+                let ss = m.subsector;
+                let sector = self.level.as_ref().unwrap().subsectors[ss.index()].sector;
+                if sector.index() != i {
+                    continue;
+                }
                 target = Some((MobjId(idx), m.x, m.y, m.angle));
                 break;
             }
-        }
-        let Some((_tid, tx, ty, ta)) = target else {
-            return;
-        };
-        let (ox, oy, oz) = {
-            let m = &self.mobjs[thing.index()];
-            (m.x, m.y, m.z)
-        };
-        if !self.teleport_move(thing, tx, ty) {
-            return;
-        }
-        let tz = {
+            let Some((_tid, tx, ty, ta)) = target else {
+                continue;
+            };
+            let (ox, oy, oz) = {
+                let m = &self.mobjs[thing.index()];
+                (m.x, m.y, m.z)
+            };
+            if !self.teleport_move(thing, tx, ty) {
+                return;
+            }
+            let tz = {
+                let m = &mut self.mobjs[thing.index()];
+                m.z = m.floorz;
+                m.z
+            };
+            if let Some(pi) = self.mobjs[thing.index()].player {
+                let vh = self.players[pi].view_height;
+                self.players[pi].view_z = tz.wrapping_add(vh);
+            }
+            if let Ok(fog) = self.spawn_mobj(ox, oy, oz, MT_TFOG) {
+                self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+            }
+            let fine = (ta >> doom_core::tables::ANGLETOFINESHIFT) as usize;
+            let dx = fixed_mul(20 * FRACUNIT, fine_angle_cos(fine));
+            let dy = fixed_mul(20 * FRACUNIT, fine_angle_sin(fine));
+            if let Ok(fog) = self.spawn_mobj(tx.wrapping_add(dx), ty.wrapping_add(dy), tz, MT_TFOG)
+            {
+                self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+            }
+            if self.mobjs[thing.index()].player.is_some() {
+                self.mobjs[thing.index()].reactiontime = 18;
+            }
             let m = &mut self.mobjs[thing.index()];
             m.angle = ta;
             m.momx = 0;
             m.momy = 0;
             m.momz = 0;
-            m.z
-        };
-        if let Ok(fog) = self.spawn_mobj(ox, oy, oz, MT_TFOG) {
-            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
-        }
-        let fine = (ta >> doom_core::tables::ANGLETOFINESHIFT) as usize;
-        let dx = fixed_mul(20 * FRACUNIT, crate::maputl::fine_angle_cos(fine));
-        let dy = fixed_mul(20 * FRACUNIT, crate::maputl::fine_angle_sin(fine));
-        if let Ok(fog) = self.spawn_mobj(tx.wrapping_add(dx), ty.wrapping_add(dy), tz, MT_TFOG) {
-            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
-        }
-        if let Some(pi) = self.mobjs[thing.index()].player {
-            let vh = self.players[pi].view_height;
-            self.players[pi].view_z = tz.wrapping_add(vh);
-            self.mobjs[thing.index()].reactiontime = 18;
+            return;
         }
     }
 
@@ -2039,66 +2584,93 @@ impl GameState {
             return;
         }
         match special {
-            5 | 7 | 16 | 4 | 11 => {
+            5 => {
                 let iron = self.players[pi].powers[3] != 0;
-                let damage = match special {
-                    5 => 10,
-                    7 => 5,
-                    16 | 4 => 20,
-                    11 => 20,
-                    _ => 0,
-                };
-                if special == 11 {
-                    self.players[pi].cheats &= !CF_GODMODE;
+                if !iron && self.leveltime & 0x1f == 0 {
+                    self.damage_mobj(mo_id, None, None, 10);
                 }
-                let apply = if special == 4 {
-                    !iron || self.rng.p_random() < 5
-                } else {
-                    !iron || special == 11
-                };
+            }
+            7 => {
+                let iron = self.players[pi].powers[3] != 0;
+                if !iron && self.leveltime & 0x1f == 0 {
+                    self.damage_mobj(mo_id, None, None, 5);
+                }
+            }
+            16 | 4 => {
+                let iron = self.players[pi].powers[3] != 0;
+                let apply = !iron || self.rng.p_random() < 5;
                 if apply && self.leveltime & 0x1f == 0 {
-                    self.damage_mobj(mo_id, None, None, damage);
-                }
-                if special == 11 && self.players[pi].health <= 10 {
-                    self.level_completed = true;
+                    self.damage_mobj(mo_id, None, None, 20);
                 }
             }
             9 => {
                 self.players[pi].secret_count += 1;
                 self.level.as_mut().unwrap().sectors[sector.index()].special = 0;
             }
+            11 => {
+                self.players[pi].cheats &= !CF_GODMODE;
+                if self.leveltime & 0x1f == 0 {
+                    self.damage_mobj(mo_id, None, None, 20);
+                }
+                if self.players[pi].health <= 10 {
+                    self.level_completed = true;
+                    self.secret_exit = false;
+                }
+            }
+            // C calls I_Error for unknown specials; keep the engine panic-free
+            // and ignore unknown values (including 0).
             _ => {}
         }
     }
 
-    /// `P_UpdateSpecials` (buttons; height movement is in thinkers).
+    /// `P_UpdateSpecials` (scrolling lines and buttons).
     pub fn update_specials(&mut self) {
-        let mut sounds = Vec::new();
-        for button in &mut self.buttons {
-            if button.timer <= 0 {
+        let line_specials = self.line_specials.clone();
+        for line_id in line_specials {
+            let (special, side0) = {
+                let line = &self.level.as_ref().unwrap().lines[line_id.index()];
+                (line.special, line.side_num[0])
+            };
+            if special == 48
+                && let Ok(si) = usize::try_from(side0)
+                && si < self.level.as_ref().unwrap().sides.len()
+            {
+                let side = &mut self.level.as_mut().unwrap().sides[si];
+                side.texture_offset = side.texture_offset.wrapping_add(FRACUNIT);
+            }
+        }
+        let mut i = 0;
+        while i < self.buttons.len() {
+            if self.buttons[i].timer <= 0 {
+                self.buttons.remove(i);
                 continue;
             }
-            button.timer -= 1;
-            if button.timer == 0 {
-                let line = &self.level.as_ref().unwrap().lines[button.line.index()];
-                let side_idx = match usize::try_from(line.side_num[0]) {
-                    Ok(i) => i,
-                    Err(_) => continue,
+            self.buttons[i].timer -= 1;
+            if self.buttons[i].timer == 0 {
+                let line_id = self.buttons[i].line;
+                let where_ = self.buttons[i].where_;
+                let btexture = self.buttons[i].btexture;
+                let (side_idx, front_sector) = {
+                    let line = &self.level.as_ref().unwrap().lines[line_id.index()];
+                    (usize::try_from(line.side_num[0]).ok(), line.front_sector)
                 };
-                let front_sector = line.front_sector;
-                let side = &mut self.level.as_mut().unwrap().sides[side_idx];
-                match button.where_ {
-                    0 => side.top_texture = button.btexture,
-                    1 => side.mid_texture = button.btexture,
-                    _ => side.bottom_texture = button.btexture,
+                if let Some(side_idx) = side_idx {
+                    let level = self.level.as_mut().unwrap();
+                    if side_idx < level.sides.len() {
+                        let side = &mut level.sides[side_idx];
+                        match where_ {
+                            0 => side.top_texture = btexture,
+                            1 => side.mid_texture = btexture,
+                            _ => side.bottom_texture = btexture,
+                        }
+                        self.start_sound(front_sector.map(SoundOrigin::Sector), SFX_SWTCHN);
+                    }
                 }
-                sounds.push(front_sector);
+                self.buttons.remove(i);
+                continue;
             }
+            i += 1;
         }
-        for front_sector in sounds {
-            self.start_sound(front_sector.map(SoundOrigin::Sector), SFX_SWTCHN);
-        }
-        self.buttons.retain(|b| b.timer > 0);
     }
 
     /// `P_RespawnSpecials` (deathmatch altdeath item respawn).
@@ -2106,28 +2678,37 @@ impl GameState {
         if self.deathmatch != 2 || self.ique_head == self.ique_tail {
             return;
         }
-        if self.leveltime - self.ique[self.ique_tail].map(|(_, t)| t).unwrap_or(0) < 30 * 35 {
-            return;
-        }
-        let Some((thing, _)) = self.ique[self.ique_tail].take() else {
+        let Some((thing, time)) = self.ique[self.ique_tail] else {
             return;
         };
+        if self.leveltime - time < 30 * 35 {
+            return;
+        }
         let x = Fixed::from(thing.x) << FRACBITS;
         let y = Fixed::from(thing.y) << FRACBITS;
+        let ss = self.level.as_ref().unwrap().point_in_subsector(x, y);
+        let sector = self.level.as_ref().unwrap().subsectors[ss.index()].sector;
+        let floor = self.level.as_ref().unwrap().sectors[sector.index()].floor_height;
+        if let Ok(fog) = self.spawn_mobj(x, y, floor, MT_IFOG) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_ITMBK);
+        }
         if let Some(idx) =
             (0..NUMMOBJTYPES).find(|&i| MOBJ_INFO[i].doomed_num == i32::from(thing.thing_type))
         {
-            let z = if MOBJ_INFO[idx].flags & doom_core::info::MF_SPAWNCEILING != 0 {
+            let z = if MOBJ_INFO[idx].flags & MF_SPAWNCEILING != 0 {
                 crate::game::ONCEILINGZ
             } else {
                 crate::game::ONFLOORZ
             };
             if let Ok(mo) = self.spawn_mobj(x, y, z, idx) {
                 let turns = i32::from(thing.angle) / 45;
-                self.mobjs[mo.index()].angle = doom_core::angle::ANG45.wrapping_mul(turns as u32);
-                self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_ITMBK);
+                let m = &mut self.mobjs[mo.index()];
+                m.spawnpoint = thing;
+                m.angle = doom_core::angle::ANG45.wrapping_mul(turns as u32);
             }
         }
+        let idx = self.ique_tail;
+        self.ique[idx] = None;
         self.ique_tail = (self.ique_tail + 1) & (crate::game::ITEM_QUEUE_SIZE - 1);
     }
 }

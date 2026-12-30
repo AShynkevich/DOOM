@@ -6,26 +6,30 @@ use doom_core::angle::{ANG90, ANG180, ANG270};
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed, fixed_mul};
 use doom_core::info::{
     Action, MF_AMBUSH, MF_CORPSE, MF_FLOAT, MF_INFLOAT, MF_JUSTATTACKED, MF_JUSTHIT, MF_SHADOW,
-    MF_SHOOTABLE, MF_SKULLFLY, MF_SOLID, MT_ARACHPLAZ, MT_BRUISERSHOT, MT_CYBORG, MT_FATSHOT,
-    MT_FIRE, MT_HEADSHOT, MT_ROCKET, MT_SKULL, MT_SPIDER, MT_TRACER, MT_TROOPSHOT, MT_VILE, S_NULL,
-    S_VILE_HEAL1,
+    MF_SHOOTABLE, MF_SKULLFLY, MF_SOLID, MT_ARACHPLAZ, MT_BABY, MT_BOSSTARGET, MT_BRUISER,
+    MT_BRUISERSHOT, MT_CYBORG, MT_FATSHOT, MT_FATSO, MT_FIRE, MT_HEAD, MT_HEADSHOT, MT_KNIGHT,
+    MT_PAIN, MT_ROCKET, MT_SERGEANT, MT_SHADOWS, MT_SKULL, MT_SMOKE, MT_SPAWNFIRE, MT_SPAWNSHOT,
+    MT_SPIDER, MT_TRACER, MT_TROOP, MT_TROOPSHOT, MT_UNDEAD, MT_VILE, S_BRAINEXPLODE1, S_NULL,
+    S_VILE_HEAL1, STATES,
 };
 use doom_core::sounds::{
     SFX_BAREXP, SFX_BGDTH1, SFX_BGDTH2, SFX_BGSIT1, SFX_BGSIT2, SFX_BOSCUB, SFX_BOSDTH, SFX_BOSPIT,
     SFX_BOSPN, SFX_BOSSIT, SFX_BSPWLK, SFX_CLAW, SFX_FLAME, SFX_FLAMST, SFX_HOOF, SFX_MANATK,
     SFX_METAL, SFX_NONE, SFX_PDIEHI, SFX_PISTOL, SFX_PLDETH, SFX_PODTH1, SFX_PODTH2, SFX_PODTH3,
-    SFX_POSIT1, SFX_POSIT2, SFX_POSIT3, SFX_SHOTGN, SFX_SKEPCH, SFX_SKESWG, SFX_SLOP, SFX_VILATK,
+    SFX_POSIT1, SFX_POSIT2, SFX_POSIT3, SFX_SHOTGN, SFX_SKEPCH, SFX_SKESWG, SFX_SLOP, SFX_TELEPT,
+    SFX_VILATK,
 };
 use doom_core::tables::ANGLETOFINESHIFT;
 
 use crate::attack::{MELEERANGE, MISSILERANGE};
-use crate::game::{GameMode, GameState};
+use crate::game::{GameMode, GameState, MAXPLAYERS, Skill};
 use crate::ids::{MobjId, SectorId};
 use crate::level::{ML_SOUNDBLOCK, ML_TWOSIDED};
 use crate::maputl::{
     aprox_distance, fine_angle_cos, fine_angle_sin, line_opening, point_to_angle2,
 };
 use crate::sound::SoundOrigin;
+use crate::spec::{DOOR_BLAZEOPEN, DOOR_OPEN, FLOOR_LOWERFLOORTOLOWEST, FLOOR_RAISETOTEXTURE};
 
 const DI_EAST: i32 = 0;
 const DI_NORTH: i32 = 2;
@@ -89,10 +93,11 @@ impl GameState {
             Action::VileStart => self.action_vile_start(id),
             Action::VileTarget => self.action_vile_target(id),
             Action::VileAttack => self.action_vile_attack(id),
-            Action::KeenDie | Action::BossDeath => {
-                self.mobjs[id.index()].flags &= !MF_SOLID;
-            }
-            Action::BrainDie | Action::BrainExplode | Action::SpawnFly => {}
+            Action::KeenDie => self.action_keen_die(id),
+            Action::BossDeath => self.action_boss_death(id),
+            Action::BrainDie => self.action_brain_die(id),
+            Action::BrainExplode => self.action_brain_explode(id),
+            Action::SpawnFly => self.action_spawn_fly(id),
             Action::StartFire => {
                 self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_FLAMST);
                 self.action_vile_fire(id);
@@ -103,10 +108,10 @@ impl GameState {
                 self.action_vile_fire(id);
             }
             Action::BrainPain => self.start_sound(None, SFX_BOSPN),
-            Action::BrainScream => self.start_sound(None, SFX_BOSDTH),
-            Action::BrainAwake => self.start_sound(None, SFX_BOSSIT),
-            Action::BrainSpit => self.start_sound(None, SFX_BOSPIT),
-            Action::SpawnSound => self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_BOSCUB),
+            Action::BrainScream => self.action_brain_scream(id),
+            Action::BrainAwake => self.action_brain_awake(id),
+            Action::BrainSpit => self.action_brain_spit(id),
+            Action::SpawnSound => self.action_spawn_sound(id),
             Action::Scream => self.action_scream(id),
             Action::XScream => self.start_sound(Some(SoundOrigin::Mobj(id)), SFX_SLOP),
             Action::Pain => self.action_pain(id),
@@ -945,15 +950,21 @@ impl GameState {
     }
 
     fn action_tracer(&mut self, actor: MobjId) {
-        if self.leveltime & 3 != 0 {
+        if self.gametic & 3 != 0 {
             return;
         }
-        let (x, y, z) = {
+        let (x, y, z, momx, momy) = {
             let a = &self.mobjs[actor.index()];
-            (a.x, a.y, a.z)
+            (a.x, a.y, a.z, a.momx, a.momy)
         };
         self.spawn_puff(x, y, z);
-        let _ = self.spawn_mobj(x, y, z, doom_core::info::MT_SMOKE);
+        if let Ok(smoke) = self.spawn_mobj(x.wrapping_sub(momx), y.wrapping_sub(momy), z, MT_SMOKE)
+        {
+            self.mobjs[smoke.index()].momz = FRACUNIT;
+            let r = self.rng.p_random() & 3;
+            let tics = self.mobjs[smoke.index()].tics - r;
+            self.mobjs[smoke.index()].tics = if tics < 1 { 1 } else { tics };
+        }
         let Some(dest) = self.mobjs[actor.index()].tracer else {
             return;
         };
@@ -995,6 +1006,271 @@ impl GameState {
         } else {
             m.momz += FRACUNIT / 8;
         }
+    }
+
+    /// `A_KeenDie` (Doom II map 32 tag 666).
+    fn action_keen_die(&mut self, actor: MobjId) {
+        self.mobjs[actor.index()].flags &= !MF_SOLID;
+        let keen_type = self.mobjs[actor.index()].mobj_type;
+        let any_alive = self.mobjs.iter().enumerate().any(|(i, m)| {
+            MobjId(i) != actor && !m.removed && m.mobj_type == keen_type && m.health > 0
+        });
+        if any_alive {
+            return;
+        }
+        self.ev_do_door_tag_value(666, DOOR_OPEN);
+    }
+
+    /// `A_BossDeath`.
+    fn action_boss_death(&mut self, actor: MobjId) {
+        let mo_type = self.mobjs[actor.index()].mobj_type;
+        if self.game_mode == GameMode::Commercial {
+            if self.gamemap != 7 {
+                return;
+            }
+            if mo_type != MT_FATSO && mo_type != MT_BABY {
+                return;
+            }
+        } else {
+            match self.gameepisode {
+                1 => {
+                    if self.gamemap != 8 || mo_type != MT_BRUISER {
+                        return;
+                    }
+                }
+                2 => {
+                    if self.gamemap != 8 || mo_type != MT_CYBORG {
+                        return;
+                    }
+                }
+                3 => {
+                    if self.gamemap != 8 || mo_type != MT_SPIDER {
+                        return;
+                    }
+                }
+                4 => match self.gamemap {
+                    6 => {
+                        if mo_type != MT_CYBORG {
+                            return;
+                        }
+                    }
+                    8 => {
+                        if mo_type != MT_SPIDER {
+                            return;
+                        }
+                    }
+                    _ => return,
+                },
+                _ => {
+                    if self.gamemap != 8 {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut someone_alive = false;
+        for i in 0..MAXPLAYERS {
+            if self.player_in_game[i] && self.players[i].health > 0 {
+                someone_alive = true;
+                break;
+            }
+        }
+        if !someone_alive {
+            return;
+        }
+        let other_alive = self.mobjs.iter().enumerate().any(|(i, m)| {
+            MobjId(i) != actor && !m.removed && m.mobj_type == mo_type && m.health > 0
+        });
+        if other_alive {
+            return;
+        }
+        if self.game_mode == GameMode::Commercial {
+            if self.gamemap == 7 {
+                if mo_type == MT_FATSO {
+                    self.ev_do_floor_tag_value(666, FLOOR_LOWERFLOORTOLOWEST, None);
+                    return;
+                }
+                if mo_type == MT_BABY {
+                    self.ev_do_floor_tag_value(667, FLOOR_RAISETOTEXTURE, None);
+                    return;
+                }
+            }
+        } else {
+            match self.gameepisode {
+                1 => {
+                    self.ev_do_floor_tag_value(666, FLOOR_LOWERFLOORTOLOWEST, None);
+                    return;
+                }
+                4 => match self.gamemap {
+                    6 => {
+                        self.ev_do_door_tag_value(666, DOOR_BLAZEOPEN);
+                        return;
+                    }
+                    8 => {
+                        self.ev_do_floor_tag_value(666, FLOOR_LOWERFLOORTOLOWEST, None);
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        self.level_completed = true;
+        self.secret_exit = false;
+    }
+
+    /// `A_BrainAwake`.
+    fn action_brain_awake(&mut self, _actor: MobjId) {
+        self.braintargets.clear();
+        self.braintargeton = 0;
+        let mut targets = Vec::new();
+        for (i, m) in self.mobjs.iter().enumerate() {
+            if !m.removed && m.mobj_type == MT_BOSSTARGET {
+                targets.push(MobjId(i));
+            }
+        }
+        self.braintargets = targets;
+        self.start_sound(None, SFX_BOSSIT);
+    }
+
+    /// `A_BrainScream`.
+    fn action_brain_scream(&mut self, actor: MobjId) {
+        let (mx, my) = {
+            let m = &self.mobjs[actor.index()];
+            (m.x, m.y)
+        };
+        let mut x = mx.wrapping_sub(196 * FRACUNIT);
+        let limit = mx.wrapping_add(320 * FRACUNIT);
+        let y = my.wrapping_sub(320 * FRACUNIT);
+        while x < limit {
+            let z = 128i32.wrapping_add(self.rng.p_random().wrapping_mul(2).wrapping_mul(FRACUNIT));
+            if let Ok(th) = self.spawn_mobj(x, y, z, MT_ROCKET) {
+                self.mobjs[th.index()].momz = self.rng.p_random().wrapping_mul(512);
+                let _ = self.set_mobj_state(th, S_BRAINEXPLODE1);
+                let r = self.rng.p_random() & 7;
+                let tics = self.mobjs[th.index()].tics - r;
+                self.mobjs[th.index()].tics = if tics < 1 { 1 } else { tics };
+            }
+            x = x.wrapping_add(8 * FRACUNIT);
+        }
+        self.start_sound(None, SFX_BOSDTH);
+    }
+
+    /// `A_BrainExplode`.
+    fn action_brain_explode(&mut self, actor: MobjId) {
+        let (mx, my) = {
+            let m = &self.mobjs[actor.index()];
+            (m.x, m.y)
+        };
+        let r1 = self.rng.p_random();
+        let r2 = self.rng.p_random();
+        let x = mx.wrapping_add(r1.wrapping_sub(r2).wrapping_mul(2048));
+        let y = my;
+        let z = 128i32.wrapping_add(self.rng.p_random().wrapping_mul(2).wrapping_mul(FRACUNIT));
+        if let Ok(th) = self.spawn_mobj(x, y, z, MT_ROCKET) {
+            self.mobjs[th.index()].momz = self.rng.p_random().wrapping_mul(512);
+            let _ = self.set_mobj_state(th, S_BRAINEXPLODE1);
+            let r = self.rng.p_random() & 7;
+            let tics = self.mobjs[th.index()].tics - r;
+            self.mobjs[th.index()].tics = if tics < 1 { 1 } else { tics };
+        }
+    }
+
+    /// `A_BrainDie`.
+    fn action_brain_die(&mut self, _actor: MobjId) {
+        self.level_completed = true;
+        self.secret_exit = false;
+    }
+
+    /// `A_BrainSpit`.
+    fn action_brain_spit(&mut self, actor: MobjId) {
+        self.brain_spit_easy = !self.brain_spit_easy;
+        if self.skill <= Skill::Easy && !self.brain_spit_easy {
+            return;
+        }
+        if self.braintargets.is_empty() {
+            return;
+        }
+        let targ = self.braintargets[self.braintargeton % self.braintargets.len()];
+        self.braintargeton = (self.braintargeton + 1) % self.braintargets.len();
+        if let Some(newmobj) = self.spawn_missile(actor, targ, MT_SPAWNSHOT) {
+            self.mobjs[newmobj.index()].target = Some(targ);
+            let (targ_y, mo_y, momy) = {
+                let t = &self.mobjs[targ.index()];
+                let m = &self.mobjs[actor.index()];
+                let n = &self.mobjs[newmobj.index()];
+                (t.y, m.y, n.momy)
+            };
+            let state_tics = STATES[self.mobjs[newmobj.index()].state].tics;
+            let reactiontime = if momy != 0 && state_tics != 0 {
+                (targ_y.wrapping_sub(mo_y) / momy) / state_tics
+            } else {
+                0
+            };
+            self.mobjs[newmobj.index()].reactiontime = reactiontime;
+        }
+        self.start_sound(None, SFX_BOSPIT);
+    }
+
+    /// `A_SpawnSound`.
+    fn action_spawn_sound(&mut self, actor: MobjId) {
+        self.start_sound(Some(SoundOrigin::Mobj(actor)), SFX_BOSCUB);
+        self.action_spawn_fly(actor);
+    }
+
+    /// `A_SpawnFly`.
+    fn action_spawn_fly(&mut self, actor: MobjId) {
+        let rt = self.mobjs[actor.index()].reactiontime - 1;
+        self.mobjs[actor.index()].reactiontime = rt;
+        if rt != 0 {
+            return;
+        }
+        let Some(targ) = self.mobjs[actor.index()].target else {
+            return;
+        };
+        let (tx, ty, tz) = {
+            let t = &self.mobjs[targ.index()];
+            (t.x, t.y, t.z)
+        };
+        if let Ok(fog) = self.spawn_mobj(tx, ty, tz, MT_SPAWNFIRE) {
+            self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+        }
+        let r = self.rng.p_random();
+        let spawn_type = if r < 50 {
+            MT_TROOP
+        } else if r < 90 {
+            MT_SERGEANT
+        } else if r < 120 {
+            MT_SHADOWS
+        } else if r < 130 {
+            MT_PAIN
+        } else if r < 160 {
+            MT_HEAD
+        } else if r < 162 {
+            MT_VILE
+        } else if r < 172 {
+            MT_UNDEAD
+        } else if r < 192 {
+            MT_BABY
+        } else if r < 222 {
+            MT_FATSO
+        } else if r < 246 {
+            MT_KNIGHT
+        } else {
+            MT_BRUISER
+        };
+        if let Ok(newmobj) = self.spawn_mobj(tx, ty, tz, spawn_type) {
+            if self.look_for_players(newmobj, true) {
+                let see_state = self.mobjs[newmobj.index()].info().see_state;
+                let _ = self.set_mobj_state(newmobj, see_state);
+            }
+            let (nx, ny) = {
+                let m = &self.mobjs[newmobj.index()];
+                (m.x, m.y)
+            };
+            self.teleport_move(newmobj, nx, ny);
+        }
+        self.remove_mobj(actor);
     }
 
     fn action_vile_chase(&mut self, actor: MobjId) {

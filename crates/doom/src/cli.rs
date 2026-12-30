@@ -15,7 +15,7 @@ use doom_core::wad::WadDirectory;
 use doom_engine::game::{GameMode, Skill};
 use doom_engine::render::AspectPolicy;
 use doom_platform::FitMode;
-use doom_platform::paths::{AspectMode, Config};
+use doom_platform::paths::{AspectMode, Config, InputBindings};
 
 /// Requested starting map before the IWAD game mode is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,17 @@ pub struct CliArgs {
     pub respawn: bool,
     pub nosound: bool,
     pub legacy_scale: Option<u32>,
+    /// Raw `-loadgame <arg>` argument (stored verbatim; first char is the slot
+    /// in C, or callers may treat it as a save path).
+    pub loadgame: Option<String>,
+    /// Raw `-record <name>` argument (C appends `.lmp`).
+    pub record: Option<String>,
+    /// `-maxdemo <N>` size in KiB.
+    pub max_demo_kb: Option<u32>,
+    /// `-turbo [scale]` clamped to 10..=400; `None` means default 100%.
+    pub turbo_scale: Option<i32>,
+    /// Canonical `-preset` name (e.g. `800x600`) when selected on the CLI.
+    pub screen_preset: Option<String>,
 }
 
 /// Fully resolved runtime settings (CLI overrides applied over `.doomrc`).
@@ -84,12 +95,64 @@ pub struct RuntimeSettings {
     pub respawn: bool,
     /// Whether interactive audio output should be opened (false for -nosound).
     pub audio: bool,
+    pub loadgame: Option<String>,
+    pub record: Option<String>,
+    pub max_demo_kb: u32,
+    pub max_demo_bytes: usize,
+    pub turbo_scale: i32,
+    pub usegamma: i32,
+    pub key_bindings: InputBindings,
+    pub mouseb_fire: i32,
+    pub mouseb_strafe: i32,
+    pub mouseb_forward: i32,
+    pub use_mouse: bool,
+    pub snd_channels: i32,
+    pub screen_preset: Option<String>,
 }
 
 pub const MIN_RENDER_WIDTH: usize = 64;
 pub const MAX_RENDER_WIDTH: usize = 3840;
 pub const MIN_RENDER_HEIGHT: usize = 48;
 pub const MAX_RENDER_HEIGHT: usize = 2160;
+
+/// Default demo recording buffer size (`G_RecordDemo`: `maxsize = 0x20000`).
+pub const DEFAULT_MAX_DEMO_BYTES: usize = 0x20000;
+/// Default `-maxdemo` size in KiB.
+pub const DEFAULT_MAX_DEMO_KB: u32 = (DEFAULT_MAX_DEMO_BYTES / 1024) as u32;
+pub const DEFAULT_TURBO_SCALE: i32 = 100;
+pub const MIN_TURBO_SCALE: i32 = 10;
+pub const MAX_TURBO_SCALE: i32 = 400;
+
+/// C `d_main.c` `-file` registered-IWAD lump check list (23 entries, including
+/// the original duplicate `e3m3` and missing `e3m2` typo).
+pub const REGISTERED_LUMP_CHECK: [&str; 23] = [
+    "e2m1", "e2m2", "e2m3", "e2m4", "e2m5", "e2m6", "e2m7", "e2m8", "e2m9", "e3m1", "e3m3", "e3m3",
+    "e3m4", "e3m5", "e3m6", "e3m7", "e3m8", "e3m9", "dphoof", "bfgga0", "heada1", "cybra1",
+    "spida1d1",
+];
+
+/// C `d_main.c` modified-game validation (shareware `-file` rejection and the
+/// registered 23-lump authenticity check).
+pub fn validate_modified_game(
+    mode: GameMode,
+    wads: &WadDirectory,
+    modified: bool,
+) -> Result<(), String> {
+    if !modified {
+        return Ok(());
+    }
+    if mode == GameMode::Shareware {
+        return Err("You cannot -file with the shareware version. Register!".into());
+    }
+    if mode == GameMode::Registered {
+        for name in REGISTERED_LUMP_CHECK {
+            if wads.check_num_for_name(name).is_none() {
+                return Err("This is not the registered version.".into());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Clamp a requested internal render resolution to sane allocation bounds.
 pub fn clamp_dimensions(width: usize, height: usize) -> (usize, usize) {
@@ -147,6 +210,69 @@ pub fn parse_resolution(text: &str) -> Result<(u32, u32), String> {
         return Err(format!("resolution must be non-zero, got '{text}'"));
     }
     Ok((width, height))
+}
+
+/// Parse a `-preset` video resolution name, returning `(width, height)`.
+///
+/// Canonical presets are `320x200`, `640x400`, `800x600`, `1024x768`,
+/// `1280x720`, `1920x1080`, plus the 16:10 presets `1280x800` and `1440x900`.
+/// Common aliases (`720p`, `1080p`, `wxga`, `wxga+`, `16:10-1280x800`, ...) are
+/// accepted as well.
+pub fn parse_screen_preset(text: &str) -> Result<(u32, u32), String> {
+    let normalized = text
+        .trim()
+        .to_ascii_lowercase()
+        .replace(' ', "")
+        .replace('_', "-")
+        .replace(['*', ','], "x");
+    let stripped = normalized
+        .strip_prefix("16:10-")
+        .or_else(|| normalized.strip_prefix("16:10:"))
+        .unwrap_or(&normalized);
+    let size = match stripped {
+        "320x200" | "classic" => (320, 200),
+        "640x400" | "2x" | "double" => (640, 400),
+        "800x600" | "svga" => (800, 600),
+        "1024x768" | "xga" => (1024, 768),
+        "1280x720" | "720p" | "hd" => (1280, 720),
+        "1920x1080" | "1080p" | "fhd" => (1920, 1080),
+        "1280x800" | "wxga" | "16:10" => (1280, 800),
+        "1440x900" | "wxga+" => (1440, 900),
+        "16:9" => (1280, 720),
+        _ => {
+            return Err(format!(
+                "unknown preset '{text}' (expected 320x200, 640x400, 800x600, 1024x768, 1280x720, 1920x1080, 1280x800, or 1440x900)"
+            ));
+        }
+    };
+    Ok(size)
+}
+
+/// C `atoi` semantics: optional whitespace/sign, leading decimal digits,
+/// stopping at the first invalid character; no digits yields 0.
+fn c_atoi(text: &str) -> i32 {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let mut value: i64 = 0;
+    let mut any = false;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        any = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[index] - b'0'));
+        index += 1;
+    }
+    if !any {
+        return 0;
+    }
+    let value = if negative { -value } else { value };
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 fn is_map_label(text: &str) -> bool {
@@ -226,6 +352,17 @@ pub fn expand_response_files(args: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn skip_optional_value(args: &[String], index: &mut usize, inline: Option<&str>) {
+    if inline.is_some() {
+        return;
+    }
+    if let Some(next) = args.get(*index + 1)
+        && !next.starts_with('-')
+    {
+        *index += 1;
+    }
+}
+
 fn take_value(
     args: &[String],
     index: &mut usize,
@@ -273,6 +410,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     }
                     cli.width = Some(width);
                     cli.legacy_scale = None;
+                    cli.screen_preset = None;
                 }
                 "height" => {
                     let value = take_value(args, &mut i, inline, "-height")?;
@@ -284,6 +422,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     }
                     cli.height = Some(height);
                     cli.legacy_scale = None;
+                    cli.screen_preset = None;
                 }
                 "res" | "resolution" => {
                     let value = take_value(args, &mut i, inline, "-res")?;
@@ -291,6 +430,15 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     cli.width = Some(width);
                     cli.height = Some(height);
                     cli.legacy_scale = None;
+                    cli.screen_preset = None;
+                }
+                "preset" => {
+                    let value = take_value(args, &mut i, inline, "-preset")?;
+                    let (width, height) = parse_screen_preset(&value)?;
+                    cli.width = Some(width);
+                    cli.height = Some(height);
+                    cli.legacy_scale = None;
+                    cli.screen_preset = Some(format!("{width}x{height}"));
                 }
                 "aspect" => {
                     let value = take_value(args, &mut i, inline, "-aspect")?;
@@ -408,18 +556,13 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                             "-warp expects a map label or number, got '{first}'"
                         ));
                     }
-                    cli.episode = None;
                 }
                 "episode" => {
                     let value = take_value(args, &mut i, inline, "-episode")?;
                     let episode: u32 = value
                         .parse()
                         .map_err(|_| format!("invalid episode '{value}'"))?;
-                    if !(1..=4).contains(&episode) {
-                        return Err("-episode must be between 1 and 4".into());
-                    }
                     cli.episode = Some(episode);
-                    cli.warp = None;
                 }
                 "file" => {
                     if let Some(value) = inline {
@@ -455,6 +598,36 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     cli.timedemo = Some(take_value(args, &mut i, inline, "-timedemo")?);
                     cli.play_demo = None;
                 }
+                "loadgame" => {
+                    cli.loadgame = Some(take_value(args, &mut i, inline, "-loadgame")?);
+                }
+                "record" => {
+                    cli.record = Some(take_value(args, &mut i, inline, "-record")?);
+                }
+                "maxdemo" => {
+                    let value = take_value(args, &mut i, inline, "-maxdemo")?;
+                    let kb: i64 = value.trim().parse().map_err(|_| {
+                        format!("-maxdemo expects a non-negative number, got '{value}'")
+                    })?;
+                    if kb < 0 || kb > i64::from(u32::MAX) {
+                        return Err(format!("-maxdemo out of range: '{value}'"));
+                    }
+                    cli.max_demo_kb = Some(kb as u32);
+                }
+                "turbo" => {
+                    let mut scale = 200i32;
+                    if let Some(value) = inline {
+                        if !value.is_empty() {
+                            scale = c_atoi(value);
+                        }
+                    } else if let Some(next) = args.get(i + 1)
+                        && !next.starts_with('-')
+                    {
+                        scale = c_atoi(next);
+                        i += 1;
+                    }
+                    cli.turbo_scale = Some(scale.clamp(MIN_TURBO_SCALE, MAX_TURBO_SCALE));
+                }
                 "nomonsters" => cli.nomonsters = true,
                 "fast" => cli.fast = true,
                 "respawn" => cli.respawn = true,
@@ -464,9 +637,35 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     cli.width = Some(320 * factor);
                     cli.height = Some(200 * factor);
                     cli.legacy_scale = Some(factor);
+                    cli.screen_preset = None;
                 }
                 // Accepted legacy flags with no gameplay effect yet.
-                "devparm" | "cdrom" | "timer" | "avg" | "statcopy" => {}
+                "devparm" | "nodraw" | "noblit" | "debugfile" | "deathmatch" | "altdeath"
+                | "extratic" | "avg" | "cdrom" | "shdev" | "regdev" | "comdev" => {}
+                "port" | "statcopy" | "timer" | "dup" => {
+                    skip_optional_value(args, &mut i, inline);
+                }
+                "net" => {
+                    if inline.is_none() {
+                        while let Some(next) = args.get(i + 1)
+                            && !next.starts_with('-')
+                        {
+                            i += 1;
+                        }
+                    }
+                }
+                "wart" => {
+                    if inline.is_none() {
+                        let mut consumed = 0usize;
+                        while consumed < 2
+                            && let Some(next) = args.get(i + 1)
+                            && !next.starts_with('-')
+                        {
+                            i += 1;
+                            consumed += 1;
+                        }
+                    }
+                }
                 other => return Err(format!("unknown option -{other}")),
             }
             i += 1;
@@ -488,28 +687,93 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     Ok(cli)
 }
 
-/// Resolve a `-warp`/`-episode` request to a map lump name for `mode`.
+fn max_episode_for_mode(mode: GameMode) -> u32 {
+    match mode {
+        GameMode::Shareware => 1,
+        GameMode::Retail => 4,
+        _ => 3,
+    }
+}
+
+fn clamp_episode(mode: GameMode, episode: u32) -> u32 {
+    episode.clamp(1, max_episode_for_mode(mode))
+}
+
+fn default_start_map(mode: GameMode) -> &'static str {
+    if mode.is_commercial() {
+        "MAP01"
+    } else {
+        "E1M1"
+    }
+}
+
+fn parse_episode_map_label(name: &str) -> Option<(u32, u32)> {
+    let bytes = name.as_bytes();
+    if bytes.len() == 4 && bytes[0] == b'E' && bytes[2] == b'M' {
+        let episode = (bytes[1] as char).to_digit(10)?;
+        let map = (bytes[3] as char).to_digit(10)?;
+        return Some((episode, map));
+    }
+    None
+}
+
+fn parse_commercial_map_label(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("MAP")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+fn resolve_warp(warp: &WarpSpec, mode: GameMode) -> String {
+    match warp {
+        WarpSpec::Named(name) => {
+            let normalized = normalize_map_label(name);
+            if mode.is_commercial() {
+                if let Some(map) = parse_commercial_map_label(&normalized) {
+                    return format!("MAP{:02}", map.clamp(1, 32));
+                }
+                normalized
+            } else {
+                if let Some((episode, map)) = parse_episode_map_label(&normalized) {
+                    return format!("E{}M{}", clamp_episode(mode, episode), map.clamp(1, 9));
+                }
+                normalized
+            }
+        }
+        WarpSpec::Numeric { first, second } => {
+            if mode.is_commercial() {
+                format!("MAP{:02}", (*first).clamp(1, 32))
+            } else {
+                let episode = clamp_episode(mode, *first);
+                let map = second.unwrap_or(1).clamp(1, 9);
+                format!("E{episode}M{map}")
+            }
+        }
+    }
+}
+
+/// Resolve a `-warp`/`-episode`/`-skill` request to a map lump name for `mode`.
+///
+/// Precedence matches C `d_main.c`: `-warp` always wins over `-episode`
+/// regardless of argument order, then `-episode`, then the implicit autostart
+/// of the default map (`E1M1`/`MAP01`) for `-skill` or `-record`. Episode and
+/// map numbers are clamped exactly as `G_InitNew` does for each game mode.
 pub fn resolve_start_map(cli: &CliArgs, mode: GameMode) -> Option<String> {
+    if let Some(warp) = &cli.warp {
+        return Some(resolve_warp(warp, mode));
+    }
     if let Some(episode) = cli.episode {
         return if mode.is_commercial() {
             Some("MAP01".to_string())
         } else {
-            Some(format!("E{episode}M1"))
+            Some(format!("E{}M1", clamp_episode(mode, episode)))
         };
     }
-    match &cli.warp {
-        Some(WarpSpec::Named(name)) => Some(name.clone()),
-        Some(WarpSpec::Numeric { first, second }) => {
-            if mode.is_commercial() {
-                Some(format!("MAP{:02}", (*first).clamp(1, 32)))
-            } else {
-                let episode = (*first).clamp(1, 4);
-                let map = second.unwrap_or(1).clamp(1, 9);
-                Some(format!("E{episode}M{map}"))
-            }
-        }
-        None => None,
+    if cli.skill.is_some() || cli.record.is_some() {
+        return Some(default_start_map(mode).to_string());
     }
+    None
 }
 
 /// Resolve experience defaults + CLI overrides into runtime settings.
@@ -531,6 +795,9 @@ pub fn resolve_settings(
     let screenblocks = cli.screenblocks.unwrap_or(config.screenblocks).clamp(3, 11);
     let detail = cli.detail.unwrap_or(config.detaillevel).clamp(0, 2);
     let max_fps = cli.max_fps.unwrap_or(config.max_fps).min(1000);
+    let bindings = config.bindings();
+    let max_demo_kb = cli.max_demo_kb.unwrap_or(DEFAULT_MAX_DEMO_KB);
+    let max_demo_bytes = (max_demo_kb as usize).saturating_mul(1024);
     Ok(RuntimeSettings {
         width,
         height,
@@ -556,6 +823,22 @@ pub fn resolve_settings(
         fast: cli.fast,
         respawn: cli.respawn,
         audio: !cli.nosound,
+        loadgame: cli.loadgame.clone(),
+        record: cli.record.clone(),
+        max_demo_kb,
+        max_demo_bytes,
+        turbo_scale: cli
+            .turbo_scale
+            .unwrap_or(DEFAULT_TURBO_SCALE)
+            .clamp(MIN_TURBO_SCALE, MAX_TURBO_SCALE),
+        usegamma: config.usegamma.clamp(0, 4),
+        key_bindings: bindings.clone(),
+        mouseb_fire: bindings.mouseb_fire,
+        mouseb_strafe: bindings.mouseb_strafe,
+        mouseb_forward: bindings.mouseb_forward,
+        use_mouse: bindings.use_mouse,
+        snd_channels: config.snd_channels.clamp(1, 8),
+        screen_preset: cli.screen_preset.clone(),
     })
 }
 
@@ -577,6 +860,14 @@ pub fn apply_settings_to_config(settings: &RuntimeSettings, config: &mut Config)
     config.music_volume = settings.music_volume;
     config.max_fps = settings.max_fps;
     config.interpolate = settings.interpolate;
+    let mut bindings = settings.key_bindings.clone();
+    bindings.mouseb_fire = settings.mouseb_fire;
+    bindings.mouseb_strafe = settings.mouseb_strafe;
+    bindings.mouseb_forward = settings.mouseb_forward;
+    bindings.use_mouse = settings.use_mouse;
+    config.set_bindings(&bindings);
+    config.usegamma = settings.usegamma.clamp(0, 4);
+    config.snd_channels = settings.snd_channels.clamp(1, 8);
 }
 
 /// Detect the game mode from the primary IWAD filename where possible, falling
@@ -712,7 +1003,10 @@ mod tests {
         assert_eq!(settings.screenblocks, 10);
         assert!(settings.fullscreen);
         assert_eq!(settings.skill, Skill::Nightmare);
-        assert_eq!(settings.start_map.as_deref(), Some("E4M1"));
+        // Registered mode clamps episode 4 to 3 (G_InitNew).
+        assert_eq!(settings.start_map.as_deref(), Some("E3M1"));
+        let retail = resolve_settings(&cli, &Config::default(), GameMode::Retail).unwrap();
+        assert_eq!(retail.start_map.as_deref(), Some("E4M1"));
 
         let cli = parse_args(&args(&["-res", "99999x99999", "-aspect", "wide"])).unwrap();
         let settings = resolve_settings(&cli, &Config::default(), GameMode::Commercial).unwrap();
@@ -780,6 +1074,33 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_is_enabled_by_default_and_can_be_disabled() {
+        let config = Config::default();
+        let cli = parse_args(&args(&[])).unwrap();
+        let settings = resolve_settings(&cli, &config, GameMode::Registered).unwrap();
+        assert!(settings.interpolate);
+
+        let cli = parse_args(&args(&["-nointerpolate"])).unwrap();
+        let settings = resolve_settings(&cli, &config, GameMode::Registered).unwrap();
+        assert!(!settings.interpolate);
+
+        let cli = parse_args(&args(&["-interpolate=0"])).unwrap();
+        let settings = resolve_settings(&cli, &config, GameMode::Registered).unwrap();
+        assert!(!settings.interpolate);
+
+        let disabled = Config {
+            interpolate: false,
+            ..Config::default()
+        };
+        let cli = parse_args(&args(&[])).unwrap();
+        let settings = resolve_settings(&cli, &disabled, GameMode::Registered).unwrap();
+        assert!(!settings.interpolate);
+        let cli = parse_args(&args(&["-interpolate"])).unwrap();
+        let settings = resolve_settings(&cli, &disabled, GameMode::Registered).unwrap();
+        assert!(settings.interpolate);
+    }
+
+    #[test]
     fn config_round_trip_preserves_extended_settings() {
         let config = Config {
             aspect: AspectMode::Pillarbox43,
@@ -789,5 +1110,375 @@ mod tests {
         };
         let parsed = Config::parse(&config.to_text());
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn parses_record_loadgame_maxdemo_turbo_and_preset_flags() {
+        let cli = parse_args(&args(&[
+            "-loadgame",
+            "3",
+            "-record",
+            "run1",
+            "-maxdemo",
+            "256",
+            "-turbo",
+            "150",
+            "-preset",
+            "1280x800",
+        ]))
+        .unwrap();
+        assert_eq!(cli.loadgame.as_deref(), Some("3"));
+        assert_eq!(cli.record.as_deref(), Some("run1"));
+        assert_eq!(cli.max_demo_kb, Some(256));
+        assert_eq!(cli.turbo_scale, Some(150));
+        assert_eq!(cli.screen_preset.as_deref(), Some("1280x800"));
+        assert_eq!((cli.width, cli.height), (Some(1280), Some(800)));
+        assert_eq!(cli.legacy_scale, None);
+
+        // -turbo without an argument uses C's 200% default.
+        let cli = parse_args(&args(&["-turbo", "-skill", "3"])).unwrap();
+        assert_eq!(cli.turbo_scale, Some(200));
+        assert_eq!(cli.skill, Some(Skill::Medium));
+        // C atoi semantics and 10..400 clamps.
+        assert_eq!(
+            parse_args(&args(&["-turbo", "5"])).unwrap().turbo_scale,
+            Some(10)
+        );
+        assert_eq!(
+            parse_args(&args(&["-turbo", "9999"])).unwrap().turbo_scale,
+            Some(400)
+        );
+        assert_eq!(
+            parse_args(&args(&["-turbo", "12abc"])).unwrap().turbo_scale,
+            Some(12)
+        );
+        assert_eq!(
+            parse_args(&args(&["-turbo", "bogus"])).unwrap().turbo_scale,
+            Some(10)
+        );
+        assert_eq!(
+            parse_args(&args(&["-turbo=250"])).unwrap().turbo_scale,
+            Some(250)
+        );
+        assert_eq!(
+            parse_args(&args(&["-maxdemo", "0"])).unwrap().max_demo_kb,
+            Some(0)
+        );
+        assert!(parse_args(&args(&["-maxdemo", "-1"])).is_err());
+    }
+
+    #[test]
+    fn presets_and_resolution_overrides_are_order_dependent() {
+        assert_eq!(parse_screen_preset("320x200").unwrap(), (320, 200));
+        assert_eq!(parse_screen_preset("640x400").unwrap(), (640, 400));
+        assert_eq!(parse_screen_preset("800x600").unwrap(), (800, 600));
+        assert_eq!(parse_screen_preset("1024x768").unwrap(), (1024, 768));
+        assert_eq!(parse_screen_preset("1280x720").unwrap(), (1280, 720));
+        assert_eq!(parse_screen_preset("1920x1080").unwrap(), (1920, 1080));
+        assert_eq!(parse_screen_preset("1280x800").unwrap(), (1280, 800));
+        assert_eq!(parse_screen_preset("1440x900").unwrap(), (1440, 900));
+        assert_eq!(parse_screen_preset("16:10").unwrap(), (1280, 800));
+        assert_eq!(parse_screen_preset("16:10-1280x800").unwrap(), (1280, 800));
+        assert_eq!(parse_screen_preset("16:10_1440x900").unwrap(), (1440, 900));
+        assert_eq!(parse_screen_preset("720p").unwrap(), (1280, 720));
+        assert_eq!(parse_screen_preset("1080p").unwrap(), (1920, 1080));
+        assert_eq!(parse_screen_preset("WXGA").unwrap(), (1280, 800));
+        assert_eq!(parse_screen_preset("WXGA+").unwrap(), (1440, 900));
+        assert!(parse_screen_preset("999x999").is_err());
+        assert!(parse_screen_preset("nope").is_err());
+
+        let cli = parse_args(&args(&["-preset", "800x600", "-res", "1024x768"])).unwrap();
+        assert_eq!((cli.width, cli.height), (Some(1024), Some(768)));
+        assert_eq!(cli.screen_preset, None);
+        let cli = parse_args(&args(&["-4", "-preset", "800x600"])).unwrap();
+        assert_eq!((cli.width, cli.height), (Some(800), Some(600)));
+        assert_eq!(cli.legacy_scale, None);
+        assert_eq!(cli.screen_preset.as_deref(), Some("800x600"));
+        // -preset preserves the config/CLI aspect default unless -aspect is given.
+        let settings = resolve_settings(&cli, &Config::default(), GameMode::Registered).unwrap();
+        assert_eq!((settings.width, settings.height), (800, 600));
+        assert_eq!(settings.screen_preset.as_deref(), Some("800x600"));
+        assert_eq!(settings.aspect, AspectPolicy::Widescreen);
+    }
+
+    #[test]
+    fn accepts_legacy_noop_flags_with_arguments_and_rejects_unknown() {
+        let cli = parse_args(&args(&[
+            "-nodraw",
+            "-noblit",
+            "-debugfile",
+            "-deathmatch",
+            "-altdeath",
+            "-net",
+            "1",
+            "localhost",
+            "-port",
+            "2342",
+            "-dup",
+            "2",
+            "-extratic",
+            "-timer",
+            "10",
+            "-avg",
+            "-cdrom",
+            "-statcopy",
+            "1234",
+            "-shdev",
+            "-regdev",
+            "-comdev",
+            "-wart",
+            "1",
+            "2",
+            "-warp",
+            "E1M1",
+            "-skill",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(cli.warp, Some(WarpSpec::Named("E1M1".into())));
+        assert_eq!(cli.skill, Some(Skill::Medium));
+        assert!(parse_args(&args(&["-totallyunknown"])).is_err());
+    }
+
+    #[test]
+    fn warp_overrides_episode_regardless_of_order_and_modes_clamp() {
+        let cli = parse_args(&args(&["-episode", "4", "-warp", "2", "3"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E2M3")
+        );
+        let cli = parse_args(&args(&["-warp", "2", "3", "-episode", "4"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Shareware).as_deref(),
+            Some("E1M3")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Registered).as_deref(),
+            Some("E2M3")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E2M3")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Commercial).as_deref(),
+            Some("MAP02")
+        );
+
+        // -skill or -record alone autostarts the default map.
+        for (mode, expected) in [
+            (GameMode::Shareware, "E1M1"),
+            (GameMode::Registered, "E1M1"),
+            (GameMode::Retail, "E1M1"),
+            (GameMode::Commercial, "MAP01"),
+        ] {
+            let cli = parse_args(&args(&["-skill", "3"])).unwrap();
+            assert_eq!(resolve_start_map(&cli, mode).as_deref(), Some(expected));
+            let cli = parse_args(&args(&["-record", "demo"])).unwrap();
+            assert_eq!(resolve_start_map(&cli, mode).as_deref(), Some(expected));
+        }
+        let cli = parse_args(&args(&["-loadgame", "0"])).unwrap();
+        assert_eq!(resolve_start_map(&cli, GameMode::Registered), None);
+
+        let cli = parse_args(&args(&["-episode", "4"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Shareware).as_deref(),
+            Some("E1M1")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Registered).as_deref(),
+            Some("E3M1")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E4M1")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Commercial).as_deref(),
+            Some("MAP01")
+        );
+        let cli = parse_args(&args(&["-episode", "9"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E4M1")
+        );
+
+        let cli = parse_args(&args(&["-warp", "4", "9"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Shareware).as_deref(),
+            Some("E1M9")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Registered).as_deref(),
+            Some("E3M9")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E4M9")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Commercial).as_deref(),
+            Some("MAP04")
+        );
+
+        let cli = parse_args(&args(&["-warp", "99"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Commercial).as_deref(),
+            Some("MAP32")
+        );
+
+        let cli = parse_args(&args(&["-warp", "E4M2"])).unwrap();
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Shareware).as_deref(),
+            Some("E1M2")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Registered).as_deref(),
+            Some("E3M2")
+        );
+        assert_eq!(
+            resolve_start_map(&cli, GameMode::Retail).as_deref(),
+            Some("E4M2")
+        );
+    }
+
+    #[test]
+    fn runtime_settings_resolve_new_config_fields_and_apply_back() {
+        let config = Config {
+            usegamma: 3,
+            snd_channels: 5,
+            use_mouse: false,
+            mouseb_fire: 2,
+            mouseb_strafe: 0,
+            mouseb_forward: 1,
+            key_fire: b'f',
+            key_speed: b'S',
+            ..Config::default()
+        };
+        let cli = parse_args(&args(&[
+            "-loadgame",
+            "2",
+            "-record",
+            "demo1",
+            "-maxdemo",
+            "256",
+            "-turbo",
+            "150",
+        ]))
+        .unwrap();
+        let settings = resolve_settings(&cli, &config, GameMode::Registered).unwrap();
+        assert_eq!(settings.loadgame.as_deref(), Some("2"));
+        assert_eq!(settings.record.as_deref(), Some("demo1"));
+        assert_eq!(settings.max_demo_kb, 256);
+        assert_eq!(settings.max_demo_bytes, 256 * 1024);
+        assert_eq!(settings.turbo_scale, 150);
+        assert_eq!(settings.usegamma, 3);
+        assert_eq!(settings.key_bindings, config.bindings());
+        assert_eq!(settings.key_bindings.key_fire, b'f');
+        assert_eq!(settings.mouseb_fire, 2);
+        assert_eq!(settings.mouseb_strafe, 0);
+        assert_eq!(settings.mouseb_forward, 1);
+        assert!(!settings.use_mouse);
+        assert_eq!(settings.snd_channels, 5);
+        assert_eq!(settings.start_map.as_deref(), Some("E1M1"));
+
+        let defaults = resolve_settings(
+            &parse_args(&args(&[])).unwrap(),
+            &Config::default(),
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!(defaults.max_demo_kb, DEFAULT_MAX_DEMO_KB);
+        assert_eq!(defaults.max_demo_bytes, DEFAULT_MAX_DEMO_BYTES);
+        assert_eq!(defaults.max_demo_bytes, 0x20000);
+        assert_eq!(defaults.turbo_scale, 100);
+        assert_eq!(defaults.usegamma, 0);
+        assert_eq!(defaults.snd_channels, 3);
+        assert_eq!(defaults.key_bindings, InputBindings::c_default());
+        assert_eq!(defaults.screen_preset, None);
+
+        // Out-of-range config values are clamped in runtime settings.
+        let weird = Config {
+            usegamma: 99,
+            snd_channels: 0,
+            ..Config::default()
+        };
+        let clamped = resolve_settings(
+            &parse_args(&args(&[])).unwrap(),
+            &weird,
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!(clamped.usegamma, 4);
+        assert_eq!(clamped.snd_channels, 1);
+
+        let mut saved = Config::default();
+        apply_settings_to_config(&settings, &mut saved);
+        assert_eq!(saved.key_fire, b'f');
+        assert_eq!(saved.key_speed, b'S');
+        assert_eq!(saved.mouseb_fire, 2);
+        assert!(!saved.use_mouse);
+        assert_eq!(saved.usegamma, 3);
+        assert_eq!(saved.snd_channels, 5);
+    }
+
+    #[test]
+    fn validate_modified_game_matches_c_lump_checks() {
+        use doom_core::wad::LumpName;
+
+        fn synthetic(names: &[&str]) -> WadDirectory {
+            let mut wads = WadDirectory::new();
+            for name in names {
+                wads.add_single_lump(name, LumpName::from_str_lossy(name), Vec::new());
+            }
+            wads
+        }
+
+        let empty = WadDirectory::new();
+        assert!(validate_modified_game(GameMode::Shareware, &empty, false).is_ok());
+        assert!(validate_modified_game(GameMode::Registered, &empty, false).is_ok());
+
+        let err = validate_modified_game(GameMode::Shareware, &empty, true).unwrap_err();
+        assert!(err.contains("shareware"));
+        assert!(err.contains("-file"));
+
+        // All 23 C entries (duplicate e3m3 included) present -> accepted.
+        let all = synthetic(&REGISTERED_LUMP_CHECK);
+        assert!(validate_modified_game(GameMode::Registered, &all, true).is_ok());
+        // Missing e3m3 fails.
+        let without_e3m3: Vec<&str> = REGISTERED_LUMP_CHECK
+            .into_iter()
+            .filter(|name| *name != "e3m3")
+            .collect();
+        let err = validate_modified_game(GameMode::Registered, &synthetic(&without_e3m3), true)
+            .unwrap_err();
+        assert_eq!(err, "This is not the registered version.");
+        // Missing e2m1 fails.
+        let without_e2m1: Vec<&str> = REGISTERED_LUMP_CHECK
+            .into_iter()
+            .filter(|name| *name != "e2m1")
+            .collect();
+        assert!(
+            validate_modified_game(GameMode::Registered, &synthetic(&without_e2m1), true).is_err()
+        );
+        // C typo quirk: the list duplicates e3m3 and never checks e3m2.
+        assert!(!REGISTERED_LUMP_CHECK.contains(&"e3m2"));
+        assert_eq!(
+            REGISTERED_LUMP_CHECK
+                .iter()
+                .filter(|name| **name == "e3m3")
+                .count(),
+            2
+        );
+        let without_e3m2: Vec<&str> = REGISTERED_LUMP_CHECK
+            .into_iter()
+            .filter(|name| *name != "e3m2")
+            .collect();
+        assert!(
+            validate_modified_game(GameMode::Registered, &synthetic(&without_e3m2), true).is_ok()
+        );
+        // Other modes have no shareware/registered lump check.
+        assert!(validate_modified_game(GameMode::Retail, &empty, true).is_ok());
+        assert!(validate_modified_game(GameMode::Commercial, &empty, true).is_ok());
     }
 }

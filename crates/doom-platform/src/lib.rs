@@ -21,8 +21,9 @@ pub use audio::{
 pub use input::{PlatformEvent, scale_mouse_delta};
 pub use pacing::{FramePacer, FrameStep, MAX_RENDER_FPS, TICRATE};
 pub use paths::{
-    AspectMode, Config, EnvContext, IWAD_NAMES, find_iwad, find_iwad_with, resolve_config_path,
-    wad_search_dirs_for,
+    AspectMode, Config, EnvContext, IWAD_NAMES, InputBindings, SAVE_SLOTS, find_iwad,
+    find_iwad_with, parse_c_int, parse_c_string, resolve_config_path, resolve_load_save_path,
+    save_dir_for, save_slot_filename, save_slot_path, wad_search_dirs_for,
 };
 pub use presenter::{FitMode, Presenter, scale_indexed_to_rgba};
 pub use window::{

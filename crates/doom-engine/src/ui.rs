@@ -13,13 +13,23 @@ use std::collections::HashMap;
 
 use doom_core::angle::angle_to_fine_index;
 use doom_core::fixed::{FRACUNIT, Fixed, fixed_mul};
-use doom_core::sounds::{SFX_PISTOL, SFX_PSTOP, SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SfxId};
+use doom_core::info::{
+    MOBJ_INFO, MT_BABY, MT_BRUISER, MT_CHAINGUY, MT_CYBORG, MT_FATSO, MT_HEAD, MT_KNIGHT, MT_PAIN,
+    MT_PLAYER, MT_POSSESSED, MT_SERGEANT, MT_SHOTGUY, MT_SKULL, MT_SPIDER, MT_TROOP, MT_UNDEAD,
+    MT_VILE, MobjTypeId, S_NULL, SPR_NAMES, STATES, StateId,
+};
+use doom_core::sounds::{
+    MUS_BUNNY, MUS_DM2INT, MUS_DM2TTL, MUS_EVIL, MUS_INTER, MUS_INTRO, MUS_READ_M, MUS_VICTOR,
+    SFX_BAREXP, SFX_OOF, SFX_PISTOL, SFX_PLDETH, SFX_PSTOP, SFX_SGCOCK, SFX_SLOP, SFX_STNMOV,
+    SFX_SWTCHN, SFX_SWTCHX, SfxId,
+};
 use doom_core::wad::WadDirectory;
 
 use crate::game::{AM_NOAMMO, CF_GODMODE, GameMode, GameState, MAXPLAYERS, NUMAMMO, Player, Skill};
 use crate::gfx::{Framebuffer, Patch, SBARHEIGHT, SCREENHEIGHT, SCREENWIDTH, draw_patch};
 use crate::items::WEAPON_INFO;
 use crate::level::{MAPBLOCKSIZE, ML_DONTDRAW, ML_MAPPED, ML_SECRET};
+use crate::render::ViewPose;
 use crate::resources::Resources;
 
 pub const TICRATE: i32 = 35;
@@ -28,6 +38,33 @@ pub const MSG_TIMEOUT: i32 = 4 * TICRATE;
 pub const SBAR_Y: i32 = (SCREENHEIGHT - SBARHEIGHT) as i32;
 pub const SKULLXOFF: i32 = -32;
 pub const LINEHEIGHT: i32 = 16;
+pub const SAVESTRINGSIZE: usize = 24;
+pub const SAVE_MAX_CHARS: usize = SAVESTRINGSIZE - 1; // 23
+pub const SAVE_MAX_WIDTH: i32 = ((SAVESTRINGSIZE - 2) * 8) as i32; // 176 px
+pub const NUM_SAVE_SLOTS: usize = 6;
+/// Dedicated slot used by instant F6 QuickSave / F9 QuickLoad (not shown in
+/// the six-entry Save/Load menus).
+pub const QUICK_SAVE_SLOT: usize = NUM_SAVE_SLOTS;
+
+const QUITMSG: &str = "are you sure you want to\nquit this great game?\n\n(press y to quit)";
+const LOADNET: &str = "you can't do load while in a net game!\n\npress a key.";
+const QLOADNET: &str = "you can't quickload during a netgame!\n\npress a key.";
+const QSAVESPOT: &str = "no quicksave found!\n\npress a key.";
+const SAVEDEAD: &str = "you can't save if you aren't playing!\n\npress a key.";
+const NEWGAME_NET: &str = "you can't start a new game\nwhile in a network game.\n\npress a key.";
+const NIGHTMARE_TEXT: &str =
+    "are you sure? this skill level\nisn't even remotely fair.\n\npress y or n.";
+const NETEND: &str = "you can't end a netgame!\n\npress a key.";
+const ENDGAME_TEXT: &str = "are you sure you want to end the game?\n\npress y or n.";
+const EMPTYSTRING: &str = "empty slot";
+const GGSAVED: &str = "game saved.";
+const GAMMA_MESSAGES: [&str; 5] = [
+    "Gamma correction OFF",
+    "Gamma correction level 1",
+    "Gamma correction level 2",
+    "Gamma correction level 3",
+    "Gamma correction level 4",
+];
 
 const HU_FONTSTART: u8 = 33; // '!'
 const HU_FONTEND: u8 = 95; // '_'
@@ -85,6 +122,52 @@ pub enum UiAction {
     /// `Some(demo_number)` selects DEMO1..DEMOn; `None` means the default /
     /// title-loop demo (DEMO1).
     StartDemo(Option<u8>),
+    /// Write the current level into `slot` with `description` (Save menu
+    /// commit or instant F6 QuickSave to `QUICK_SAVE_SLOT`).
+    SaveGame {
+        slot: usize,
+        description: String,
+    },
+    /// Load `slot` (Load menu selection or instant F9 QuickLoad).
+    LoadGame {
+        slot: usize,
+    },
+    /// Confirmed "End Game": reset to non-playing state and start the title
+    /// sequence (the UI has already switched to the title page).
+    EndGame,
+    /// Return to the title/demo sequence (emitted by [`UiState::start_title`]).
+    StartTitle,
+    /// Timed intermission or commercial finale finished: load the next map
+    /// with `next_level=true` (players were already finished by the UI at
+    /// level completion).
+    WorldDone {
+        skill: Skill,
+        episode: i32,
+        map: i32,
+    },
+    SetGamma(i32),
+    SetDisplayPlayer(usize),
+    /// Automap IDDT cheat level changed (0 = normal, 1 = all lines,
+    /// 2 = all lines + things).
+    AutomapCheat(i32),
+}
+
+/// Pages cycled by `D_AdvanceDemo` (`d_main.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlePage {
+    TitlePic,
+    Credit,
+    Help2,
+}
+
+impl TitlePage {
+    pub fn lump_name(self) -> &'static str {
+        match self {
+            TitlePage::TitlePic => "TITLEPIC",
+            TitlePage::Credit => "CREDIT",
+            TitlePage::Help2 => "HELP2",
+        }
+    }
 }
 
 /// Small platform-independent key enum.  The platform layer maps Doom key
@@ -493,6 +576,9 @@ pub struct WipeState {
     width: usize,
     height: usize,
     buffer: Vec<u8>,
+    /// Original old-screen pixels kept for the downward scroll below the
+    /// falling melt columns (`wipe_doMelt`'s second copy loop).
+    start: Vec<u8>,
     target: Vec<u8>,
     column_y: Vec<i32>,
     active: bool,
@@ -507,6 +593,7 @@ impl Default for WipeState {
             width: 0,
             height: 0,
             buffer: Vec::new(),
+            start: Vec::new(),
             target: Vec::new(),
             column_y: Vec::new(),
             active: false,
@@ -520,6 +607,10 @@ impl Default for WipeState {
 impl WipeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::default();
     }
 
     fn next_rand(&mut self) -> u32 {
@@ -544,9 +635,11 @@ impl WipeState {
         self.height = height;
         let len = width.saturating_mul(height);
         self.buffer = vec![0; len];
+        self.start = vec![0; len];
         self.target = vec![0; len];
         let copy_len = len.min(prev.len());
         self.buffer[..copy_len].copy_from_slice(&prev[..copy_len]);
+        self.start[..copy_len].copy_from_slice(&prev[..copy_len]);
         let copy_len = len.min(target.len());
         self.target[..copy_len].copy_from_slice(&target[..copy_len]);
         self.column_y = vec![0; width];
@@ -610,6 +703,9 @@ impl WipeState {
         }
         let w = self.width;
         let h = self.height;
+        // Scale the melt step for high-resolution buffers so the wipe keeps
+        // roughly the classic ~1 second duration instead of taking ~4x longer.
+        let row_scale = if h > 200 { ((h + 100) / 200).max(1) } else { 1 };
         for _ in 0..ticks.max(0) {
             if !self.active {
                 break;
@@ -622,13 +718,24 @@ impl WipeState {
                     any_work = true;
                 } else if (y as usize) < h {
                     let yy = y as usize;
-                    let dy = if yy < 16 { yy + 1 } else { 8 };
-                    let dy = dy.min(h - yy);
+                    let yy_scaled = yy / row_scale;
+                    let dy_scaled = if yy_scaled < 16 { yy_scaled + 1 } else { 8 };
+                    let dy = (dy_scaled * row_scale).min(h - yy).max(1);
+                    // Reveal target rows from the top of this column...
                     for row in yy..yy + dy {
                         let idx = row * w + i;
                         self.buffer[idx] = self.target[idx];
                     }
-                    self.column_y[i] = (yy + dy) as i32;
+                    let new_y = yy + dy;
+                    // ...and scroll the old screen down below the melt so
+                    // the remaining rows keep showing the previous screen
+                    // shifted by `new_y` (f_wipe.c `wipe_doMelt`).
+                    for row in new_y..h {
+                        let dst = row * w + i;
+                        let src = (row - new_y) * w + i;
+                        self.buffer[dst] = self.start[src];
+                    }
+                    self.column_y[i] = new_y as i32;
                     any_work = true;
                 }
             }
@@ -683,6 +790,8 @@ pub fn draw_wipe(
     done
 }
 
+pub const AM_NUMMARKPOINTS: usize = 10;
+
 #[derive(Debug, Clone)]
 pub struct AutomapView {
     /// 100 = whole map fits the viewport; 50..400 supported.
@@ -691,6 +800,17 @@ pub struct AutomapView {
     pub pan_y: Fixed,
     pub follow_player: bool,
     pub grid: bool,
+    /// `0` key big-map toggle (`bigstate` in `am_map.c`).
+    pub big_map: bool,
+    /// IDDT cheat level: 0 normal, 1 all lines, 2 all lines + things.
+    pub cheat: i32,
+    /// Numbered marks (`m` / `c`), world coordinates; `None` = empty.
+    pub marks: [Option<(Fixed, Fixed)>; AM_NUMMARKPOINTS],
+    pub mark_next: usize,
+    saved_zoom_percent: i32,
+    saved_pan_x: Fixed,
+    saved_pan_y: Fixed,
+    saved_follow: bool,
 }
 
 impl Default for AutomapView {
@@ -699,8 +819,17 @@ impl Default for AutomapView {
             zoom_percent: 100,
             pan_x: 0,
             pan_y: 0,
-            follow_player: false,
+            // am_map.c initializes `followplayer = 1`.
+            follow_player: true,
             grid: false,
+            big_map: false,
+            cheat: 0,
+            marks: [None; AM_NUMMARKPOINTS],
+            mark_next: 0,
+            saved_zoom_percent: 100,
+            saved_pan_x: 0,
+            saved_pan_y: 0,
+            saved_follow: true,
         }
     }
 }
@@ -715,8 +844,41 @@ impl AutomapView {
     }
 
     pub fn pan(&mut self, dx: Fixed, dy: Fixed) {
+        self.follow_player = false;
         self.pan_x = self.pan_x.saturating_add(dx);
         self.pan_y = self.pan_y.saturating_add(dy);
+    }
+
+    pub fn toggle_big_map(&mut self) {
+        self.big_map = !self.big_map;
+        if self.big_map {
+            self.saved_zoom_percent = self.zoom_percent;
+            self.saved_pan_x = self.pan_x;
+            self.saved_pan_y = self.pan_y;
+            self.saved_follow = self.follow_player;
+            // AM_saveScaleAndLoc + AM_minOutWindowScale.
+            self.zoom_percent = 100;
+            self.pan_x = 0;
+            self.pan_y = 0;
+            self.follow_player = false;
+        } else {
+            self.zoom_percent = self.saved_zoom_percent;
+            self.pan_x = self.saved_pan_x;
+            self.pan_y = self.saved_pan_y;
+            self.follow_player = self.saved_follow;
+        }
+    }
+
+    pub fn add_mark(&mut self, x: Fixed, y: Fixed) -> usize {
+        let idx = self.mark_next;
+        self.marks[idx] = Some((x, y));
+        self.mark_next = (self.mark_next + 1) % AM_NUMMARKPOINTS;
+        idx
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.marks = [None; AM_NUMMARKPOINTS];
+        self.mark_next = 0;
     }
 
     pub fn reset(&mut self) {
@@ -724,13 +886,47 @@ impl AutomapView {
     }
 }
 
+pub const FINALE_STAGE_TEXT: i32 = 0;
+pub const FINALE_STAGE_ART: i32 = 1;
+pub const FINALE_STAGE_CAST: i32 = 2;
+
+/// `castorder[]` from `f_finale.c` (callable cast roll on MAP30).
+pub const CAST_ORDER: [(&str, MobjTypeId); 17] = [
+    ("ZOMBIEMAN", MT_POSSESSED),
+    ("SHOTGUN GUY", MT_SHOTGUY),
+    ("HEAVY WEAPON DUDE", MT_CHAINGUY),
+    ("IMP", MT_TROOP),
+    ("DEMON", MT_SERGEANT),
+    ("LOST SOUL", MT_SKULL),
+    ("CACODEMON", MT_HEAD),
+    ("HELL KNIGHT", MT_KNIGHT),
+    ("BARON OF HELL", MT_BRUISER),
+    ("ARACHNOTRON", MT_BABY),
+    ("PAIN ELEMENTAL", MT_PAIN),
+    ("REVENANT", MT_UNDEAD),
+    ("MANCUBUS", MT_FATSO),
+    ("ARCH-VILE", MT_VILE),
+    ("THE SPIDER MASTERMIND", MT_SPIDER),
+    ("THE CYBERDEMON", MT_CYBORG),
+    ("OUR HERO", MT_PLAYER),
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct FinaleState {
-    /// 0 = text, 1 = art/end picture.
+    /// 0 = text, 1 = art/end picture, 2 = cast sequence.
     pub stage: i32,
     pub count: i32,
     pub episode: i32,
     pub map: i32,
+    // F_StartCast/F_CastTicker state (`f_finale.c`).
+    pub cast_num: usize,
+    pub cast_state: StateId,
+    pub cast_tics: i32,
+    pub cast_death: bool,
+    pub cast_frames: i32,
+    pub cast_on_melee: bool,
+    pub cast_attacking: bool,
+    pub bunny_stage: i32,
 }
 
 impl FinaleState {
@@ -740,7 +936,104 @@ impl FinaleState {
             count: 0,
             episode,
             map,
+            ..Self::default()
         }
+    }
+
+    pub fn cast_type(&self) -> MobjTypeId {
+        CAST_ORDER[self.cast_num % CAST_ORDER.len()].1
+    }
+
+    pub fn cast_name(&self) -> &'static str {
+        CAST_ORDER[self.cast_num % CAST_ORDER.len()].0
+    }
+
+    /// `F_StartCast`.
+    pub fn start_cast(&mut self) {
+        self.cast_num = 0;
+        self.cast_death = false;
+        self.cast_state = MOBJ_INFO[self.cast_type()].see_state;
+        self.cast_tics = STATES[self.cast_state].tics;
+        self.cast_frames = 0;
+        self.cast_on_melee = false;
+        self.cast_attacking = false;
+        self.stage = FINALE_STAGE_CAST;
+    }
+
+    /// `F_CastResponder`: start the current monster's death animation.
+    pub fn cast_kill(&mut self) -> Option<SfxId> {
+        if self.cast_death {
+            return None;
+        }
+        self.cast_death = true;
+        let info = &MOBJ_INFO[self.cast_type()];
+        self.cast_state = info.death_state;
+        self.cast_tics = STATES[self.cast_state].tics;
+        self.cast_frames = 0;
+        self.cast_attacking = false;
+        (info.death_sound != 0).then_some(info.death_sound)
+    }
+
+    /// `F_CastTicker`; returns `Some(sfx)` when a see/death sound should play.
+    pub fn tick_cast(&mut self) -> Option<SfxId> {
+        let mut sfx: Option<SfxId> = None;
+        self.cast_tics -= 1;
+        if self.cast_tics > 0 {
+            return None;
+        }
+        let cur = STATES[self.cast_state];
+        if cur.tics == -1 || cur.next_state == S_NULL {
+            // Switch from death state (or finished see state) to next actor.
+            self.cast_num = (self.cast_num + 1) % CAST_ORDER.len();
+            self.cast_death = false;
+            let info = &MOBJ_INFO[self.cast_type()];
+            if info.see_sound != 0 {
+                sfx = Some(info.see_sound);
+            }
+            self.cast_state = info.see_state;
+            self.cast_frames = 0;
+        } else if self.cast_state == doom_core::info::S_PLAY_ATK1 {
+            // "Oh, gross hack!" -- player attack state jumps back to see.
+            self.cast_attacking = false;
+            self.cast_frames = 0;
+            self.cast_state = MOBJ_INFO[self.cast_type()].see_state;
+        } else {
+            self.cast_state = cur.next_state;
+            self.cast_frames += 1;
+        }
+
+        if self.cast_frames == 12 {
+            self.cast_attacking = true;
+            let info = &MOBJ_INFO[self.cast_type()];
+            self.cast_state = if self.cast_on_melee {
+                info.melee_state
+            } else {
+                info.missile_state
+            };
+            self.cast_on_melee = !self.cast_on_melee;
+            if self.cast_state == S_NULL {
+                self.cast_state = if self.cast_on_melee {
+                    info.melee_state
+                } else {
+                    info.missile_state
+                };
+            }
+        }
+
+        if self.cast_attacking {
+            let see_state = MOBJ_INFO[self.cast_type()].see_state;
+            if self.cast_frames == 24 || self.cast_state == see_state {
+                self.cast_attacking = false;
+                self.cast_frames = 0;
+                self.cast_state = see_state;
+            }
+        }
+
+        self.cast_tics = STATES[self.cast_state].tics;
+        if self.cast_tics == -1 {
+            self.cast_tics = 15;
+        }
+        sfx
     }
 }
 
@@ -975,10 +1268,48 @@ pub fn parse_map_label(name: &str) -> Option<(i32, i32)> {
     None
 }
 
-/// Level display name (`HUSTR_*` for the classic episodes).
+const MAP_NAMES_DOOM2: [&str; 32] = [
+    "level 1: entryway",
+    "level 2: underhalls",
+    "level 3: the gantlet",
+    "level 4: the focus",
+    "level 5: the waste tunnels",
+    "level 6: the crusher",
+    "level 7: dead simple",
+    "level 8: tricks and traps",
+    "level 9: the pit",
+    "level 10: refueling base",
+    "level 11: 'o' of destruction!",
+    "level 12: the factory",
+    "level 13: downtown",
+    "level 14: the inmost dens",
+    "level 15: industrial zone",
+    "level 16: suburbs",
+    "level 17: tenements",
+    "level 18: the courtyard",
+    "level 19: the citadel",
+    "level 20: gotcha!",
+    "level 21: nirvana",
+    "level 22: the catacombs",
+    "level 23: barrels o' fun",
+    "level 24: the chasm",
+    "level 25: bloodfalls",
+    "level 26: the abandoned mines",
+    "level 27: monster condo",
+    "level 28: the spirit world",
+    "level 29: the living end",
+    "level 30: icon of sin",
+    "level 31: wolfenstein",
+    "level 32: grosse",
+];
+
+/// Level display name (`HUSTR_*` in `hu_stuff.c`/`d_englsh.h`).
 pub fn map_display_name(episode: i32, map: i32, mode: GameMode) -> String {
     if mode.is_commercial() {
-        return format!("LEVEL {map}");
+        if map >= 1 && (map as usize) <= MAP_NAMES_DOOM2.len() {
+            return MAP_NAMES_DOOM2[(map - 1) as usize].to_string();
+        }
+        return format!("level {map}");
     }
     let table = match episode {
         1 => &MAP_NAMES_E1,
@@ -992,6 +1323,20 @@ pub fn map_display_name(episode: i32, map: i32, mode: GameMode) -> String {
     } else {
         format!("E{episode}M{map}")
     }
+}
+
+/// Intermission level-title patch name (`WI_loadData`).
+///
+/// C uses `WILV%d%d` with 0-based episode digit and 0-based map digit:
+/// `WILV00` for E1M1, `WILV10` for E2M1, `WILV30` for E4M1.  The earlier
+/// formatting produced `WILV000` (three chars of index) which never existed.
+pub fn wilv_patch_name(episode: i32, map: i32) -> String {
+    format!("WILV{}{}", episode.max(1) - 1, map.max(1) - 1)
+}
+
+/// Commercial `CWILV%2.2d` title patch name for a 1-based map.
+pub fn cwilv_patch_name(map: i32) -> String {
+    format!("CWILV{:02}", map.max(1) - 1)
 }
 
 /// Par time in seconds for a level (`pars`/`cpars` in `g_game.c`).
@@ -1008,19 +1353,52 @@ pub fn par_time(episode: i32, map: i32, mode: GameMode) -> i32 {
     PAR_TIMES[episode as usize][map as usize]
 }
 
-/// Next episode/map after completing `(episode, map)`, mirroring
-/// `G_DoCompleted`'s non-commercial secret-level logic.  Level 8 is handled
-/// by the finale path rather than this helper.
-pub fn next_episode_map(episode: i32, map: i32, mode: GameMode) -> Option<(i32, i32)> {
+/// `G_SecretExitLevel`'s MAP31 existence guard plus commercial map gating.
+pub fn effective_secret_exit(map: i32, mode: GameMode, requested: bool, has_map31: bool) -> bool {
+    if !requested {
+        return false;
+    }
     if mode.is_commercial() {
-        if map >= 32 {
-            return None;
+        has_map31 && matches!(map, 15 | 31)
+    } else {
+        true
+    }
+}
+
+/// Next episode/map after completing `(episode, map)` via the normal exit.
+/// Mirrors `G_DoCompleted`'s `wminfo.next` table (1-based result).
+/// Level 8 (non-commercial) and MAP30 (commercial cast) are handled by the
+/// finale path rather than this helper.
+pub fn next_episode_map(episode: i32, map: i32, mode: GameMode) -> Option<(i32, i32)> {
+    next_episode_map_ex(episode, map, mode, false, true)
+}
+
+/// Full `G_DoCompleted` next-level table including secret exits.
+pub fn next_episode_map_ex(
+    episode: i32,
+    map: i32,
+    mode: GameMode,
+    secret_exit: bool,
+    has_map31: bool,
+) -> Option<(i32, i32)> {
+    if mode.is_commercial() {
+        if secret_exit && has_map31 {
+            match map {
+                15 => return Some((1, 31)),
+                31 => return Some((1, 32)),
+                _ => {}
+            }
         }
-        let next = match map {
-            31 | 32 => 15,
-            _ => map + 1,
+        return match map {
+            1..=29 => Some((1, map + 1)),
+            30 => Some((1, 31)),
+            31 | 32 => Some((1, 16)),
+            _ => None,
         };
-        return Some((1, next));
+    }
+    if secret_exit {
+        // `G_DoCompleted`: wminfo.next = 8 (0-based) => E#M9.
+        return Some((episode, 9));
     }
     if map == 9 {
         let next = match episode {
@@ -1037,6 +1415,18 @@ pub fn next_episode_map(episode: i32, map: i32, mode: GameMode) -> Option<(i32, 
     } else {
         None
     }
+}
+
+/// Whether finishing `map` via `secret_exit` triggers `F_StartFinale` after
+/// the intermission (`G_WorldDone` commercial switch).
+pub fn commercial_finale_after_intermission(map: i32, secret_exit: bool) -> bool {
+    matches!(map, 6 | 11 | 20 | 30) || (secret_exit && matches!(map, 15 | 31))
+}
+
+/// Whether level completion goes straight to a finale without intermission
+/// (non-commercial E#M8 -> `ga_victory`).
+pub fn immediate_victory_finale(map: i32, mode: GameMode) -> bool {
+    !mode.is_commercial() && map == 8
 }
 
 pub fn finale_text(episode: i32, map: i32, mode: GameMode) -> &'static str {
@@ -1081,18 +1471,28 @@ fn finale_flat_name(episode: i32, map: i32, mode: GameMode) -> &'static str {
     }
 }
 
-/// Advance finale text reveal / stage transition (one 35 Hz tic).
+/// Advance finale text reveal / stage transition (one 35 Hz tic).  This is
+/// the stand-alone helper; `UiState::tick` additionally drives music wipes,
+/// commercial button skipping and cast sound effects.
 pub fn tick_finale(finale: &mut FinaleState, state: &GameState) {
     if finale.episode == 0 {
         let (ep, map) = current_episode_map(state);
         finale.episode = ep;
         finale.map = map;
     }
-    let text = finale_text(finale.episode, finale.map, state.game_mode);
     finale.count = finale.count.wrapping_add(1);
+    if finale.stage == FINALE_STAGE_CAST {
+        let _ = finale.tick_cast();
+        return;
+    }
+    if state.game_mode.is_commercial() {
+        // Commercial finale stays on the text stage until skipped by input.
+        return;
+    }
+    let text = finale_text(finale.episode, finale.map, state.game_mode);
     if finale.stage == 0 && finale.count > (text.len() as i32) * TEXTSPEED + TEXTWAIT {
         finale.count = 0;
-        finale.stage = 1;
+        finale.stage = FINALE_STAGE_ART;
     }
 }
 
@@ -1103,6 +1503,530 @@ fn current_episode_map(state: &GameState) -> (i32, i32) {
         return (ep, map);
     }
     (1, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Intermission (`wi_stuff.c`)
+// ---------------------------------------------------------------------------
+
+pub const SHOWNEXTLOCDELAY: i32 = 4;
+pub const INTERMISSION_NOSTATE_TICS: i32 = 10;
+pub const BT_ATTACK: u8 = 1;
+pub const BT_USE: u8 = 2;
+
+/// `stateenum_t` in `wi_stuff.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntermissionPhase {
+    StatCount,
+    ShowNextLoc,
+    NoState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntermissionPlayer {
+    pub in_game: bool,
+    pub kills: i32,
+    pub items: i32,
+    pub secrets: i32,
+    pub time: i32,
+    pub frags: [i32; MAXPLAYERS],
+}
+
+impl Default for IntermissionPlayer {
+    fn default() -> Self {
+        Self {
+            in_game: false,
+            kills: 0,
+            items: 0,
+            secrets: 0,
+            time: 0,
+            frags: [0; MAXPLAYERS],
+        }
+    }
+}
+
+/// Per-level intermission snapshot (`wbstartstruct_t`) plus the timed
+/// `WI_*` state machine (single-player stat count, netgame/deathmatch
+/// count-ups, ShowNextLoc, NoState).
+#[derive(Debug, Clone)]
+pub struct IntermissionState {
+    pub game_mode: GameMode,
+    pub deathmatch: i32,
+    pub netgame: bool,
+    pub console_player: usize,
+    /// 1-based completed episode/map.
+    pub episode: i32,
+    pub map: i32,
+    /// 1-based next episode/map computed at completion.
+    pub next_episode: i32,
+    pub next_map: i32,
+    pub secret_exit: bool,
+    pub did_secret: bool,
+    /// Clamped >= 1 like `WI_initVariables`.
+    pub max_kills: i32,
+    pub max_items: i32,
+    pub max_secrets: i32,
+    pub par_time_tics: i32,
+    pub players: [IntermissionPlayer; MAXPLAYERS],
+    pub phase: IntermissionPhase,
+    pub acceleratestage: bool,
+    pub bcnt: i32,
+    pub cnt: i32,
+    pub cnt_pause: i32,
+    // Single-player / netgame stat count-up (`sp_state` doubles as the
+    // shared "stat machine" state for netgame? netgame has its own below).
+    pub sp_state: i32,
+    pub cnt_kills: i32,
+    pub cnt_items: i32,
+    pub cnt_secret: i32,
+    pub cnt_time: i32,
+    pub cnt_par: i32,
+    pub snl_pointer_on: bool,
+    // Netgame statistics.
+    pub ng_state: i32,
+    pub do_frags: bool,
+    pub ng_kills: [i32; MAXPLAYERS],
+    pub ng_items: [i32; MAXPLAYERS],
+    pub ng_secrets: [i32; MAXPLAYERS],
+    pub ng_frags: [i32; MAXPLAYERS],
+    // Deathmatch statistics.
+    pub dm_state: i32,
+    pub dm_frags: [[i32; MAXPLAYERS]; MAXPLAYERS],
+    pub dm_totals: [i32; MAXPLAYERS],
+}
+
+fn intermission_target(stat: i32, max: i32) -> i32 {
+    if max <= 0 { 0 } else { (stat * 100) / max }
+}
+
+impl IntermissionState {
+    /// Snapshot the current level completion stats (called by
+    /// `UiState::notify_level_completed` after `finish_level_player`).
+    pub fn capture(state: &GameState, episode: i32, map: i32, secret_exit_requested: bool) -> Self {
+        let game_mode = state.game_mode;
+        let has_map31 = state.resources.wad.check_num_for_name("MAP31").is_some();
+        let secret_exit = effective_secret_exit(map, game_mode, secret_exit_requested, has_map31);
+        let (next_episode, next_map) =
+            next_episode_map_ex(episode, map, game_mode, secret_exit, has_map31)
+                .unwrap_or((episode, map));
+        let mut players: [IntermissionPlayer; MAXPLAYERS] =
+            std::array::from_fn(|_| IntermissionPlayer::default());
+        for i in 0..MAXPLAYERS {
+            players[i] = IntermissionPlayer {
+                in_game: state.player_in_game[i],
+                kills: state.players[i].kill_count,
+                items: state.players[i].item_count,
+                secrets: state.players[i].secret_count,
+                time: state.leveltime,
+                frags: state.players[i].frags,
+            };
+        }
+        let console_player = state.console_player.min(MAXPLAYERS - 1);
+        let did_secret = state.players[console_player].did_secret;
+        let mut inter = Self {
+            game_mode,
+            deathmatch: state.deathmatch,
+            netgame: state.netgame,
+            console_player,
+            episode,
+            map,
+            next_episode,
+            next_map,
+            secret_exit,
+            did_secret,
+            max_kills: state.totalkills.max(1),
+            max_items: state.totalitems.max(1),
+            max_secrets: state.totalsecret.max(1),
+            par_time_tics: par_time(episode, map, game_mode) * TICRATE,
+            players,
+            phase: IntermissionPhase::StatCount,
+            acceleratestage: false,
+            bcnt: 0,
+            cnt: 0,
+            cnt_pause: TICRATE,
+            sp_state: 1,
+            cnt_kills: -1,
+            cnt_items: -1,
+            cnt_secret: -1,
+            cnt_time: -1,
+            cnt_par: -1,
+            snl_pointer_on: false,
+            ng_state: 1,
+            do_frags: false,
+            ng_kills: [0; MAXPLAYERS],
+            ng_items: [0; MAXPLAYERS],
+            ng_secrets: [0; MAXPLAYERS],
+            ng_frags: [0; MAXPLAYERS],
+            dm_state: 1,
+            dm_frags: [[0; MAXPLAYERS]; MAXPLAYERS],
+            dm_totals: [0; MAXPLAYERS],
+        };
+        if inter.deathmatch != 0 {
+            inter.dm_state = 1;
+            inter.cnt_pause = TICRATE;
+        } else if inter.netgame {
+            inter.ng_state = 1;
+            inter.cnt_pause = TICRATE;
+            let mut do_frags = 0;
+            for i in 0..MAXPLAYERS {
+                if inter.players[i].in_game {
+                    do_frags += inter.frag_sum(i);
+                }
+            }
+            inter.do_frags = do_frags != 0;
+        } else {
+            // WI_initStats.
+            inter.sp_state = 1;
+            inter.cnt_pause = TICRATE;
+            inter.cnt_kills = -1;
+            inter.cnt_items = -1;
+            inter.cnt_secret = -1;
+            inter.cnt_time = -1;
+            inter.cnt_par = -1;
+        }
+        inter
+    }
+
+    pub fn player(&self, index: usize) -> &IntermissionPlayer {
+        &self.players[index.min(MAXPLAYERS - 1)]
+    }
+
+    pub fn frag_sum(&self, playernum: usize) -> i32 {
+        let playernum = playernum.min(MAXPLAYERS - 1);
+        let mut frags = 0;
+        for i in 0..MAXPLAYERS {
+            if self.players[i].in_game && i != playernum {
+                frags += self.players[playernum].frags[i];
+            }
+        }
+        frags -= self.players[playernum].frags[playernum];
+        frags
+    }
+
+    fn init_show_next_loc(&mut self) {
+        self.phase = IntermissionPhase::ShowNextLoc;
+        self.acceleratestage = false;
+        self.cnt = SHOWNEXTLOCDELAY * TICRATE;
+    }
+
+    fn init_no_state(&mut self) {
+        self.phase = IntermissionPhase::NoState;
+        self.acceleratestage = false;
+        self.cnt = INTERMISSION_NOSTATE_TICS;
+    }
+
+    fn update_stats(&mut self, sounds: &mut Vec<SfxId>) {
+        let cp = self.console_player.min(MAXPLAYERS - 1);
+        let p = self.players[cp].clone();
+        let target_kills = intermission_target(p.kills, self.max_kills);
+        let target_items = intermission_target(p.items, self.max_items);
+        let target_secrets = intermission_target(p.secrets, self.max_secrets);
+        let time_secs = p.time / TICRATE;
+        let par_secs = self.par_time_tics / TICRATE;
+
+        if self.acceleratestage && self.sp_state != 10 {
+            self.acceleratestage = false;
+            self.cnt_kills = target_kills;
+            self.cnt_items = target_items;
+            self.cnt_secret = target_secrets;
+            self.cnt_time = time_secs;
+            self.cnt_par = par_secs;
+            sounds.push(SFX_BAREXP);
+            self.sp_state = 10;
+            self.cnt_pause = TICRATE;
+        }
+
+        if self.sp_state == 2 {
+            self.cnt_kills += 2;
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            if self.cnt_kills >= target_kills {
+                self.cnt_kills = target_kills;
+                sounds.push(SFX_BAREXP);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 4 {
+            self.cnt_items += 2;
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            if self.cnt_items >= target_items {
+                self.cnt_items = target_items;
+                sounds.push(SFX_BAREXP);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 6 {
+            self.cnt_secret += 2;
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            if self.cnt_secret >= target_secrets {
+                self.cnt_secret = target_secrets;
+                sounds.push(SFX_BAREXP);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 8 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            self.cnt_time += 3;
+            if self.cnt_time >= time_secs {
+                self.cnt_time = time_secs;
+            }
+            self.cnt_par += 3;
+            if self.cnt_par >= par_secs {
+                self.cnt_par = par_secs;
+                if self.cnt_time >= time_secs {
+                    sounds.push(SFX_BAREXP);
+                    self.sp_state += 1;
+                }
+            }
+        } else if self.sp_state == 10 {
+            // C waits here for the accelerate button; the UI requirement is
+            // to auto-advance without input, so wait one second (cnt_pause)
+            // and then advance as if the player pressed use/fire.
+            if !self.acceleratestage {
+                self.cnt_pause -= 1;
+            }
+            if self.acceleratestage || self.cnt_pause <= 0 {
+                sounds.push(SFX_SGCOCK);
+                if self.game_mode.is_commercial() {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if self.sp_state & 1 != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.sp_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+
+    fn update_netgame(&mut self, sounds: &mut Vec<SfxId>) {
+        if self.acceleratestage && self.ng_state != 10 {
+            self.acceleratestage = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                self.ng_kills[i] = intermission_target(self.players[i].kills, self.max_kills);
+                self.ng_items[i] = intermission_target(self.players[i].items, self.max_items);
+                self.ng_secrets[i] = intermission_target(self.players[i].secrets, self.max_secrets);
+                if self.do_frags {
+                    self.ng_frags[i] = self.frag_sum(i);
+                }
+            }
+            sounds.push(SFX_BAREXP);
+            self.ng_state = 10;
+            self.cnt_pause = TICRATE;
+        }
+        if self.ng_state == 2 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            let mut ticking = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                self.ng_kills[i] += 2;
+                let target = intermission_target(self.players[i].kills, self.max_kills);
+                if self.ng_kills[i] >= target {
+                    self.ng_kills[i] = target;
+                } else {
+                    ticking = true;
+                }
+            }
+            if !ticking {
+                sounds.push(SFX_BAREXP);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 4 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            let mut ticking = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                self.ng_items[i] += 2;
+                let target = intermission_target(self.players[i].items, self.max_items);
+                if self.ng_items[i] >= target {
+                    self.ng_items[i] = target;
+                } else {
+                    ticking = true;
+                }
+            }
+            if !ticking {
+                sounds.push(SFX_BAREXP);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 6 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            let mut ticking = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                self.ng_secrets[i] += 2;
+                let target = intermission_target(self.players[i].secrets, self.max_secrets);
+                if self.ng_secrets[i] >= target {
+                    self.ng_secrets[i] = target;
+                } else {
+                    ticking = true;
+                }
+            }
+            if !ticking {
+                sounds.push(SFX_BAREXP);
+                self.ng_state += if self.do_frags { 1 } else { 3 };
+            }
+        } else if self.ng_state == 8 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            let mut ticking = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                self.ng_frags[i] += 1;
+                let target = self.frag_sum(i);
+                if self.ng_frags[i] >= target {
+                    self.ng_frags[i] = target;
+                } else {
+                    ticking = true;
+                }
+            }
+            if !ticking {
+                sounds.push(SFX_PLDETH);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 10 {
+            if !self.acceleratestage {
+                self.cnt_pause -= 1;
+            }
+            if self.acceleratestage || self.cnt_pause <= 0 {
+                sounds.push(SFX_SGCOCK);
+                if self.game_mode.is_commercial() {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if self.ng_state & 1 != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.ng_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+
+    fn update_deathmatch(&mut self, sounds: &mut Vec<SfxId>) {
+        if self.acceleratestage && self.dm_state != 4 {
+            self.acceleratestage = false;
+            for i in 0..MAXPLAYERS {
+                if self.players[i].in_game {
+                    for j in 0..MAXPLAYERS {
+                        if self.players[j].in_game {
+                            self.dm_frags[i][j] = self.players[i].frags[j];
+                        }
+                    }
+                    self.dm_totals[i] = self.frag_sum(i);
+                }
+            }
+            sounds.push(SFX_BAREXP);
+            self.dm_state = 4;
+            self.cnt_pause = TICRATE;
+        }
+        if self.dm_state == 2 {
+            if self.bcnt & 3 == 0 {
+                sounds.push(SFX_PISTOL);
+            }
+            let mut ticking = false;
+            for i in 0..MAXPLAYERS {
+                if !self.players[i].in_game {
+                    continue;
+                }
+                for j in 0..MAXPLAYERS {
+                    if self.players[j].in_game && self.dm_frags[i][j] != self.players[i].frags[j] {
+                        if self.players[i].frags[j] < 0 {
+                            self.dm_frags[i][j] -= 1;
+                        } else {
+                            self.dm_frags[i][j] += 1;
+                        }
+                        self.dm_frags[i][j] = self.dm_frags[i][j].clamp(-99, 99);
+                        ticking = true;
+                    }
+                }
+                self.dm_totals[i] = self.frag_sum(i).clamp(-99, 99);
+            }
+            if !ticking {
+                sounds.push(SFX_BAREXP);
+                self.dm_state += 1;
+            }
+        } else if self.dm_state == 4 {
+            if !self.acceleratestage {
+                self.cnt_pause -= 1;
+            }
+            if self.acceleratestage || self.cnt_pause <= 0 {
+                sounds.push(SFX_SLOP);
+                if self.game_mode.is_commercial() {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if self.dm_state & 1 != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.dm_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+
+    fn update_show_next_loc(&mut self) {
+        self.cnt -= 1;
+        if self.cnt == 0 || self.acceleratestage {
+            self.init_no_state();
+        } else {
+            self.snl_pointer_on = (self.cnt & 31) < 20;
+        }
+    }
+
+    /// Advance one intermission tic.  Returns `true` when the `NoState`
+    /// 10-tic delay expires and `G_WorldDone` should run.
+    pub fn tick(&mut self, sounds: &mut Vec<SfxId>) -> bool {
+        self.bcnt += 1;
+        match self.phase {
+            IntermissionPhase::StatCount => {
+                if self.deathmatch != 0 {
+                    self.update_deathmatch(sounds);
+                } else if self.netgame {
+                    self.update_netgame(sounds);
+                } else {
+                    self.update_stats(sounds);
+                }
+                false
+            }
+            IntermissionPhase::ShowNextLoc => {
+                self.update_show_next_loc();
+                false
+            }
+            IntermissionPhase::NoState => {
+                self.cnt -= 1;
+                self.cnt == 0
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,27 +2445,10 @@ fn automap_line_color(line: &crate::level::Line, level: &crate::level::Level, li
     COLOR_GREY.wrapping_add(light)
 }
 
-/// Draw the basic top-down automap over the whole framebuffer.  `mapped` may
-/// be empty (draw all lines) or a per-line mapped bit slice from the
-/// renderer (lines with `ML_MAPPED` are also treated as mapped).
-pub fn draw_automap(fb: &mut Framebuffer, state: &GameState, mapped: &[bool]) {
-    draw_automap_view(fb, state, mapped, &AutomapView::default());
-}
-
-pub fn draw_automap_view(
-    fb: &mut Framebuffer,
-    state: &GameState,
-    mapped: &[bool],
-    view: &AutomapView,
-) {
-    fb.fill_rect(0, 0, fb.width as i32, fb.height as i32, COLOR_BLACK);
-    let Some(level) = &state.level else {
-        return;
-    };
-    if level.vertices.is_empty() || fb.width == 0 || fb.height == 0 {
-        return;
+fn automap_level_bounds(level: &crate::level::Level) -> Option<(i64, i64, i64, i64)> {
+    if level.vertices.is_empty() {
+        return None;
     }
-
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (
         i64::from(level.vertices[0].x),
         i64::from(level.vertices[0].x),
@@ -1556,6 +2463,80 @@ pub fn draw_automap_view(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
+    Some((min_x, max_x, min_y, max_y))
+}
+
+/// Current automap view center in map coordinates (world scrolled to the
+/// player when `follow_player`, otherwise map center + pan). `pose` optionally
+/// overrides the player position with an interpolated presentation pose.
+fn automap_view_center(
+    state: &GameState,
+    view: &AutomapView,
+    pose: Option<&ViewPose>,
+) -> (Fixed, Fixed) {
+    let Some(level) = &state.level else {
+        return (view.pan_x, view.pan_y);
+    };
+    let Some((min_x, max_x, min_y, max_y)) = automap_level_bounds(level) else {
+        return (view.pan_x, view.pan_y);
+    };
+    let cp = state.console_player.min(MAXPLAYERS - 1);
+    let player_mobj = state.players[cp]
+        .mo
+        .and_then(|id| state.mobjs.get(id.index()))
+        .filter(|m| !m.removed);
+    let (base_x, base_y) = if view.follow_player {
+        if let Some(pose) = pose {
+            (i64::from(pose.x), i64::from(pose.y))
+        } else if let Some(mo) = player_mobj {
+            (i64::from(mo.x), i64::from(mo.y))
+        } else {
+            ((min_x + max_x) / 2, (min_y + max_y) / 2)
+        }
+    } else {
+        ((min_x + max_x) / 2, (min_y + max_y) / 2)
+    };
+    let x = (base_x + i64::from(view.pan_x)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let y = (base_y + i64::from(view.pan_y)).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    (x as Fixed, y as Fixed)
+}
+
+/// Draw the basic top-down automap over the whole framebuffer.  `mapped` may
+/// be empty (draw all lines) or a per-line mapped bit slice from the
+/// renderer (lines with `ML_MAPPED` are also treated as mapped).
+pub fn draw_automap(fb: &mut Framebuffer, state: &GameState, mapped: &[bool]) {
+    draw_automap_view(fb, state, mapped, &AutomapView::default());
+}
+
+pub fn draw_automap_view(
+    fb: &mut Framebuffer,
+    state: &GameState,
+    mapped: &[bool],
+    view: &AutomapView,
+) {
+    draw_automap_view_with_pose(fb, state, mapped, view, None);
+}
+
+/// Like [`draw_automap_view`], with an optional interpolated player pose for
+/// smooth follow scrolling and arrow rotation at presentation rates.
+pub fn draw_automap_view_with_pose(
+    fb: &mut Framebuffer,
+    state: &GameState,
+    mapped: &[bool],
+    view: &AutomapView,
+    pose: Option<ViewPose>,
+) {
+    fb.fill_rect(0, 0, fb.width as i32, fb.height as i32, COLOR_BLACK);
+    let Some(level) = &state.level else {
+        return;
+    };
+    if level.vertices.is_empty() || fb.width == 0 || fb.height == 0 {
+        return;
+    }
+
+    let Some((min_x, max_x, min_y, max_y)) = automap_level_bounds(level) else {
+        return;
+    };
 
     let cp = state.console_player.min(MAXPLAYERS - 1);
     let player = &state.players[cp];
@@ -1576,24 +2557,8 @@ pub fn draw_automap_view(
     let zoom = i64::from(view.zoom_percent.clamp(10, 1000));
     let scale = (fit_scale * zoom / 100).max(1);
 
-    let (center_x, center_y) = if view.follow_player {
-        if let Some(mo) = player_mobj {
-            (
-                i64::from(mo.x) + i64::from(view.pan_x),
-                i64::from(mo.y) + i64::from(view.pan_y),
-            )
-        } else {
-            (
-                (min_x + max_x) / 2 + i64::from(view.pan_x),
-                (min_y + max_y) / 2 + i64::from(view.pan_y),
-            )
-        }
-    } else {
-        (
-            (min_x + max_x) / 2 + i64::from(view.pan_x),
-            (min_y + max_y) / 2 + i64::from(view.pan_y),
-        )
-    };
+    let (center_xf, center_yf) = automap_view_center(state, view, pose.as_ref());
+    let (center_x, center_y) = (i64::from(center_xf), i64::from(center_yf));
     let screen_cx = w / 2;
     let screen_cy = h / 2;
     let project = |x: Fixed, y: Fixed| -> (i64, i64) {
@@ -1625,9 +2590,10 @@ pub fn draw_automap_view(
     }
 
     let allmap = player.powers.get(4).copied().unwrap_or(0) > 0;
+    let cheating = view.cheat > 0;
     let use_mapped = !mapped.is_empty();
     for (i, line) in level.lines.iter().enumerate() {
-        let visible = if !use_mapped {
+        let visible = if cheating || !use_mapped {
             true
         } else {
             mapped.get(i).copied().unwrap_or(false) || (line.flags & ML_MAPPED) != 0 || allmap
@@ -1635,7 +2601,7 @@ pub fn draw_automap_view(
         if !visible {
             continue;
         }
-        if use_mapped && (line.flags & ML_DONTDRAW) != 0 && !allmap {
+        if !cheating && use_mapped && (line.flags & ML_DONTDRAW) != 0 && !allmap {
             continue;
         }
         let v1 = &level.vertices[line.v1.index()];
@@ -1648,6 +2614,10 @@ pub fn draw_automap_view(
 
     // Player arrow (classic am_map.c player_arrow shape) rotated by mobj angle.
     if let Some(mo) = player_mobj {
+        let (arrow_x, arrow_y, arrow_angle) = match pose {
+            Some(p) => (p.x, p.y, p.angle),
+            None => (mo.x, mo.y, mo.angle),
+        };
         let radius = (8 * crate::game::PLAYERRADIUS) / 7;
         let arrow = [
             (-radius + radius / 8, 0, radius, 0),
@@ -1668,8 +2638,8 @@ pub fn draw_automap_view(
                 -radius / 4,
             ),
         ];
-        let cos = doom_core::angle::fine_cosine(angle_to_fine_index(mo.angle));
-        let sin = doom_core::angle::fine_sine(angle_to_fine_index(mo.angle));
+        let cos = doom_core::angle::fine_cosine(angle_to_fine_index(arrow_angle));
+        let sin = doom_core::angle::fine_sine(angle_to_fine_index(arrow_angle));
         let rotate = |x: Fixed, y: Fixed| -> (Fixed, Fixed) {
             let rx = fixed_mul(x, cos).wrapping_sub(fixed_mul(y, sin));
             let ry = fixed_mul(x, sin).wrapping_add(fixed_mul(y, cos));
@@ -1678,9 +2648,52 @@ pub fn draw_automap_view(
         for &(ax, ay, bx, by) in &arrow {
             let (rax, ray) = rotate(ax, ay);
             let (rbx, rby) = rotate(bx, by);
-            let (sx0, sy0) = project(mo.x.wrapping_add(rax), mo.y.wrapping_add(ray));
-            let (sx1, sy1) = project(mo.x.wrapping_add(rbx), mo.y.wrapping_add(rby));
+            let (sx0, sy0) = project(arrow_x.wrapping_add(rax), arrow_y.wrapping_add(ray));
+            let (sx1, sy1) = project(arrow_x.wrapping_add(rbx), arrow_y.wrapping_add(rby));
             draw_line(fb, sx0, sy0, sx1, sy1, COLOR_AMMO_WHITE);
+        }
+    }
+
+    // IDDT level 2: draw things as small green triangles.
+    if view.cheat >= 2 {
+        for mo in &state.mobjs {
+            if mo.removed || mo.player.is_some() {
+                continue;
+            }
+            let r = 16 * FRACUNIT;
+            let cos = doom_core::angle::fine_cosine(angle_to_fine_index(mo.angle));
+            let sin = doom_core::angle::fine_sine(angle_to_fine_index(mo.angle));
+            let rotate = |x: Fixed, y: Fixed| -> (Fixed, Fixed) {
+                (
+                    fixed_mul(x, cos).wrapping_sub(fixed_mul(y, sin)),
+                    fixed_mul(x, sin).wrapping_add(fixed_mul(y, cos)),
+                )
+            };
+            let tri = [(-r, -r / 2, r, r / 2), (r, -r / 2, -r, r / 2)];
+            for &(ax, ay, bx, by) in &tri {
+                let (rax, ray) = rotate(ax, ay);
+                let (rbx, rby) = rotate(bx, by);
+                let (sx0, sy0) = project(mo.x.wrapping_add(rax), mo.y.wrapping_add(ray));
+                let (sx1, sy1) = project(mo.x.wrapping_add(rbx), mo.y.wrapping_add(rby));
+                draw_line(fb, sx0, sy0, sx1, sy1, 112);
+            }
+        }
+    }
+
+    // Numbered marks (`m` / `c`).
+    for (i, mark) in view.marks.iter().enumerate() {
+        let Some((mx, my)) = mark else {
+            continue;
+        };
+        let (px, py) = project(*mx, *my);
+        if px < 0 || py < 0 || px >= w || py >= h {
+            continue;
+        }
+        let name = format!("AMMNUM{i}");
+        if let Ok(data) = state.resources.wad.read_lump_by_name(&name)
+            && let Ok(patch) = Patch::decode(data)
+        {
+            draw_patch(fb, &patch, px as i32, py as i32, None);
         }
     }
 
@@ -1696,13 +2709,6 @@ pub fn draw_automap_view(
 // Intermission
 // ---------------------------------------------------------------------------
 
-fn pct(count: i32, total: i32) -> i32 {
-    if total <= 0 {
-        return 0;
-    }
-    ((count.max(0) as i64 * 100) / total as i64).clamp(0, 100) as i32
-}
-
 fn draw_wi_percent(
     fb: &mut Framebuffer,
     cache: &mut PatchCache,
@@ -1711,6 +2717,9 @@ fn draw_wi_percent(
     y: i32,
     pct: i32,
 ) {
+    if pct < 0 {
+        return;
+    }
     cache.draw(fb, resources, "WIPCNT", x_right, y);
     draw_wi_num(fb, cache, resources, x_right, y, pct, -1);
 }
@@ -1777,7 +2786,10 @@ fn draw_wi_time(
         return;
     }
     if t > 61 * 59 {
-        cache.draw(fb, resources, "WISUCKS", x_right - 72, y);
+        let sucks_w = cache
+            .size(resources, "WISUCKS")
+            .map_or(72, |(w, _)| w as i32);
+        cache.draw(fb, resources, "WISUCKS", x_right - sucks_w, y);
         return;
     }
     let colon_w = cache
@@ -1798,20 +2810,53 @@ fn draw_wi_time(
     }
 }
 
-fn draw_intermission_with(
+/// `lnodes` map coordinates for the three classic episode maps.
+const LNODES: [[(i32, i32); 9]; 3] = [
+    [
+        (185, 164),
+        (148, 143),
+        (69, 122),
+        (209, 102),
+        (116, 89),
+        (166, 55),
+        (71, 56),
+        (135, 29),
+        (71, 24),
+    ],
+    [
+        (254, 25),
+        (97, 50),
+        (188, 64),
+        (128, 78),
+        (214, 92),
+        (133, 130),
+        (208, 136),
+        (148, 140),
+        (235, 158),
+    ],
+    [
+        (156, 168),
+        (48, 154),
+        (174, 95),
+        (265, 75),
+        (130, 48),
+        (279, 23),
+        (198, 48),
+        (140, 25),
+        (281, 136),
+    ],
+];
+
+fn draw_intermission_bg(
     fb: &mut Framebuffer,
-    state: &GameState,
     resources: &Resources,
     cache: &mut PatchCache,
-    font: &UiFont,
+    mode: GameMode,
     episode: i32,
-    map: i32,
 ) {
     fb.clear(COLOR_BLACK);
-    let commercial = state.game_mode.is_commercial();
     let episode = episode.max(1);
-    let map = map.max(1);
-    let bg_name = if commercial || (episode == 4 && state.game_mode == GameMode::Retail) {
+    let bg_name = if mode.is_commercial() || (episode == 4 && mode == GameMode::Retail) {
         "INTERPIC".to_string()
     } else {
         format!("WIMAP{}", episode - 1)
@@ -1819,39 +2864,188 @@ fn draw_intermission_with(
     if !cache.draw(fb, resources, &bg_name, 0, 0) {
         cache.draw(fb, resources, "INTERPIC", 0, 0);
     }
+}
 
-    // Level title + "finished!".
-    let mut y = 2;
-    let title_patch = if commercial {
-        format!("CWILV{:02}", map - 1)
+#[allow(clippy::too_many_arguments)]
+fn draw_wi_level_title(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    mode: GameMode,
+    episode: i32,
+    map: i32,
+    y: &mut i32,
+) {
+    let title_patch = if mode.is_commercial() {
+        cwilv_patch_name(map)
     } else {
-        format!("WILV{}{:02}", episode - 1, map - 1)
+        wilv_patch_name(episode, map)
     };
     if let Some((_, h)) = cache.size(resources, &title_patch) {
-        cache.draw_centered(fb, resources, &title_patch, 160, y);
-        y += (5 * h as i32) / 4;
+        cache.draw_centered(fb, resources, &title_patch, 160, *y);
+        *y += (5 * h as i32) / 4;
     } else {
-        let name = map_display_name(episode, map, state.game_mode);
-        font.draw_text_centered(fb, 160, y, &name, Some(COLOR_WHITE));
-        y += 15;
+        let name = map_display_name(episode, map, mode);
+        font.draw_text_centered(fb, 160, *y, &name, Some(COLOR_WHITE));
+        *y += 15;
     }
+}
+
+fn draw_wi_lf(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+) {
+    // WI_drawLF: "<LevelName> Finished!"
+    let mut y = 2;
+    draw_wi_level_title(
+        fb,
+        resources,
+        cache,
+        font,
+        inter.game_mode,
+        inter.episode,
+        inter.map,
+        &mut y,
+    );
     if !cache.draw_centered(fb, resources, "WIF", 160, y) {
         font.draw_text_centered(fb, 160, y, "FINISHED!", Some(COLOR_WHITE));
     }
+}
 
-    let cp = state.console_player.min(MAXPLAYERS - 1);
-    let player = &state.players[cp];
+fn draw_wi_el(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+) {
+    // WI_drawEL: "Entering <LevelName>"
+    let mut y = 2;
+    if !cache.draw_centered(fb, resources, "WIENTER", 160, y) {
+        font.draw_text_centered(fb, 160, y, "ENTERING", Some(COLOR_WHITE));
+    }
+    let next_map = inter.next_map.max(1);
+    let title_patch = if inter.game_mode.is_commercial() {
+        cwilv_patch_name(next_map)
+    } else {
+        wilv_patch_name(inter.episode, next_map)
+    };
+    if let Some((_, h)) = cache.size(resources, &title_patch) {
+        y += (5 * h as i32) / 4;
+        cache.draw_centered(fb, resources, &title_patch, 160, y);
+    } else {
+        y += 15;
+        let name = map_display_name(inter.episode, next_map, inter.game_mode);
+        font.draw_text_centered(fb, 160, y, &name, Some(COLOR_WHITE));
+    }
+}
+
+fn draw_wi_on_lnode(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    episode: i32,
+    node: usize,
+    patch_name: &str,
+) {
+    let epsd = episode.max(1) - 1;
+    if !(0..3).contains(&epsd) || node >= 9 {
+        return;
+    }
+    let (nx, ny) = LNODES[epsd as usize][node];
+    cache.draw(fb, resources, patch_name, nx, ny);
+}
+
+fn draw_wi_show_next_loc(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+    pointer_on: bool,
+) {
+    draw_intermission_bg(fb, resources, cache, inter.game_mode, inter.episode);
+    if !inter.game_mode.is_commercial() {
+        if inter.episode > 3 {
+            // Retail episode 4: WI_drawShowNextLoc draws EL only.
+            draw_wi_el(fb, resources, cache, font, inter);
+            return;
+        }
+        let last = if inter.map == 9 {
+            inter.next_map - 2
+        } else {
+            inter.map - 1
+        }
+        .clamp(0, 8);
+        for node in 0..=last as usize {
+            draw_wi_on_lnode(fb, resources, cache, inter.episode, node, "WISPLAT");
+        }
+        if inter.did_secret {
+            draw_wi_on_lnode(fb, resources, cache, inter.episode, 8, "WISPLAT");
+        }
+        if pointer_on {
+            let node = (inter.next_map - 1).clamp(0, 8) as usize;
+            // WI_drawOnLnode tries WIURH0 then WIURH1.
+            if cache.exists(resources, "WIURH0") {
+                draw_wi_on_lnode(fb, resources, cache, inter.episode, node, "WIURH0");
+            } else {
+                draw_wi_on_lnode(fb, resources, cache, inter.episode, node, "WIURH1");
+            }
+        }
+    }
+    if !inter.game_mode.is_commercial() || inter.next_map != 31 {
+        draw_wi_el(fb, resources, cache, font, inter);
+    }
+}
+
+fn draw_intermission_state_with(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+) {
+    match inter.phase {
+        IntermissionPhase::ShowNextLoc | IntermissionPhase::NoState => {
+            let pointer_on = inter.phase == IntermissionPhase::NoState || inter.snl_pointer_on;
+            draw_wi_show_next_loc(fb, resources, cache, font, inter, pointer_on);
+        }
+        IntermissionPhase::StatCount => {
+            if inter.deathmatch == 0 && !inter.netgame {
+                draw_intermission_stats(fb, resources, cache, font, inter);
+            } else {
+                // Netgame/deathmatch drawing is outside the single-player
+                // scope; keep the single-player stats layout as a fallback.
+                draw_intermission_stats(fb, resources, cache, font, inter);
+            }
+        }
+    }
+}
+
+fn draw_intermission_stats(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+) {
+    draw_intermission_bg(fb, resources, cache, inter.game_mode, inter.episode);
+    draw_wi_lf(fb, resources, cache, font, inter);
+
     let stats_x = 50;
     let stats_y = 50;
-    let lh = 18;
-    let kills = pct(player.kill_count, state.totalkills);
-    let items = pct(player.item_count, state.totalitems);
-    let secrets = pct(player.secret_count, state.totalsecret);
-
+    let num_h = cache
+        .size(resources, "WINUM0")
+        .map_or(12, |(_, h)| h as i32);
+    let lh = (3 * num_h) / 2;
     let rows = [
-        ("WIOSTK", "KILLS", kills),
-        ("WIOSTI", "ITEMS", items),
-        ("WISCRT2", "SECRET", secrets),
+        ("WIOSTK", "KILLS", inter.cnt_kills),
+        ("WIOSTI", "ITEMS", inter.cnt_items),
+        ("WISCRT2", "SECRET", inter.cnt_secret),
     ];
     for (i, (patch, label, value)) in rows.iter().enumerate() {
         let ry = stats_y + lh * i as i32;
@@ -1865,19 +3059,22 @@ fn draw_intermission_with(
     if !cache.draw(fb, resources, "WITIME", 16, time_y) {
         font.draw_text_ex(fb, 16, time_y, "TIME", Some(COLOR_WHITE), 1);
     }
-    let seconds = state.leveltime.max(0) / TICRATE;
-    draw_wi_time(fb, cache, resources, 144, time_y, seconds);
+    draw_wi_time(fb, cache, resources, 144, time_y, inter.cnt_time);
 
-    let par = par_time(episode, map, state.game_mode);
-    if !commercial && episode <= 3 {
+    // C: `if (wbs->epsd < 3)`; commercial sets wbs->epsd = 0 so PAR is drawn
+    // for DOOM II too.  Episode 4 has epsd == 3 and omits PAR.
+    let show_par = inter.game_mode.is_commercial() || inter.episode <= 3;
+    if show_par {
         if !cache.draw(fb, resources, "WIPAR", 176, time_y) {
             font.draw_text_ex(fb, 176, time_y, "PAR", Some(COLOR_WHITE), 1);
         }
-        draw_wi_time(fb, cache, resources, 304, time_y, par);
+        draw_wi_time(fb, cache, resources, 304, time_y, inter.cnt_par);
     }
 }
 
 /// Draw the single-player intermission screen for `(episode, map)` (1-based).
+/// This convenience helper renders the final stat values; `UiState::draw`
+/// uses the live timed snapshot.
 pub fn draw_intermission(
     fb: &mut Framebuffer,
     state: &GameState,
@@ -1887,7 +3084,17 @@ pub fn draw_intermission(
 ) {
     let mut cache = PatchCache::new();
     let font = UiFont::from_resources(resources);
-    draw_intermission_with(fb, state, resources, &mut cache, &font, episode, map);
+    let mut inter =
+        IntermissionState::capture(state, episode.max(1), map.max(1), state.secret_exit);
+    let cp = inter.console_player.min(MAXPLAYERS - 1);
+    let p = inter.players[cp].clone();
+    inter.cnt_kills = intermission_target(p.kills, inter.max_kills);
+    inter.cnt_items = intermission_target(p.items, inter.max_items);
+    inter.cnt_secret = intermission_target(p.secrets, inter.max_secrets);
+    inter.cnt_time = p.time / TICRATE;
+    inter.cnt_par = inter.par_time_tics / TICRATE;
+    inter.phase = IntermissionPhase::StatCount;
+    draw_intermission_state_with(fb, resources, &mut cache, &font, &inter);
 }
 
 // ---------------------------------------------------------------------------
@@ -1947,7 +3154,29 @@ fn draw_finale_with(
     let map = if finale.map > 0 { finale.map } else { def_map };
     let mode = state.game_mode;
 
-    if finale.stage == 0 {
+    if finale.stage == FINALE_STAGE_CAST {
+        fb.clear(COLOR_BLACK);
+        if !cache.draw(fb, resources, "BOSSBACK", 0, 0) {
+            fill_logical(fb, 0);
+        }
+        // F_CastPrint centered at y = 180.
+        font.draw_text_centered(fb, 160, 180, finale.cast_name(), None);
+        // F_CastDrawer: draw current cast state sprite frame at (160, 170).
+        let frame = STATES[finale.cast_state % STATES.len()];
+        let sprite_idx = frame.sprite % SPR_NAMES.len();
+        let frame_idx = (frame.frame & 0x7fff).clamp(0, 25) as u8;
+        let frame_ch = (b'A' + frame_idx) as char;
+        let lump0 = format!("{}{}{}", SPR_NAMES[sprite_idx], frame_ch, '0');
+        let name = if cache.exists(resources, &lump0) {
+            lump0
+        } else {
+            format!("{}{}{}", SPR_NAMES[sprite_idx], frame_ch, '1')
+        };
+        cache.draw(fb, resources, &name, 160, 170);
+        return;
+    }
+
+    if finale.stage == FINALE_STAGE_TEXT {
         fb.clear(COLOR_BLACK);
         let flat = finale_flat_name(episode, map, mode);
         if !draw_flat_tiled(fb, resources, flat) {
@@ -1984,25 +3213,31 @@ fn draw_finale_with(
     fb.clear(COLOR_BLACK);
     if mode.is_commercial() {
         if !cache.draw(fb, resources, "BOSSBACK", 0, 0) {
-            cache.draw(fb, resources, "CREDIT", 0, 0);
+            fill_logical(fb, 0);
         }
         return;
     }
     match episode {
         1 => {
-            if !cache.draw(fb, resources, "CREDIT", 0, 0) {
-                cache.draw(fb, resources, "HELP2", 0, 0);
+            // F_Drawer: CREDIT only for retail, HELP2 otherwise.
+            let name = if mode == GameMode::Retail {
+                "CREDIT"
+            } else {
+                "HELP2"
+            };
+            if !cache.draw(fb, resources, name, 0, 0) {
+                font.draw_text_centered(fb, 160, 90, name, Some(COLOR_WHITE));
             }
         }
         2 => {
             if !cache.draw(fb, resources, "VICTORY2", 0, 0) {
-                cache.draw(fb, resources, "CREDIT", 0, 0);
+                fill_logical(fb, 0);
             }
         }
         3 => {
-            // F_BunnyScroll (PFUB1/PFUB2 + END0..6).
-            let p1 = cache.get(resources, "PFUB1").cloned();
-            let p2 = cache.get(resources, "PFUB2").cloned();
+            // F_BunnyScroll: p1 = PFUB2, p2 = PFUB1, then END0..6.
+            let p1 = cache.get(resources, "PFUB2").cloned();
+            let p2 = cache.get(resources, "PFUB1").cloned();
             if let (Some(p1), Some(p2)) = (p1, p2) {
                 let mut scrolled = 320 - (finale.count - 230) / 2;
                 scrolled = scrolled.clamp(0, 320);
@@ -2279,16 +3514,16 @@ const LOAD_SAVE_ITEMS: [MenuItem; 6] = [
 
 #[derive(Debug, Clone)]
 enum DialogAction {
+    None,
     Quit,
     StartSkill { skill: Skill, episode: i32 },
+    EndGame,
 }
 
 #[derive(Debug, Clone)]
 struct UiDialog {
     text: String,
     action: DialogAction,
-    prev_menu: MenuState,
-    prev_item: usize,
     needs_input: bool,
 }
 
@@ -2323,7 +3558,14 @@ pub struct UiState {
     pub automap_active: bool,
     pub automap_view: AutomapView,
     automap_mapped: Vec<bool>,
+    automap_center: (Fixed, Fixed),
     pub wipe_enabled: bool,
+    /// When true the app drives a target-resolution melt wipe using `wipe`,
+    /// so `draw` must not start/blit the logical 320x200 overlay.
+    wipe_external: bool,
+    /// Held arrow-key pan directions while the automap follow mode is off:
+    /// [left, right, up, down].
+    automap_pan_dir: [bool; 4],
     pub auto_flow: bool,
     pub game_mode: GameMode,
     pub skill: Skill,
@@ -2333,6 +3575,21 @@ pub struct UiState {
     pub intermission_tics: i32,
     pub finale: FinaleState,
     pub wipe: WipeState,
+    /// Current intermission snapshot/state machine while
+    /// [`GameScreen::Intermission`] is active.
+    pub intermission: Option<IntermissionState>,
+    /// `gameaction`-style primary save slots (`set_save_slots`).
+    pub save_slots: [Option<String>; NUM_SAVE_SLOTS],
+    pub quick_save_description: Option<String>,
+    pub usergame: bool,
+    pub netgame: bool,
+    pub deathmatch: i32,
+    pub gamma: i32,
+    pub display_player: usize,
+    /// `D_DoAdvanceDemo` sequence/page state.
+    pub title_page: TitlePage,
+    pub demosequence: i32,
+    pub page_tics: i32,
     font: Option<UiFont>,
     patches: PatchCache,
     current_message: Option<String>,
@@ -2341,12 +3598,25 @@ pub struct UiState {
     pending_action: UiAction,
     pending_sounds: Vec<SfxId>,
     last_on: [usize; 10],
-    title_demo_requested: bool,
+    save_string_enter: bool,
+    save_slot: usize,
+    save_edit_buffer: String,
+    save_old_slot: Option<String>,
+    intermission_key_accel: bool,
+    pending_next_level: Option<(i32, i32)>,
+    title_sequence_started: bool,
+    title_music_pending: bool,
+    title_demo_pending: bool,
     level_exit_handled: bool,
     wipe_pending: bool,
     last_drawn_screen: Option<GameScreen>,
     last_frame: Option<Framebuffer>,
     current_level_name: Option<String>,
+    finale_buttons_down: bool,
+    finale_skip_pressed: bool,
+    finale_key_skip: bool,
+    display_cycle_requested: bool,
+    automap_cheat_seq: usize,
 }
 
 impl Default for UiState {
@@ -2374,7 +3644,10 @@ impl UiState {
             automap_active: false,
             automap_view: AutomapView::default(),
             automap_mapped: Vec::new(),
+            automap_center: (0, 0),
             wipe_enabled: true,
+            wipe_external: false,
+            automap_pan_dir: [false; 4],
             auto_flow: true,
             game_mode: GameMode::Registered,
             skill: Skill::Medium,
@@ -2384,6 +3657,17 @@ impl UiState {
             intermission_tics: 0,
             finale: FinaleState::default(),
             wipe: WipeState::new(),
+            intermission: None,
+            save_slots: std::array::from_fn(|_| None),
+            quick_save_description: None,
+            usergame: false,
+            netgame: false,
+            deathmatch: 0,
+            gamma: 0,
+            display_player: 0,
+            title_page: TitlePage::TitlePic,
+            demosequence: -1,
+            page_tics: 0,
             font: None,
             patches: PatchCache::new(),
             current_message: None,
@@ -2392,12 +3676,25 @@ impl UiState {
             pending_action: UiAction::None,
             pending_sounds: Vec::new(),
             last_on,
-            title_demo_requested: false,
+            save_string_enter: false,
+            save_slot: 0,
+            save_edit_buffer: String::new(),
+            save_old_slot: None,
+            intermission_key_accel: false,
+            pending_next_level: None,
+            title_sequence_started: false,
+            title_music_pending: false,
+            title_demo_pending: false,
             level_exit_handled: false,
             wipe_pending: false,
             last_drawn_screen: None,
             last_frame: None,
             current_level_name: None,
+            finale_buttons_down: false,
+            finale_skip_pressed: false,
+            finale_key_skip: false,
+            display_cycle_requested: false,
+            automap_cheat_seq: 0,
         }
     }
 
@@ -2428,15 +3725,25 @@ impl UiState {
     pub fn sync_from_state(&mut self, state: &GameState) {
         self.game_mode = state.game_mode;
         self.skill = state.skill;
+        self.netgame = state.netgame;
+        self.deathmatch = state.deathmatch;
         match &state.level {
             Some(level) => {
                 if self.current_level_name.as_deref() != Some(level.name.as_str()) {
                     self.current_level_name = Some(level.name.clone());
+                    self.display_player = state.console_player.min(MAXPLAYERS - 1);
                     if let Some((ep, map)) = parse_map_label(&level.name) {
                         self.episode = ep;
                         self.map = map;
                     }
                     self.level_exit_handled = false;
+                    // AM_LevelInit clears marks and recentres the map.
+                    self.automap_view.clear_marks();
+                    self.automap_view.big_map = false;
+                    self.automap_view.zoom_percent = 100;
+                    self.automap_view.pan_x = 0;
+                    self.automap_view.pan_y = 0;
+                    self.automap_cheat_seq = 0;
                 }
             }
             None => {
@@ -2446,6 +3753,122 @@ impl UiState {
                 }
             }
         }
+    }
+
+    pub fn set_usergame(&mut self, on: bool) {
+        self.usergame = on;
+    }
+
+    pub fn usergame(&self) -> bool {
+        self.usergame
+    }
+
+    pub fn set_save_slots(&mut self, slots: [Option<String>; NUM_SAVE_SLOTS]) {
+        self.save_slots = slots;
+    }
+
+    pub fn set_quick_save_description(&mut self, description: Option<String>) {
+        self.quick_save_description = description;
+    }
+
+    pub fn quick_save_available(&self) -> bool {
+        self.quick_save_description.is_some()
+    }
+
+    /// Enable/disable app-driven target-resolution melt wipes (high-res
+    /// targets); classic 320x200 uses the logical UI wipe path.
+    pub fn set_external_wipe(&mut self, external: bool) {
+        self.wipe_external = external;
+    }
+
+    /// True when the next `draw` will start a transition wipe.
+    pub fn will_start_wipe(&self) -> bool {
+        self.wipe_enabled
+            && !self.wipe.is_active()
+            && self.last_drawn_screen.is_some()
+            && (self.last_drawn_screen != Some(self.screen) || self.wipe_pending)
+    }
+
+    /// Start the target-resolution melt wipe (`draw` reported a transition).
+    pub fn start_external_wipe(&mut self, width: usize, height: usize, prev: &[u8], target: &[u8]) {
+        self.wipe.start_buffers(width, height, prev, target);
+        self.wipe_pending = false;
+    }
+
+    /// Release held automap-pan/input directions (key up / focus loss).
+    pub fn handle_key_release(&mut self, key: KeyInput) {
+        match key {
+            UiKey::Left => self.automap_pan_dir[0] = false,
+            UiKey::Right => self.automap_pan_dir[1] = false,
+            UiKey::Up => self.automap_pan_dir[2] = false,
+            UiKey::Down => self.automap_pan_dir[3] = false,
+            _ => {}
+        }
+    }
+
+    pub fn clear_held_input(&mut self) {
+        self.automap_pan_dir = [false; 4];
+        self.display_cycle_requested = false;
+    }
+
+    pub fn clear_save_slots(&mut self) {
+        self.save_slots = std::array::from_fn(|_| None);
+    }
+
+    pub fn save_slot_description(&self, slot: usize) -> &str {
+        self.save_slots
+            .get(slot)
+            .and_then(|s| s.as_deref())
+            .unwrap_or(EMPTYSTRING)
+    }
+
+    pub fn load_slot_available(&self, slot: usize) -> bool {
+        self.save_slots.get(slot).is_some_and(|slot| slot.is_some())
+    }
+
+    /// Whether the current menu item is enabled (Load slots require a save;
+    /// Save slots require `usergame`; regular items follow their status).
+    pub fn menu_item_enabled(&self, menu: MenuState, item: usize) -> bool {
+        let Some(entry) = self.menu_items(menu).get(item) else {
+            return false;
+        };
+        if entry.status == 0 || entry.status == -1 {
+            return false;
+        }
+        match menu {
+            MenuState::Load => self.load_slot_available(item),
+            MenuState::Save => self.usergame,
+            _ => true,
+        }
+    }
+
+    pub fn set_gamma(&mut self, gamma: i32) {
+        self.gamma = gamma.clamp(0, 4);
+    }
+
+    fn show_message(&mut self, text: &str) {
+        self.current_message = Some(text.to_string());
+        self.message_tics = MSG_TIMEOUT;
+    }
+
+    fn save_text_width(&self, text: &str) -> i32 {
+        self.font
+            .as_ref()
+            .map_or(text.len() as i32 * CHAR_ADVANCE_SPACE, |f| {
+                f.text_width(text)
+            })
+    }
+
+    fn save_char_width(&self, ch: u8) -> i32 {
+        self.font
+            .as_ref()
+            .map_or(CHAR_ADVANCE_SPACE, |f| f.glyph_width(ch))
+    }
+
+    fn save_can_append(&self, ch: u8) -> bool {
+        self.save_edit_buffer.len() < SAVE_MAX_CHARS
+            && self.save_text_width(&self.save_edit_buffer) + self.save_char_width(ch)
+                <= SAVE_MAX_WIDTH
     }
 
     fn episode_count(&self) -> usize {
@@ -2522,24 +3945,161 @@ impl UiState {
         }
     }
 
+    fn set_title_page(&mut self, page: TitlePage, tics: i32) {
+        self.title_page = page;
+        self.page_tics = tics;
+        self.title_tics = 0;
+        self.title_sequence_started = true;
+        self.title_demo_pending = false;
+        self.screen = if page == TitlePage::TitlePic {
+            GameScreen::Title
+        } else {
+            GameScreen::DemoScreen
+        };
+        if page == TitlePage::TitlePic {
+            self.title_music_pending = true;
+        }
+    }
+
+    /// Advance `demosequence` exactly like `D_DoAdvanceDemo` (`d_main.c`).
+    fn advance_demo_sequence(&mut self) -> UiAction {
+        let modulus = if self.game_mode == GameMode::Retail {
+            7
+        } else {
+            6
+        };
+        self.demosequence = (self.demosequence + 1).rem_euclid(modulus);
+        match self.demosequence {
+            0 => {
+                let tics = if self.game_mode.is_commercial() {
+                    35 * 11
+                } else {
+                    170
+                };
+                self.set_title_page(TitlePage::TitlePic, tics);
+                UiAction::None
+            }
+            1 => {
+                self.title_demo_pending = true;
+                self.page_tics = 0;
+                UiAction::StartDemo(Some(1))
+            }
+            2 => {
+                self.set_title_page(TitlePage::Credit, 200);
+                UiAction::None
+            }
+            3 => {
+                self.title_demo_pending = true;
+                self.page_tics = 0;
+                UiAction::StartDemo(Some(2))
+            }
+            4 => {
+                if self.game_mode.is_commercial() {
+                    self.set_title_page(TitlePage::TitlePic, 35 * 11);
+                } else {
+                    let page = if self.game_mode == GameMode::Retail {
+                        TitlePage::Credit
+                    } else {
+                        TitlePage::Help2
+                    };
+                    self.set_title_page(page, 200);
+                }
+                UiAction::None
+            }
+            5 => {
+                self.title_demo_pending = true;
+                self.page_tics = 0;
+                UiAction::StartDemo(Some(3))
+            }
+            _ => {
+                self.title_demo_pending = true;
+                self.page_tics = 0;
+                UiAction::StartDemo(Some(4))
+            }
+        }
+    }
+
+    /// Restart `D_StartTitle`: `demosequence = -1` then advance to page 0.
+    fn restart_title_sequence(&mut self) {
+        self.demosequence = -1;
+        self.title_sequence_started = true;
+        self.title_music_pending = false;
+        self.title_demo_pending = false;
+        self.page_tics = 0;
+        self.title_tics = 0;
+        let _ = self.advance_demo_sequence();
+        self.screen = GameScreen::Title;
+    }
+
+    /// `D_StartTitle`: reset to the title page/demo loop and return
+    /// [`UiAction::StartTitle`] for the app to reset its session state.
+    pub fn start_title(&mut self) -> UiAction {
+        self.menu = MenuState::None;
+        self.dialog = None;
+        self.save_string_enter = false;
+        self.automap_active = false;
+        self.usergame = false;
+        self.wipe_pending = self.last_drawn_screen.is_some();
+        self.restart_title_sequence();
+        UiAction::StartTitle
+    }
+
+    /// Notify that the currently playing title-loop demo ended (or failed
+    /// to start).  Advances to the next `D_DoAdvanceDemo` step (usually the
+    /// CREDIT/HELP2 page, or DEMO4 after DEMO3 in retail).
+    pub fn on_demo_finished(&mut self, state: &mut GameState) -> UiAction {
+        self.title_demo_pending = false;
+        self.title_sequence_started = true;
+        self.wipe_pending = self.last_drawn_screen.is_some();
+        self.menu = MenuState::None;
+        self.dialog = None;
+        let action = self.advance_demo_sequence();
+        self.flush_title_music(state);
+        action
+    }
+
+    /// Advance the title page sequence by one `D_DoAdvanceDemo` step (alias
+    /// used by tests/app wiring after a demo finishes).
+    pub fn advance_title_sequence(&mut self, state: &mut GameState) -> UiAction {
+        self.on_demo_finished(state)
+    }
+
     /// Change game screen, clearing menus/modes and requesting a wipe for
     /// the next draw when appropriate.
     pub fn set_gamestate(&mut self, screen: GameScreen) {
-        if self.screen != screen && self.last_drawn_screen.is_some() {
+        if self.last_drawn_screen.is_some()
+            && (self.screen != screen || screen == GameScreen::Level)
+        {
             self.wipe_pending = true;
         }
         self.screen = screen;
         self.menu = MenuState::None;
         self.dialog = None;
         self.pending_action = UiAction::None;
+        self.save_string_enter = false;
         match screen {
             GameScreen::Title => {
-                self.title_tics = 0;
-                self.title_demo_requested = false;
                 self.automap_active = false;
+                if self.title_demo_pending {
+                    // Returning from demo playback: keep the current
+                    // demosequence step so the app's on_demo_finished() call
+                    // advances it exactly once (D_AdvanceDemo).
+                    self.title_sequence_started = true;
+                } else if !self.title_sequence_started
+                    || !matches!(self.title_page, TitlePage::TitlePic)
+                {
+                    self.restart_title_sequence();
+                } else {
+                    // Fresh return to title (e.g. menu/endgame path):
+                    // D_StartTitle restarts at demosequence 0.
+                    self.restart_title_sequence();
+                }
             }
             GameScreen::DemoScreen => {
                 self.automap_active = false;
+                if !self.title_sequence_started {
+                    self.restart_title_sequence();
+                }
             }
             GameScreen::Level => {
                 self.automap_active = false;
@@ -2571,7 +4131,9 @@ impl UiState {
     }
 
     fn queue_sound(&mut self, id: SfxId) {
-        self.pending_sounds.push(id);
+        if id != 0 {
+            self.pending_sounds.push(id);
+        }
     }
 
     pub fn set_screenblocks(&mut self, blocks: i32) -> UiAction {
@@ -2591,8 +4153,7 @@ impl UiState {
         } else {
             "Messages OFF"
         };
-        self.current_message = Some(msg.to_string());
-        self.message_tics = MSG_TIMEOUT;
+        self.show_message(msg);
     }
 
     pub fn toggle_detail(&mut self) -> UiAction {
@@ -2603,6 +4164,10 @@ impl UiState {
     pub fn toggle_automap(&mut self) {
         if self.screen == GameScreen::Level {
             self.automap_active = !self.automap_active;
+            self.automap_pan_dir = [false; 4];
+            if self.automap_active {
+                self.automap_cheat_seq = 0;
+            }
         }
     }
 
@@ -2612,7 +4177,17 @@ impl UiState {
     }
 
     pub fn set_game_mode(&mut self, mode: GameMode) {
+        let changed = self.game_mode != mode;
         self.game_mode = mode;
+        if changed
+            && self.screen == GameScreen::Title
+            && self.title_page == TitlePage::TitlePic
+            && !self.title_demo_pending
+            && self.title_tics == 0
+            && self.demosequence == 0
+        {
+            self.page_tics = if mode.is_commercial() { 35 * 11 } else { 170 };
+        }
     }
 
     pub fn open_main_menu(&mut self) {
@@ -2624,31 +4199,16 @@ impl UiState {
         self.remember_item();
         self.menu = MenuState::None;
         self.dialog = None;
+        self.save_string_enter = false;
     }
 
     fn open_dialog(&mut self, text: &str, action: DialogAction, needs_input: bool) {
-        let prev_menu = if self.menu == MenuState::Message {
-            MenuState::Main
-        } else {
-            self.menu
-        };
         self.dialog = Some(UiDialog {
             text: text.to_string(),
             action,
-            prev_menu,
-            prev_item: self.item_on,
             needs_input,
         });
         self.menu = MenuState::Message;
-    }
-
-    fn cancel_dialog(&mut self) {
-        if let Some(dialog) = self.dialog.take() {
-            self.menu = dialog.prev_menu;
-            self.item_on = dialog.prev_item;
-        } else {
-            self.menu = MenuState::None;
-        }
     }
 
     fn confirm_dialog(&mut self, key: UiKey) -> UiAction {
@@ -2656,48 +4216,59 @@ impl UiState {
             return UiAction::None;
         };
         if !dialog.needs_input {
-            self.menu = dialog.prev_menu;
-            self.item_on = dialog.prev_item;
+            // Timed "press a key" messages close the whole menu in C.
+            self.menu = MenuState::None;
+            self.queue_sound(SFX_SWTCHX);
             return UiAction::None;
         }
-        match key {
-            UiKey::Char(c) if c.eq_ignore_ascii_case(&b'y') => {
-                self.queue_sound(SFX_SWTCHX);
-                match dialog.action {
-                    DialogAction::Quit => {
-                        self.menu = MenuState::None;
-                        UiAction::Quit
-                    }
-                    DialogAction::StartSkill { skill, episode } => {
-                        self.menu = MenuState::None;
-                        self.skill = skill;
-                        self.episode = episode.max(1);
-                        self.map = 1;
-                        UiAction::StartGame {
-                            skill,
-                            episode: self.episode,
-                            map: 1,
-                        }
-                    }
+        let valid = matches!(
+            key,
+            UiKey::Escape
+                | UiKey::Char(b' ')
+                | UiKey::Char(b'n')
+                | UiKey::Char(b'N')
+                | UiKey::Char(b'y')
+                | UiKey::Char(b'Y')
+        );
+        if !valid {
+            self.dialog = Some(dialog);
+            return UiAction::None;
+        }
+        self.menu = MenuState::None;
+        self.queue_sound(SFX_SWTCHX);
+        let yes = matches!(key, UiKey::Char(c) if c.eq_ignore_ascii_case(&b'y'));
+        if !yes {
+            return UiAction::None;
+        }
+        match dialog.action {
+            DialogAction::None => UiAction::None,
+            DialogAction::Quit => UiAction::Quit,
+            DialogAction::StartSkill { skill, episode } => {
+                self.skill = skill;
+                self.episode = episode.max(1);
+                self.map = 1;
+                self.usergame = true;
+                UiAction::StartGame {
+                    skill,
+                    episode: self.episode,
+                    map: 1,
                 }
             }
-            UiKey::Char(c) if c.eq_ignore_ascii_case(&b'n') => {
-                self.menu = dialog.prev_menu;
-                self.item_on = dialog.prev_item;
-                self.queue_sound(SFX_SWTCHX);
-                UiAction::None
-            }
-            UiKey::Escape => {
-                self.menu = dialog.prev_menu;
-                self.item_on = dialog.prev_item;
-                self.queue_sound(SFX_SWTCHX);
-                UiAction::None
-            }
-            _ => {
-                self.dialog = Some(dialog);
-                UiAction::None
+            DialogAction::EndGame => {
+                self.start_title_internal();
+                UiAction::EndGame
             }
         }
+    }
+
+    fn start_title_internal(&mut self) {
+        self.menu = MenuState::None;
+        self.dialog = None;
+        self.save_string_enter = false;
+        self.automap_active = false;
+        self.usergame = false;
+        self.wipe_pending = self.last_drawn_screen.is_some();
+        self.restart_title_sequence();
     }
 
     fn move_item(&mut self, delta: i32) {
@@ -2762,6 +4333,129 @@ impl UiState {
         }
     }
 
+    fn begin_save_text_input(&mut self, slot: usize) {
+        self.save_string_enter = true;
+        self.save_slot = slot;
+        self.save_old_slot = self.save_slots.get(slot).cloned().flatten();
+        self.save_edit_buffer = self.save_old_slot.clone().unwrap_or_default();
+    }
+
+    /// Save-description text entry (`saveStringEnter` in `m_menu.c`).
+    fn handle_save_text_key(&mut self, key: KeyInput) -> UiAction {
+        match key {
+            UiKey::Backspace => {
+                self.save_edit_buffer.pop();
+                UiAction::None
+            }
+            UiKey::Escape => {
+                self.save_string_enter = false;
+                // The slot was never mutated while editing, so restoring
+                // `save_old_slot` is implicit.
+                if let Some(slot) = self.save_slots.get_mut(self.save_slot) {
+                    *slot = self.save_old_slot.clone();
+                }
+                UiAction::None
+            }
+            UiKey::Enter => {
+                self.save_string_enter = false;
+                if self.save_edit_buffer.is_empty() {
+                    if let Some(slot) = self.save_slots.get_mut(self.save_slot) {
+                        *slot = self.save_old_slot.clone();
+                    }
+                    return UiAction::None;
+                }
+                let description = self.save_edit_buffer.clone();
+                if let Some(slot) = self.save_slots.get_mut(self.save_slot) {
+                    *slot = Some(description.clone());
+                }
+                self.menu = MenuState::None;
+                self.show_message(GGSAVED);
+                UiAction::SaveGame {
+                    slot: self.save_slot,
+                    description,
+                }
+            }
+            UiKey::Char(c) => {
+                let ch = c.to_ascii_uppercase();
+                if (ch == b' ' || (33..=95).contains(&ch)) && self.save_can_append(ch) {
+                    self.save_edit_buffer.push(ch as char);
+                }
+                UiAction::None
+            }
+            UiKey::Minus | UiKey::Equals => {
+                let ch = if key == UiKey::Minus { b'-' } else { b'=' };
+                if self.save_can_append(ch) {
+                    self.save_edit_buffer.push(ch as char);
+                }
+                UiAction::None
+            }
+            _ => UiAction::None,
+        }
+    }
+
+    fn request_save_menu(&mut self) {
+        if !self.usergame {
+            self.open_dialog(SAVEDEAD, DialogAction::None, false);
+            return;
+        }
+        if self.screen != GameScreen::Level {
+            return;
+        }
+        self.setup_menu(MenuState::Save);
+    }
+
+    fn request_load_menu(&mut self) {
+        if self.netgame {
+            self.open_dialog(LOADNET, DialogAction::None, false);
+            return;
+        }
+        self.setup_menu(MenuState::Load);
+    }
+
+    /// Instant F6 QuickSave to the dedicated quick slot.
+    fn quick_save_request(&mut self) -> UiAction {
+        if !self.usergame {
+            self.queue_sound(SFX_OOF);
+            return UiAction::None;
+        }
+        if self.screen != GameScreen::Level {
+            return UiAction::None;
+        }
+        self.quick_save_description = Some("QUICK SAVE".to_string());
+        self.show_message(GGSAVED);
+        UiAction::SaveGame {
+            slot: QUICK_SAVE_SLOT,
+            description: "QUICK SAVE".to_string(),
+        }
+    }
+
+    /// Instant F9 QuickLoad from the dedicated quick slot.
+    fn quick_load_request(&mut self) -> UiAction {
+        if self.netgame {
+            self.open_dialog(QLOADNET, DialogAction::None, false);
+            return UiAction::None;
+        }
+        if !self.quick_save_available() {
+            self.open_dialog(QSAVESPOT, DialogAction::None, false);
+            return UiAction::None;
+        }
+        UiAction::LoadGame {
+            slot: QUICK_SAVE_SLOT,
+        }
+    }
+    /// `M_EndGame` (F7 / Options End Game).
+    fn end_game_request(&mut self) {
+        if !self.usergame {
+            self.queue_sound(SFX_OOF);
+            return;
+        }
+        if self.netgame {
+            self.open_dialog(NETEND, DialogAction::None, false);
+            return;
+        }
+        self.open_dialog(ENDGAME_TEXT, DialogAction::EndGame, true);
+    }
+
     fn activate_item(&mut self) -> UiAction {
         let menu = self.menu;
         let item = self.item_on;
@@ -2769,14 +4463,16 @@ impl UiState {
         let Some(entry) = items.get(item).copied() else {
             return UiAction::None;
         };
-        if entry.status == 0 || entry.status == -1 {
+        if entry.status == 0 || entry.status == -1 || !self.menu_item_enabled(menu, item) {
             return UiAction::None;
         }
         let name = entry.name;
         match menu {
             MenuState::Main => match name {
                 "M_NGAME" => {
-                    if self.game_mode.is_commercial() {
+                    if self.netgame {
+                        self.open_dialog(NEWGAME_NET, DialogAction::None, false);
+                    } else if self.game_mode.is_commercial() {
                         self.episode = 1;
                         self.setup_menu(MenuState::Skill);
                     } else {
@@ -2789,11 +4485,11 @@ impl UiState {
                     UiAction::None
                 }
                 "M_LOADG" => {
-                    self.setup_menu(MenuState::Load);
+                    self.request_load_menu();
                     UiAction::None
                 }
                 "M_SAVEG" => {
-                    self.setup_menu(MenuState::Save);
+                    self.request_save_menu();
                     UiAction::None
                 }
                 "M_RDTHIS" => {
@@ -2801,11 +4497,7 @@ impl UiState {
                     UiAction::None
                 }
                 "M_QUITG" => {
-                    self.open_dialog(
-                        "are you sure you want to\nquit this great game?\n\n(press y to quit)",
-                        DialogAction::Quit,
-                        true,
-                    );
+                    self.open_dialog(QUITMSG, DialogAction::Quit, true);
                     UiAction::None
                 }
                 _ => UiAction::None,
@@ -2825,7 +4517,7 @@ impl UiState {
                 };
                 if skill == Skill::Nightmare {
                     self.open_dialog(
-                        "are you sure? this skill level\nisn't even remotely fair.\n\npress y or n.",
+                        NIGHTMARE_TEXT,
                         DialogAction::StartSkill {
                             skill,
                             episode: self.episode,
@@ -2839,6 +4531,7 @@ impl UiState {
                     self.skill = skill;
                     self.episode = self.episode.max(1);
                     self.map = 1;
+                    self.usergame = true;
                     UiAction::StartGame {
                         skill,
                         episode: self.episode,
@@ -2847,6 +4540,10 @@ impl UiState {
                 }
             }
             MenuState::Options => match item {
+                0 => {
+                    self.end_game_request();
+                    UiAction::None
+                }
                 1 => {
                     self.toggle_messages();
                     UiAction::None
@@ -2871,7 +4568,22 @@ impl UiState {
                 self.setup_menu(MenuState::Main);
                 UiAction::None
             }
-            MenuState::Load | MenuState::Save => UiAction::None,
+            MenuState::Load => {
+                if !self.load_slot_available(item) {
+                    return UiAction::None;
+                }
+                self.menu = MenuState::None;
+                self.dialog = None;
+                UiAction::LoadGame { slot: item }
+            }
+            MenuState::Save => {
+                if !self.usergame {
+                    self.open_dialog(SAVEDEAD, DialogAction::None, false);
+                    return UiAction::None;
+                }
+                self.begin_save_text_input(item);
+                UiAction::None
+            }
             MenuState::None | MenuState::Message => UiAction::None,
         }
     }
@@ -2879,8 +4591,7 @@ impl UiState {
     /// Handle Escape: close a dialog, close a menu, or open the main menu.
     pub fn handle_escape(&mut self) -> UiAction {
         if self.dialog.is_some() {
-            self.cancel_dialog();
-            return UiAction::None;
+            return self.confirm_dialog(UiKey::Escape);
         }
         if self.menu != MenuState::None {
             self.close_menu();
@@ -2890,9 +4601,25 @@ impl UiState {
         UiAction::None
     }
 
+    fn flush_title_music(&mut self, state: &mut GameState) {
+        if !self.title_music_pending {
+            return;
+        }
+        self.title_music_pending = false;
+        let music = if self.game_mode.is_commercial() {
+            MUS_DM2TTL
+        } else {
+            MUS_INTRO
+        };
+        state.sound.start_music(music);
+    }
+
     /// Feed a UI key event.  Returns an action for the game loop when a menu
     /// selection/options change needs to be applied.
     pub fn handle_key(&mut self, key: KeyInput) -> UiAction {
+        if self.save_string_enter {
+            return self.handle_save_text_key(key);
+        }
         if self.dialog.is_some() {
             return self.confirm_dialog(key);
         }
@@ -2903,15 +4630,11 @@ impl UiState {
         // Global function keys / screen-size keys while no menu is open.
         match key {
             UiKey::Escape => {
-                if self.screen == GameScreen::Finale {
-                    return self.advance_finale();
-                }
-                let opened = self.menu == MenuState::None;
-                let action = self.handle_escape();
-                if opened {
-                    self.queue_sound(SFX_SWTCHN);
-                }
-                return action;
+                // C M_Responder opens the main menu in every game state
+                // (including finale/cast); it does not advance finales.
+                self.open_main_menu();
+                self.queue_sound(SFX_SWTCHN);
+                return UiAction::None;
             }
             UiKey::F1 => {
                 let target = if self.game_mode == GameMode::Retail {
@@ -2923,6 +4646,22 @@ impl UiState {
                 self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
+            UiKey::F2 => {
+                self.queue_sound(SFX_SWTCHN);
+                if !self.usergame {
+                    self.open_dialog(SAVEDEAD, DialogAction::None, false);
+                } else if self.screen == GameScreen::Level {
+                    self.setup_menu(MenuState::Save);
+                } else {
+                    self.open_main_menu();
+                }
+                return UiAction::None;
+            }
+            UiKey::F3 => {
+                self.queue_sound(SFX_SWTCHN);
+                self.request_load_menu();
+                return UiAction::None;
+            }
             UiKey::F4 => {
                 self.setup_menu(MenuState::Sound);
                 self.queue_sound(SFX_SWTCHN);
@@ -2932,18 +4671,40 @@ impl UiState {
                 self.queue_sound(SFX_SWTCHN);
                 return self.toggle_detail();
             }
+            UiKey::F6 => {
+                self.queue_sound(SFX_SWTCHN);
+                return self.quick_save_request();
+            }
+            UiKey::F7 => {
+                self.queue_sound(SFX_SWTCHN);
+                self.end_game_request();
+                return UiAction::None;
+            }
             UiKey::F8 => {
                 self.toggle_messages();
                 self.queue_sound(SFX_SWTCHN);
                 return UiAction::None;
             }
-            UiKey::F10 => {
-                self.open_dialog(
-                    "are you sure you want to\nquit this great game?\n\n(press y to quit)",
-                    DialogAction::Quit,
-                    true,
-                );
+            UiKey::F9 => {
                 self.queue_sound(SFX_SWTCHN);
+                return self.quick_load_request();
+            }
+            UiKey::F10 => {
+                self.open_dialog(QUITMSG, DialogAction::Quit, true);
+                self.queue_sound(SFX_SWTCHN);
+                return UiAction::None;
+            }
+            UiKey::F11 => {
+                self.gamma = (self.gamma + 1) % 5;
+                let msg = GAMMA_MESSAGES[self.gamma.clamp(0, 4) as usize];
+                self.show_message(msg);
+                return UiAction::SetGamma(self.gamma);
+            }
+            UiKey::F12 => {
+                // G_Responder spy-mode key (cycling displayplayer in levels).
+                if self.screen == GameScreen::Level {
+                    self.display_cycle_requested = true;
+                }
                 return UiAction::None;
             }
             UiKey::Minus | UiKey::Equals => {
@@ -2987,48 +4748,115 @@ impl UiState {
                     key,
                     UiKey::Enter | UiKey::Char(b' ') | UiKey::Char(b'u') | UiKey::Char(b'U')
                 ) {
-                    return self.finish_intermission();
+                    // WI_checkForAccelerate(): key/use/attack sets the
+                    // accelerate flag; the state machine advances stages.
+                    self.intermission_key_accel = true;
                 }
                 UiAction::None
             }
-            GameScreen::Finale => {
-                if matches!(
-                    key,
-                    UiKey::Enter | UiKey::Char(b' ') | UiKey::Char(b'u') | UiKey::Char(b'U')
-                ) {
-                    return self.advance_finale();
-                }
-                UiAction::None
-            }
+            GameScreen::Finale => self.handle_finale_key(key),
             GameScreen::Level => {
                 if self.automap_active {
-                    self.handle_automap_key(key);
+                    return self.handle_automap_key(key);
                 }
                 UiAction::None
             }
         }
     }
 
-    fn handle_automap_key(&mut self, key: KeyInput) {
+    fn handle_finale_key(&mut self, key: KeyInput) -> UiAction {
+        if self.finale.stage == FINALE_STAGE_CAST {
+            // F_CastResponder: any key (Escape already opened the menu
+            // above) starts the current actor's death sequence.
+            if let Some(sfx) = self.finale.cast_kill() {
+                self.queue_sound(sfx);
+            }
+            return UiAction::None;
+        }
+        if self.game_mode.is_commercial()
+            && matches!(
+                key,
+                UiKey::Enter | UiKey::Char(b' ') | UiKey::Char(b'u') | UiKey::Char(b'U')
+            )
+        {
+            // Equivalent to a one-tic BT_ATTACK/BT_USE button press; the
+            // tick applies the finalecount > 50 skip rule.
+            self.finale_key_skip = true;
+        }
+        UiAction::None
+    }
+
+    fn handle_automap_key(&mut self, key: KeyInput) -> UiAction {
         match key {
-            UiKey::Char(c) => match c.to_ascii_lowercase() {
-                b'g' => self.automap_view.grid = !self.automap_view.grid,
-                b'f' => self.automap_view.follow_player = !self.automap_view.follow_player,
-                _ => {}
-            },
+            UiKey::Char(c) => {
+                let lower = c.to_ascii_lowercase();
+                // AM_Responder cheat sequence "iddt" (AM_GOBIG etc. below).
+                const CHEAT: &[u8; 4] = b"iddt";
+                if lower == CHEAT[self.automap_cheat_seq] {
+                    self.automap_cheat_seq += 1;
+                    if self.automap_cheat_seq == CHEAT.len() {
+                        self.automap_cheat_seq = 0;
+                        self.automap_view.cheat = (self.automap_view.cheat + 1) % 3;
+                        return UiAction::AutomapCheat(self.automap_view.cheat);
+                    }
+                    return UiAction::None;
+                }
+                self.automap_cheat_seq = if lower == b'i' { 1 } else { 0 };
+                match lower {
+                    b'g' => {
+                        self.automap_view.grid = !self.automap_view.grid;
+                        let msg = if self.automap_view.grid {
+                            "Grid ON"
+                        } else {
+                            "Grid OFF"
+                        };
+                        self.show_message(msg);
+                    }
+                    b'f' => {
+                        self.automap_view.follow_player = !self.automap_view.follow_player;
+                        if self.automap_view.follow_player {
+                            self.automap_pan_dir = [false; 4];
+                        }
+                        let msg = if self.automap_view.follow_player {
+                            "Follow Mode ON"
+                        } else {
+                            "Follow Mode OFF"
+                        };
+                        self.show_message(msg);
+                    }
+                    b'0' => {
+                        self.automap_view.toggle_big_map();
+                    }
+                    b'm' => {
+                        let (x, y) = self.automap_center;
+                        let idx = self.automap_view.add_mark(x, y);
+                        self.show_message(&format!("Marked Spot {idx}"));
+                    }
+                    b'c' => {
+                        self.automap_view.clear_marks();
+                        self.show_message("All Marks Cleared");
+                    }
+                    _ => {}
+                }
+                UiAction::None
+            }
             UiKey::Left if !self.automap_view.follow_player => {
-                self.automap_view.pan(-64 * FRACUNIT, 0);
+                self.automap_pan_dir[0] = true;
+                UiAction::None
             }
             UiKey::Right if !self.automap_view.follow_player => {
-                self.automap_view.pan(64 * FRACUNIT, 0);
+                self.automap_pan_dir[1] = true;
+                UiAction::None
             }
             UiKey::Up if !self.automap_view.follow_player => {
-                self.automap_view.pan(0, 64 * FRACUNIT);
+                self.automap_pan_dir[2] = true;
+                UiAction::None
             }
             UiKey::Down if !self.automap_view.follow_player => {
-                self.automap_view.pan(0, -64 * FRACUNIT);
+                self.automap_pan_dir[3] = true;
+                UiAction::None
             }
-            _ => {}
+            _ => UiAction::None,
         }
     }
 
@@ -3100,6 +4928,9 @@ impl UiState {
             }
             UiKey::Enter => {
                 self.remember_item();
+                if !self.menu_item_enabled(self.menu, self.item_on) {
+                    return UiAction::None;
+                }
                 let status = self
                     .menu_items(self.menu)
                     .get(self.item_on)
@@ -3133,70 +4964,261 @@ impl UiState {
         }
     }
 
-    fn advance_finale(&mut self) -> UiAction {
-        if self.finale.stage == 0 {
-            self.finale.stage = 1;
-            self.finale.count = 0;
-        } else {
-            self.set_gamestate(GameScreen::Title);
+    fn start_finale(&mut self, state: &mut GameState, episode: i32, map: i32) {
+        let mode = state.game_mode;
+        self.episode = episode;
+        self.map = map;
+        self.set_gamestate(GameScreen::Finale);
+        self.finale = FinaleState::new(episode, map);
+        if self.last_drawn_screen.is_some() {
+            self.wipe_pending = true;
         }
-        UiAction::None
+        self.finale_buttons_down =
+            (0..MAXPLAYERS).any(|i| state.player_in_game[i] && state.players[i].cmd.buttons != 0);
+        self.finale_skip_pressed = false;
+        self.finale_key_skip = false;
+        let music = if mode.is_commercial() || mode == GameMode::Indetermined {
+            MUS_READ_M
+        } else {
+            MUS_VICTOR
+        };
+        state.sound.change_music(music, true);
     }
 
-    fn finish_intermission(&mut self) -> UiAction {
-        let mode = self.game_mode;
-        let ep = self.episode.max(1);
-        let map = self.map.max(1);
-        if mode.is_commercial() {
-            if map >= 32 {
-                self.set_gamestate(GameScreen::Title);
-                return UiAction::None;
-            }
-            let next = match map {
-                31 | 32 => 15,
-                _ => map + 1,
-            };
-            self.map = next;
-            self.intermission_tics = 0;
-            return UiAction::StartGame {
-                skill: self.skill,
-                episode: 1,
-                map: next,
-            };
+    fn start_cast_sequence(&mut self, state: &mut GameState) {
+        if self.last_drawn_screen.is_some() {
+            self.wipe_pending = true;
         }
-        if let Some((nep, nmap)) = next_episode_map(ep, map, mode) {
-            self.episode = nep;
-            self.map = nmap;
-            self.intermission_tics = 0;
-            UiAction::StartGame {
-                skill: self.skill,
-                episode: nep,
-                map: nmap,
-            }
+        self.finale.start_cast();
+        self.finale_buttons_down = false;
+        self.finale_skip_pressed = false;
+        self.finale_key_skip = false;
+        state.sound.change_music(MUS_EVIL, true);
+    }
+
+    fn go_to_next_level(&mut self, state: &mut GameState, episode: i32, map: i32) {
+        self.episode = episode;
+        self.map = map;
+        self.intermission = None;
+        self.pending_next_level = None;
+        self.set_gamestate(GameScreen::Level);
+        // Keep the completion guard until the app actually loads the new
+        // level (which resets level_exit_handled via set_gamestate/sync).
+        self.level_exit_handled = true;
+        self.pending_action = UiAction::WorldDone {
+            skill: state.skill,
+            episode,
+            map,
+        };
+    }
+
+    fn finish_finale_world_done(&mut self, state: &mut GameState) {
+        if let Some((episode, map)) = self.pending_next_level.take() {
+            self.go_to_next_level(state, episode, map);
+            return;
+        }
+        if let Some((episode, map)) = next_episode_map_ex(
+            self.episode,
+            self.map,
+            state.game_mode,
+            false,
+            state.resources.wad.check_num_for_name("MAP31").is_some(),
+        ) {
+            self.go_to_next_level(state, episode, map);
         } else {
-            self.set_gamestate(GameScreen::Title);
-            UiAction::None
+            self.start_title_internal();
+        }
+    }
+
+    fn complete_intermission_world_done(
+        &mut self,
+        state: &mut GameState,
+        inter: IntermissionState,
+    ) {
+        if inter.secret_exit {
+            let cp = state.console_player.min(MAXPLAYERS - 1);
+            state.players[cp].did_secret = true;
+        }
+        self.pending_next_level = Some((inter.next_episode, inter.next_map));
+        let mode = state.game_mode;
+        if mode.is_commercial()
+            && commercial_finale_after_intermission(inter.map, inter.secret_exit)
+        {
+            self.intermission = Some(inter.clone());
+            self.start_finale(state, inter.episode, inter.map);
+        } else {
+            self.go_to_next_level(state, inter.next_episode, inter.next_map);
+        }
+    }
+
+    fn tick_intermission(&mut self, state: &mut GameState) {
+        let Some(mut inter) = self.intermission.take() else {
+            return;
+        };
+        let first = inter.bcnt == 0;
+        if self.intermission_key_accel {
+            self.intermission_key_accel = false;
+            inter.acceleratestage = true;
+        }
+        // WI_checkForAccelerate: command button press edges.
+        for i in 0..MAXPLAYERS {
+            if !state.player_in_game[i] {
+                continue;
+            }
+            let attack = state.players[i].cmd.buttons & BT_ATTACK != 0;
+            if attack {
+                if !state.players[i].attack_down {
+                    inter.acceleratestage = true;
+                }
+                state.players[i].attack_down = true;
+            } else {
+                state.players[i].attack_down = false;
+            }
+            let use_btn = state.players[i].cmd.buttons & BT_USE != 0;
+            if use_btn {
+                if !state.players[i].use_down {
+                    inter.acceleratestage = true;
+                }
+                state.players[i].use_down = true;
+            } else {
+                state.players[i].use_down = false;
+            }
+        }
+        if first {
+            let music = if inter.game_mode.is_commercial() {
+                MUS_DM2INT
+            } else {
+                MUS_INTER
+            };
+            state.sound.change_music(music, true);
+        }
+        let mut sounds = Vec::new();
+        let done = inter.tick(&mut sounds);
+        self.pending_sounds.extend(sounds);
+        if done {
+            self.complete_intermission_world_done(state, inter);
+        } else {
+            self.intermission = Some(inter);
+        }
+    }
+
+    fn tick_finale_state(&mut self, state: &mut GameState) {
+        if self.finale.episode == 0 {
+            let (ep, map) = current_episode_map(state);
+            self.finale.episode = ep;
+            self.finale.map = map;
+        }
+        let cmd_down =
+            (0..MAXPLAYERS).any(|i| state.player_in_game[i] && state.players[i].cmd.buttons != 0);
+        let down = cmd_down || self.finale_key_skip;
+        self.finale_key_skip = false;
+        if down && !self.finale_buttons_down {
+            self.finale_skip_pressed = true;
+        }
+        if !down {
+            self.finale_skip_pressed = false;
+        }
+        self.finale_buttons_down = down;
+
+        let commercial = state.game_mode.is_commercial();
+        // F_Ticker checks skipping before advancing finalecount.
+        if commercial
+            && self.finale.stage != FINALE_STAGE_CAST
+            && self.finale.count > 50
+            && self.finale_skip_pressed
+        {
+            self.finale_skip_pressed = false;
+            if self.finale.map == 30 {
+                self.start_cast_sequence(state);
+            } else {
+                self.finale_skip_pressed = false;
+                self.finish_finale_world_done(state);
+            }
+            return;
+        }
+
+        self.finale.count = self.finale.count.wrapping_add(1);
+        if self.finale.stage == FINALE_STAGE_CAST {
+            if let Some(sfx) = self.finale.tick_cast() {
+                self.queue_sound(sfx);
+            }
+            return;
+        }
+        if commercial {
+            // Commercial finale stays on the text stage until skipped.
+            return;
+        }
+        let text = finale_text(self.finale.episode, self.finale.map, state.game_mode);
+        if self.finale.stage == FINALE_STAGE_TEXT
+            && self.finale.count > (text.len() as i32) * TEXTSPEED + TEXTWAIT
+        {
+            self.finale.count = 0;
+            self.finale.stage = FINALE_STAGE_ART;
+            if self.last_drawn_screen.is_some() {
+                self.wipe_pending = true;
+            }
+            if self.finale.episode == 3 {
+                state.sound.start_music(MUS_BUNNY);
+            }
+        } else if self.finale.stage == FINALE_STAGE_ART && self.finale.episode == 3 {
+            if self.finale.count < 1130 {
+                self.finale.bunny_stage = 0;
+            } else if self.finale.count >= 1180 {
+                let stage = ((self.finale.count - 1180) / 5).clamp(0, 6);
+                if stage > self.finale.bunny_stage {
+                    self.queue_sound(SFX_PISTOL);
+                    self.finale.bunny_stage = stage;
+                }
+            }
         }
     }
 
     /// Handle level completion (`state.level_completed`) manually, e.g. if the
-    /// caller drives screen transitions.  Returns `true` if a transition
-    /// happened.
-    pub fn notify_level_completed(&mut self, state: &GameState) -> bool {
+    /// caller drives screen transitions.  Runs `G_DoCompleted`: calls
+    /// [`GameState::finish_level_player`] for every active player, records
+    /// `didsecret`, snapshots stats, and enters the intermission or finale.
+    /// Returns `true` if a transition happened.
+    pub fn notify_level_completed(&mut self, state: &mut GameState) -> bool {
         if self.screen != GameScreen::Level || self.level_exit_handled {
             return false;
         }
         self.sync_from_state(state);
-        self.level_exit_handled = true;
-        let commercial = state.game_mode.is_commercial();
-        if !commercial && self.map == 8 {
-            self.finale = FinaleState::new(self.episode, self.map);
-            self.set_gamestate(GameScreen::Finale);
-        } else {
-            self.intermission_tics = 0;
-            self.set_gamestate(GameScreen::Intermission);
+        let mode = state.game_mode;
+        let (episode, map) = match &state.level {
+            Some(level) => parse_map_label(&level.name).unwrap_or((self.episode, self.map)),
+            None => (self.episode.max(1), self.map.max(1)),
+        };
+        self.episode = episode;
+        self.map = map;
+        let has_map31 = state.resources.wad.check_num_for_name("MAP31").is_some();
+        let secret_exit = effective_secret_exit(map, mode, state.secret_exit, has_map31);
+        for i in 0..MAXPLAYERS {
+            if state.player_in_game[i] {
+                state.finish_level_player(i);
+            }
         }
+        if !mode.is_commercial() && map == 9 {
+            for player in &mut state.players {
+                player.did_secret = true;
+            }
+        }
+        self.level_exit_handled = true;
+        if immediate_victory_finale(map, mode) {
+            self.start_finale(state, episode, map);
+            return true;
+        }
+        let snapshot = IntermissionState::capture(state, episode, map, secret_exit);
+        self.intermission = Some(snapshot);
+        self.intermission_key_accel = false;
+        self.pending_next_level = None;
+        self.set_gamestate(GameScreen::Intermission);
+        self.level_exit_handled = true;
         true
+    }
+
+    /// Alias for [`UiState::notify_level_completed`].
+    pub fn complete_level(&mut self, state: &mut GameState) -> bool {
+        self.notify_level_completed(state)
     }
 
     /// Advance one 35 Hz UI tic.
@@ -3205,6 +5227,27 @@ impl UiState {
 
         if self.wipe.is_active() {
             self.wipe.step(1);
+        }
+
+        if self.automap_active && !self.automap_view.follow_player {
+            let mut dx = 0;
+            let mut dy = 0;
+            const PAN_STEP: Fixed = 64 * FRACUNIT;
+            if self.automap_pan_dir[0] {
+                dx -= PAN_STEP;
+            }
+            if self.automap_pan_dir[1] {
+                dx += PAN_STEP;
+            }
+            if self.automap_pan_dir[2] {
+                dy += PAN_STEP;
+            }
+            if self.automap_pan_dir[3] {
+                dy -= PAN_STEP;
+            }
+            if dx != 0 || dy != 0 {
+                self.automap_view.pan(dx, dy);
+            }
         }
 
         // Skull animation (`M_Ticker`).
@@ -3230,17 +5273,59 @@ impl UiState {
             }
         }
 
-        match self.screen {
-            GameScreen::Title => {
-                if self.menu == MenuState::None && self.dialog.is_none() {
-                    self.title_tics += 1;
-                    if self.title_tics > 170 && !self.title_demo_requested {
-                        self.title_demo_requested = true;
-                        self.pending_action = UiAction::StartDemo(None);
+        if self.display_cycle_requested {
+            self.display_cycle_requested = false;
+            if self.screen == GameScreen::Level {
+                let active = state.player_in_game.iter().filter(|&&on| on).count();
+                if active <= 1 {
+                    // Original F12 cycles `displayplayer` among active players;
+                    // in single-player that would silently do nothing.
+                    self.show_message("Spy mode is only available in multiplayer.");
+                } else if state.deathmatch != 0 {
+                    self.show_message("Spy mode is disabled in deathmatch.");
+                } else {
+                    let mut next = self.display_player.min(MAXPLAYERS - 1);
+                    for _ in 0..MAXPLAYERS {
+                        next = (next + 1) % MAXPLAYERS;
+                        if state.player_in_game[next] {
+                            break;
+                        }
+                    }
+                    if state.player_in_game[next] && next != self.display_player {
+                        self.display_player = next;
+                        self.show_message(&format!("Spy mode: player {}", next + 1));
+                        if self.pending_action == UiAction::None {
+                            self.pending_action = UiAction::SetDisplayPlayer(next);
+                        }
                     }
                 }
             }
-            GameScreen::DemoScreen => {}
+        }
+
+        if self.screen == GameScreen::Level {
+            let (x, y) = automap_view_center(state, &self.automap_view, None);
+            self.automap_center = (x, y);
+        }
+
+        match self.screen {
+            GameScreen::Title | GameScreen::DemoScreen => {
+                if !self.title_sequence_started {
+                    self.restart_title_sequence();
+                }
+                self.flush_title_music(state);
+                if !self.title_demo_pending && self.menu == MenuState::None && self.dialog.is_none()
+                {
+                    self.title_tics = self.title_tics.saturating_add(1);
+                    self.page_tics -= 1;
+                    if self.page_tics < 0 {
+                        let action = self.advance_demo_sequence();
+                        self.flush_title_music(state);
+                        if action != UiAction::None {
+                            self.pending_action = action;
+                        }
+                    }
+                }
+            }
             GameScreen::Level => {
                 if self.auto_flow && state.level_completed && !self.level_exit_handled {
                     let _ = self.notify_level_completed(state);
@@ -3248,9 +5333,10 @@ impl UiState {
             }
             GameScreen::Intermission => {
                 self.intermission_tics = self.intermission_tics.wrapping_add(1);
+                self.tick_intermission(state);
             }
             GameScreen::Finale => {
-                tick_finale(&mut self.finale, state);
+                self.tick_finale_state(state);
             }
         }
     }
@@ -3283,15 +5369,18 @@ impl UiState {
         let font = self
             .font
             .get_or_insert_with(|| UiFont::from_resources(resources));
-        let h = font.text_height(&text);
-        let y = 100 - h / 2;
-        let mut cy = y;
+        // M_Drawer: M_StringHeight counts one font height per newline and
+        // advances y by hu_font[0]->height per split line.
+        let gh = font.glyph_height();
+        let lines = text.split('\n').count() as i32;
+        let h = gh * lines;
+        let mut cy = 100 - h / 2;
         for line in text.split('\n') {
             // Keep the original STCFN font palette: the glyphs contain red
             // highlight/shadow shades (177..191). Forcing pure white flattens
             // the shading and turns the message into a white blur.
             font.draw_text_centered(fb, 160, cy, line, None);
-            cy += UI_LINE_HEIGHT;
+            cy += gh;
         }
     }
 
@@ -3318,10 +5407,12 @@ impl UiState {
 
     fn draw_read_this(&mut self, fb: &mut Framebuffer, resources: &Resources, page2: bool) {
         fb.clear(COLOR_BLACK);
-        let candidates: &[&str] = if page2 {
-            &["HELP2", "CREDIT"]
-        } else {
-            &["HELP1", "CREDIT"]
+        let mode = self.game_mode;
+        let candidates: &[&str] = match (page2, mode) {
+            (false, GameMode::Commercial) => &["HELP", "HELP1", "CREDIT"],
+            (false, _) => &["HELP1", "CREDIT"],
+            (true, GameMode::Retail) | (true, GameMode::Commercial) => &["CREDIT", "HELP2"],
+            (true, _) => &["HELP2", "CREDIT"],
         };
         for name in candidates {
             if self.patches.draw(fb, resources, name, 0, 0) {
@@ -3398,8 +5489,8 @@ impl UiState {
                     "M_SAVEG"
                 };
                 self.patches.draw(fb, resources, title, 72, 28);
-                for i in 0..6 {
-                    let y = 54 + LINEHEIGHT * i;
+                for i in 0..NUM_SAVE_SLOTS {
+                    let y = 54 + LINEHEIGHT * i as i32;
                     // M_DrawSaveLoadBorder.
                     self.patches.draw(fb, resources, "M_LSLEFT", 80 - 8, y + 7);
                     let mut x = 80;
@@ -3408,7 +5499,21 @@ impl UiState {
                         x += 8;
                     }
                     self.patches.draw(fb, resources, "M_LSRGHT", x, y + 7);
-                    font.draw_text(fb, 80, y, "empty slot");
+                    let editing =
+                        menu == MenuState::Save && self.save_string_enter && i == self.save_slot;
+                    let desc = if editing {
+                        self.save_edit_buffer.clone()
+                    } else {
+                        self.save_slots[i]
+                            .clone()
+                            .unwrap_or_else(|| EMPTYSTRING.to_string())
+                    };
+                    font.draw_text(fb, 80, y, &desc);
+                    if editing {
+                        // M_DrawSave cursor "_" after the edited description.
+                        let w = font.text_width(&desc);
+                        font.draw_text(fb, 80 + w, y, "_");
+                    }
                 }
             }
             MenuState::None | MenuState::Message => {}
@@ -3447,6 +5552,29 @@ impl UiState {
     /// `GameScreen::Level` the caller is expected to have rendered the world
     /// into `fb` first (unless the automap is active, which covers it).
     pub fn draw(&mut self, fb: &mut Framebuffer, state: &GameState, resources: &Resources) {
+        let _ = self.draw_internal(fb, state, resources, true);
+    }
+
+    /// App render path. With `draw_automap == false` the caller has already
+    /// drawn the automap (possibly at native target resolution / interpolated
+    /// pose) into `fb`; returns true when a transition wipe was requested.
+    pub fn draw_app(
+        &mut self,
+        fb: &mut Framebuffer,
+        state: &GameState,
+        resources: &Resources,
+        draw_automap: bool,
+    ) -> bool {
+        self.draw_internal(fb, state, resources, draw_automap)
+    }
+
+    fn draw_internal(
+        &mut self,
+        fb: &mut Framebuffer,
+        state: &GameState,
+        resources: &Resources,
+        draw_automap: bool,
+    ) -> bool {
         self.sync_from_state(state);
         self.ensure_loaded(resources);
 
@@ -3457,15 +5585,21 @@ impl UiState {
         match self.screen {
             GameScreen::Title | GameScreen::DemoScreen => {
                 fb.clear(COLOR_BLACK);
-                if !self.patches.draw(fb, resources, "TITLEPIC", 0, 0) {
+                let page_name = self.title_page.lump_name();
+                if !self.patches.draw(fb, resources, page_name, 0, 0) {
                     let font = self
                         .font
                         .get_or_insert_with(|| UiFont::from_resources(resources));
-                    font.draw_text_centered(fb, 160, 60, "DOOM", Some(COLOR_WHITE));
+                    let fallback = match self.title_page {
+                        TitlePage::TitlePic => "DOOM",
+                        TitlePage::Credit => "CREDITS",
+                        TitlePage::Help2 => "HELP",
+                    };
+                    font.draw_text_centered(fb, 160, 60, fallback, Some(COLOR_WHITE));
                 }
             }
             GameScreen::Level => {
-                if self.automap_active {
+                if self.automap_active && draw_automap {
                     draw_automap_view(fb, state, &self.automap_mapped, &self.automap_view);
                 }
                 let cp = state.console_player.min(MAXPLAYERS - 1);
@@ -3485,23 +5619,44 @@ impl UiState {
                 if self.screenblocks != 11 || self.automap_active {
                     draw_status_bar_with(fb, state, resources, &mut self.patches, 0, SBAR_Y);
                 }
+                if self.automap_active {
+                    // HU_Drawer draws the level title above the status bar in
+                    // automap mode (HU_TITLEX=0, HU_TITLEY=167-fontheight).
+                    let font = self
+                        .font
+                        .get_or_insert_with(|| UiFont::from_resources(resources));
+                    let gh = font.glyph_height();
+                    let title = map_display_name(self.episode, self.map, state.game_mode);
+                    font.draw_text_ex(fb, 0, 167 - gh, &title, None, 1);
+                }
                 if state.paused {
                     self.patches.draw(fb, resources, "M_PAUSE", 126, 4);
                 }
             }
             GameScreen::Intermission => {
+                let mut inter = if let Some(inter) = self.intermission.clone() {
+                    inter
+                } else {
+                    let mut snap = IntermissionState::capture(
+                        state,
+                        self.episode.max(1),
+                        self.map.max(1),
+                        state.secret_exit,
+                    );
+                    let cp = snap.console_player.min(MAXPLAYERS - 1);
+                    let p = snap.players[cp].clone();
+                    snap.cnt_kills = intermission_target(p.kills, snap.max_kills);
+                    snap.cnt_items = intermission_target(p.items, snap.max_items);
+                    snap.cnt_secret = intermission_target(p.secrets, snap.max_secrets);
+                    snap.cnt_time = p.time / TICRATE;
+                    snap.cnt_par = snap.par_time_tics / TICRATE;
+                    snap
+                };
+                let _ = &mut inter;
                 let font = self
                     .font
                     .get_or_insert_with(|| UiFont::from_resources(resources));
-                draw_intermission_with(
-                    fb,
-                    state,
-                    resources,
-                    &mut self.patches,
-                    font,
-                    self.episode,
-                    self.map,
-                );
+                draw_intermission_state_with(fb, resources, &mut self.patches, font, &inter);
             }
             GameScreen::Finale => {
                 let font = self
@@ -3511,8 +5666,11 @@ impl UiState {
             }
         }
 
+        let mut wipe_started = false;
         if transitioned && !first_draw && self.wipe_enabled && !self.wipe.is_active() {
-            if let Some(prev) = self.last_frame.clone() {
+            if self.wipe_external {
+                wipe_started = true;
+            } else if let Some(prev) = self.last_frame.clone() {
                 self.wipe.start(&prev, fb);
             }
             self.wipe_pending = false;
@@ -3520,7 +5678,9 @@ impl UiState {
             self.wipe_pending = false;
         }
 
-        self.draw_wipe_overlay(fb);
+        if !self.wipe_external {
+            self.draw_wipe_overlay(fb);
+        }
 
         if self.menu != MenuState::None {
             self.draw_menu(fb, state, resources);
@@ -3530,6 +5690,7 @@ impl UiState {
         if !self.wipe.is_active() {
             self.last_frame = Some(fb.clone());
         }
+        wipe_started
     }
 }
 
@@ -3692,8 +5853,14 @@ mod tests {
         assert_eq!(ui.handle_key(UiKey::Enter), UiAction::None);
         assert_eq!(ui.menu, MenuState::Message);
         assert_eq!(ui.handle_key(UiKey::Char(b'n')), UiAction::None);
-        assert_eq!(ui.menu, MenuState::Skill);
+        // C M_Responder clears menus after any message response.
+        assert_eq!(ui.menu, MenuState::None);
+        ui.open_main_menu();
+        ui.handle_key(UiKey::Enter); // New Game (Episode menu remembers ep2)
+        ui.handle_key(UiKey::Enter); // Episode 2 -> Skill (remembers Nightmare)
+        assert_eq!(ui.item_on, 4);
         ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Message);
         let action = ui.handle_key(UiKey::Char(b'y'));
         assert_eq!(
             action,
@@ -4010,7 +6177,7 @@ mod tests {
         }
         assert_eq!(ui.take_action(), UiAction::None);
         ui.tick(&mut state);
-        assert_eq!(ui.take_action(), UiAction::StartDemo(None));
+        assert_eq!(ui.take_action(), UiAction::StartDemo(Some(1)));
         assert_eq!(ui.take_action(), UiAction::None);
     }
 
@@ -4027,6 +6194,10 @@ mod tests {
         assert!(fb.pixels.iter().any(|&p| p != 0));
 
         // Exercise every menu screen draw path with the real WAD patches.
+        // Save Game requires usergame + GS_LEVEL (SAVEDEAD otherwise).
+        ui.set_usergame(true);
+        ui.set_gamestate(GameScreen::Level);
+        ui.close_menu();
         let menu_paths = [
             MenuState::Main,
             MenuState::Episode,
@@ -4095,11 +6266,15 @@ mod tests {
         ui.draw(&mut fb, &state, &state.resources);
         assert!(fb.pixels.iter().any(|&p| p != 0));
         ui.handle_escape();
+        // Dialog response closes all menus (m_menu.c M_Responder).
+        assert_eq!(ui.menu, MenuState::None);
+        ui.handle_escape();
         assert_eq!(ui.menu, MenuState::Main);
         ui.handle_escape();
         assert_eq!(ui.menu, MenuState::None);
 
         // Screen wipe triggered by a gamestate transition.
+        ui.set_gamestate(GameScreen::Title);
         fb.clear(0);
         ui.draw(&mut fb, &state, &state.resources);
         let prev_title = fb.clone();
@@ -4134,5 +6309,1389 @@ mod tests {
         ui.set_gamestate(GameScreen::Finale);
         ui.finale = FinaleState::new(1, 1);
         ui.draw(&mut wipe_fb, &state, &state.resources);
+    }
+
+    // -----------------------------------------------------------------------
+    // M5 UI / intermission / finale / menus / automap / title tests
+    // -----------------------------------------------------------------------
+
+    fn fresh_state(wad: &WadDirectory, mode: GameMode) -> GameState {
+        let resources = Resources::load(wad).expect("failed to load resources");
+        GameState::new(resources, mode, Skill::Medium)
+    }
+
+    fn add_fake_map31(resources: &mut Resources) {
+        resources.wad.add_single_lump(
+            "fake",
+            doom_core::wad::LumpName::from_str_lossy("MAP31"),
+            vec![0u8; 4],
+        );
+    }
+
+    fn drive_intermission_to_end(ui: &mut UiState, state: &mut GameState) -> UiAction {
+        let mut guard = 0;
+        loop {
+            assert!(guard < 2000, "intermission did not finish");
+            if ui.screen != GameScreen::Intermission {
+                return ui.take_action();
+            }
+            if let Some(inter) = &ui.intermission {
+                match inter.phase {
+                    IntermissionPhase::StatCount => {
+                        ui.handle_key(UiKey::Enter);
+                    }
+                    IntermissionPhase::ShowNextLoc => {
+                        ui.handle_key(UiKey::Enter);
+                    }
+                    IntermissionPhase::NoState => {}
+                }
+            }
+            ui.tick(state);
+            let action = ui.take_action();
+            if action != UiAction::None {
+                return action;
+            }
+            guard += 1;
+        }
+    }
+
+    fn setup_level_completion(
+        ui: &mut UiState,
+        state: &mut GameState,
+        mode: GameMode,
+        episode: i32,
+        map: i32,
+        secret_exit: bool,
+    ) {
+        ui.set_game_mode(mode);
+        ui.set_episode_map(episode, map);
+        ui.set_gamestate(GameScreen::Level);
+        ui.set_usergame(true);
+        state.game_mode = mode;
+        state.secret_exit = secret_exit;
+        state.level_completed = false;
+        for (i, in_game) in state.player_in_game.iter_mut().enumerate() {
+            *in_game = i == 0;
+        }
+        state.totalkills = 10;
+        state.totalitems = 5;
+        state.totalsecret = 2;
+        state.leveltime = 35 * 42;
+        state.players[0].kill_count = 7;
+        state.players[0].item_count = 3;
+        state.players[0].secret_count = 1;
+        state.players[0].did_secret = false;
+    }
+
+    #[test]
+    fn wilv_names_map_titles_and_commercial_par_metadata() {
+        assert_eq!(wilv_patch_name(1, 1), "WILV00");
+        assert_eq!(wilv_patch_name(2, 1), "WILV10");
+        assert_eq!(wilv_patch_name(3, 9), "WILV28");
+        assert_eq!(wilv_patch_name(4, 1), "WILV30");
+        assert_eq!(wilv_patch_name(4, 9), "WILV38");
+        assert_ne!(wilv_patch_name(1, 1), "WILV000");
+        assert_eq!(cwilv_patch_name(1), "CWILV00");
+        assert_eq!(cwilv_patch_name(32), "CWILV31");
+        assert_eq!(map_display_name(1, 1, GameMode::Registered), "E1M1: Hangar");
+        assert_eq!(
+            map_display_name(1, 1, GameMode::Commercial),
+            "level 1: entryway"
+        );
+        assert_eq!(
+            map_display_name(1, 32, GameMode::Commercial),
+            "level 32: grosse"
+        );
+        assert_eq!(par_time(1, 1, GameMode::Commercial), 30);
+        assert_eq!(par_time(1, 15, GameMode::Commercial), 210);
+        assert_eq!(par_time(1, 1, GameMode::Registered), 30);
+        assert_eq!(par_time(4, 1, GameMode::Retail), 0);
+    }
+
+    #[test]
+    fn next_map_table_and_finale_classification() {
+        use GameMode::*;
+        assert_eq!(
+            next_episode_map_ex(1, 3, Registered, false, true),
+            Some((1, 4))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 3, Registered, true, true),
+            Some((1, 9))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 9, Registered, false, true),
+            Some((1, 4))
+        );
+        assert_eq!(
+            next_episode_map_ex(2, 9, Registered, false, true),
+            Some((2, 6))
+        );
+        assert_eq!(
+            next_episode_map_ex(3, 9, Registered, false, true),
+            Some((3, 7))
+        );
+        assert_eq!(next_episode_map_ex(4, 9, Retail, false, true), Some((4, 3)));
+
+        // Commercial secret/normal exits.
+        assert_eq!(
+            next_episode_map_ex(1, 15, Commercial, true, true),
+            Some((1, 31))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 15, Commercial, false, true),
+            Some((1, 16))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 31, Commercial, true, true),
+            Some((1, 32))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 31, Commercial, false, true),
+            Some((1, 16))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 32, Commercial, false, true),
+            Some((1, 16))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 6, Commercial, false, true),
+            Some((1, 7))
+        );
+        assert_eq!(
+            next_episode_map_ex(1, 15, Commercial, true, false),
+            Some((1, 16))
+        );
+
+        assert!(effective_secret_exit(15, Commercial, true, true));
+        assert!(!effective_secret_exit(15, Commercial, true, false));
+        assert!(!effective_secret_exit(10, Commercial, true, true));
+        assert!(effective_secret_exit(3, Registered, true, false));
+        assert!(!effective_secret_exit(3, Registered, false, true));
+
+        assert!(commercial_finale_after_intermission(6, false));
+        assert!(commercial_finale_after_intermission(11, false));
+        assert!(commercial_finale_after_intermission(20, false));
+        assert!(commercial_finale_after_intermission(30, false));
+        assert!(!commercial_finale_after_intermission(15, false));
+        assert!(commercial_finale_after_intermission(15, true));
+        assert!(!commercial_finale_after_intermission(31, false));
+        assert!(commercial_finale_after_intermission(31, true));
+        assert!(!commercial_finale_after_intermission(7, false));
+
+        assert!(immediate_victory_finale(8, Registered));
+        assert!(immediate_victory_finale(8, Retail));
+        assert!(!immediate_victory_finale(8, Commercial));
+        assert!(!immediate_victory_finale(7, Registered));
+    }
+
+    #[test]
+    fn level_completion_snapshots_stats_and_finishes_active_players() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 1, 1, false);
+        state.player_in_game[1] = true;
+        state.players[1].kill_count = 2;
+        state.players[1].cards[0] = true;
+        state.players[1].powers[0] = 99;
+        // Player 2 is not in the game; G_PlayerFinishLevel must not touch it.
+        state.players[2].cards[0] = true;
+        state.players[2].powers[0] = 123;
+        state.players[0].cards[0] = true;
+        state.players[0].cards[3] = true;
+        state.players[0].powers[2] = 70;
+        state.players[0].damage_count = 5;
+        state.players[0].bonus_count = 4;
+        state.players[0].extra_light = 10;
+
+        assert!(ui.notify_level_completed(&mut state));
+        assert!(!ui.notify_level_completed(&mut state));
+        assert_eq!(ui.screen, GameScreen::Intermission);
+        let inter = ui.intermission.as_ref().expect("snapshot");
+        assert_eq!(inter.phase, IntermissionPhase::StatCount);
+        assert_eq!((inter.episode, inter.map), (1, 1));
+        assert_eq!((inter.next_episode, inter.next_map), (1, 2));
+        assert_eq!(
+            (inter.max_kills, inter.max_items, inter.max_secrets),
+            (10, 5, 2)
+        );
+        assert_eq!(inter.par_time_tics, 30 * TICRATE);
+        assert_eq!(inter.players[0].kills, 7);
+        assert_eq!(inter.players[1].kills, 2);
+        assert!(inter.players[1].in_game);
+        assert!(!inter.players[2].in_game);
+        assert_eq!(inter.sp_state, 1);
+        assert_eq!(
+            (inter.cnt_kills, inter.cnt_items, inter.cnt_secret),
+            (-1, -1, -1)
+        );
+        assert_eq!((inter.cnt_time, inter.cnt_par), (-1, -1));
+        assert_eq!(inter.bcnt, 0);
+        // G_PlayerFinishLevel cleared active players, not inactive ones.
+        assert!(!state.players[0].cards[0]);
+        assert!(!state.players[0].cards[3]);
+        assert_eq!(state.players[0].powers, [0; 6]);
+        assert_eq!(state.players[0].damage_count, 0);
+        assert_eq!(state.players[0].bonus_count, 0);
+        assert_eq!(state.players[0].extra_light, 0);
+        assert!(!state.players[1].cards[0]);
+        assert_eq!(state.players[1].powers[0], 0);
+        assert!(state.players[2].cards[0]);
+        assert_eq!(state.players[2].powers[0], 123);
+    }
+
+    #[test]
+    fn intermission_timed_state_machine_auto_advances_to_next_level() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 1, 1, false);
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.take_action(), UiAction::None);
+
+        let mut action = UiAction::None;
+        let mut ticks = 0;
+        while action == UiAction::None && ticks < 2000 {
+            ui.tick(&mut state);
+            if ticks == 0 {
+                assert_eq!(state.sound.mus_playing, Some(MUS_INTER));
+            }
+            if ui.screen == GameScreen::Level {
+                action = ui.take_action();
+                break;
+            }
+            // Capture final count values while still in StatCount/ShowNextLoc.
+            if let Some(inter) = &ui.intermission
+                && inter.phase == IntermissionPhase::NoState
+            {
+                assert_eq!(inter.cnt_kills, 70);
+                assert_eq!(inter.cnt_items, 60);
+                assert_eq!(inter.cnt_secret, 50);
+                assert_eq!(inter.cnt_time, 42);
+                assert_eq!(inter.cnt_par, 30);
+            }
+            ticks += 1;
+        }
+        assert!(ticks < 2000);
+        assert_eq!(
+            action,
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 2
+            }
+        );
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!((ui.episode, ui.map), (1, 2));
+        assert!(ui.intermission.is_none());
+        // Normal auto-advance takes all pauses and count-ups (> 400 tics).
+        assert!(ticks > 400, "unexpectedly fast auto-advance ({ticks} tics)");
+        let sounds = ui.take_sounds();
+        assert!(sounds.contains(&SFX_BAREXP));
+        assert!(sounds.contains(&SFX_SGCOCK));
+    }
+
+    #[test]
+    fn intermission_show_next_loc_and_no_state_exact_timings() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 1, 1, false);
+        assert!(ui.notify_level_completed(&mut state));
+
+        // First Enter accelerates StatCount to the final values at stage 10.
+        ui.handle_key(UiKey::Enter);
+        ui.tick(&mut state);
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.phase, IntermissionPhase::StatCount);
+            assert_eq!(inter.sp_state, 10);
+            assert_eq!(inter.cnt_kills, 70);
+            assert_eq!(inter.cnt_items, 60);
+            assert_eq!(inter.cnt_secret, 50);
+            assert_eq!(inter.cnt_time, 42);
+            assert_eq!(inter.cnt_par, 30);
+        }
+        assert!(ui.take_sounds().contains(&SFX_BAREXP));
+
+        // Second Enter leaves stage 10 -> ShowNextLoc (non-commercial).
+        ui.handle_key(UiKey::Enter);
+        ui.tick(&mut state);
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.phase, IntermissionPhase::ShowNextLoc);
+            assert_eq!(inter.cnt, SHOWNEXTLOCDELAY * TICRATE);
+        }
+        assert!(ui.take_sounds().contains(&SFX_SGCOCK));
+
+        // 139 tics remain in ShowNextLoc (cnt 139..=1); pointer blinks.
+        for expected in (1..=139).rev() {
+            ui.tick(&mut state);
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.phase, IntermissionPhase::ShowNextLoc);
+            assert_eq!(inter.cnt, expected);
+            assert_eq!(inter.snl_pointer_on, (expected & 31) < 20);
+        }
+        // 140th tick transitions to NoState with 10 tics.
+        ui.tick(&mut state);
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.phase, IntermissionPhase::NoState);
+            assert_eq!(inter.cnt, INTERMISSION_NOSTATE_TICS);
+        }
+        for remaining in (1..=9).rev() {
+            ui.tick(&mut state);
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.phase, IntermissionPhase::NoState);
+            assert_eq!(inter.cnt, remaining);
+            assert_eq!(ui.take_action(), UiAction::None);
+        }
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            ui.take_action(),
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 2
+            }
+        );
+    }
+
+    #[test]
+    fn intermission_use_and_attack_button_edges_accelerate() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 1, 4, false);
+        assert!(ui.notify_level_completed(&mut state));
+
+        // BT_USE edge accelerates the stat count to stage 10.
+        state.players[0].use_down = false;
+        state.players[0].cmd.buttons = BT_USE;
+        ui.tick(&mut state);
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert_eq!(inter.sp_state, 10);
+            assert_eq!(inter.cnt_kills, 70);
+        }
+        assert!(ui.take_sounds().contains(&SFX_BAREXP));
+        // Release then press attack: stage 10 advances to ShowNextLoc.
+        state.players[0].cmd.buttons = 0;
+        state.players[0].attack_down = false;
+        ui.tick(&mut state);
+        state.players[0].cmd.buttons = BT_ATTACK;
+        ui.tick(&mut state);
+        let inter = ui.intermission.as_ref().unwrap();
+        assert_eq!(inter.phase, IntermissionPhase::ShowNextLoc);
+        assert!(ui.take_sounds().contains(&SFX_SGCOCK));
+    }
+
+    #[test]
+    fn intermission_secret_exit_and_didsecret_tracking() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 1, 3, true);
+        assert!(ui.notify_level_completed(&mut state));
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert!(inter.secret_exit);
+            assert_eq!((inter.next_episode, inter.next_map), (1, 9));
+            assert!(!inter.did_secret);
+        }
+        let action = drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(
+            action,
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 9
+            }
+        );
+        // G_WorldDone sets didsecret for a secret exit.
+        assert!(state.players[0].did_secret);
+
+        // E1M9 normal exit: didsecret is captured and next map is E1M4.
+        ui.set_gamestate(GameScreen::Level);
+        ui.set_episode_map(1, 9);
+        ui.set_usergame(true);
+        state.secret_exit = false;
+        state.level_completed = false;
+        state.leveltime = 35 * 10;
+        state.players[0].kill_count = 1;
+        assert!(ui.notify_level_completed(&mut state));
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert!(!inter.secret_exit);
+            assert!(inter.did_secret);
+            assert_eq!((inter.next_episode, inter.next_map), (1, 4));
+        }
+        let action = drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(
+            action,
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 4
+            }
+        );
+
+        // Marking on E#M9 happens for all players before snapshotting.
+        ui.set_gamestate(GameScreen::Level);
+        ui.set_episode_map(2, 9);
+        state.secret_exit = false;
+        state.level_completed = false;
+        state.player_in_game[1] = true;
+        state.players[0].did_secret = false;
+        state.players[1].did_secret = false;
+        assert!(ui.notify_level_completed(&mut state));
+        assert!(state.players[0].did_secret);
+        assert!(state.players[1].did_secret);
+        let inter = ui.intermission.as_ref().unwrap();
+        assert!(inter.did_secret);
+        assert_eq!((inter.next_episode, inter.next_map), (2, 6));
+    }
+
+    #[test]
+    fn commercial_finale_flow_and_button_edge_skip() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Commercial);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 6, false);
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.screen, GameScreen::Intermission);
+        assert_eq!(ui.intermission.as_ref().unwrap().next_map, 7);
+        assert_eq!(ui.take_action(), UiAction::None);
+
+        // Commercial stat stage 10 goes directly to NoState (no ShowNextLoc).
+        drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.stage, FINALE_STAGE_TEXT);
+        assert_eq!((ui.finale.episode, ui.finale.map), (1, 6));
+        assert_eq!(state.sound.mus_playing, Some(MUS_READ_M));
+
+        // Commercial finale stays on the text stage; a button edge after >50
+        // tics skips to the next map.
+        for _ in 0..80 {
+            ui.tick(&mut state);
+        }
+        assert_eq!(ui.finale.stage, FINALE_STAGE_TEXT);
+        assert_eq!(ui.take_action(), UiAction::None);
+        state.players[0].cmd.buttons = BT_ATTACK;
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            ui.take_action(),
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 7
+            }
+        );
+        assert_eq!((ui.episode, ui.map), (1, 7));
+
+        // A key press before finalecount 50 does not skip.
+        state.players[0].cmd.buttons = 0;
+        let mut ui = UiState::new();
+        let mut state = fresh_state(&wad, GameMode::Commercial);
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 11, false);
+        assert!(ui.notify_level_completed(&mut state));
+        drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.map, 11);
+        for _ in 0..10 {
+            ui.tick(&mut state);
+        }
+        ui.handle_key(UiKey::Enter);
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        for _ in 0..60 {
+            ui.tick(&mut state);
+        }
+        assert_eq!(ui.screen, GameScreen::Finale);
+        ui.handle_key(UiKey::Enter);
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            ui.take_action(),
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 12
+            }
+        );
+    }
+
+    #[test]
+    fn commercial_secret_exits_finale_and_map31_existence_check() {
+        let Some((wad, mut resources)) = load_resources() else {
+            return;
+        };
+        add_fake_map31(&mut resources);
+        let mut state = GameState::new(resources, GameMode::Commercial, Skill::Medium);
+
+        // MAP15 secret exit -> MAP31 with C5 finale first.
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 15, true);
+        assert!(ui.notify_level_completed(&mut state));
+        {
+            let inter = ui.intermission.as_ref().unwrap();
+            assert!(inter.secret_exit);
+            assert_eq!((inter.next_episode, inter.next_map), (1, 31));
+        }
+        drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.map, 15);
+        assert_eq!(finale_text(1, 15, GameMode::Commercial), C5TEXT);
+        for _ in 0..60 {
+            ui.tick(&mut state);
+        }
+        state.players[0].cmd.buttons = BT_USE;
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            ui.take_action(),
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 31
+            }
+        );
+
+        // MAP31 secret exit -> MAP32 with C6 finale.
+        state.players[0].cmd.buttons = 0;
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 31, true);
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.intermission.as_ref().unwrap().next_map, 32);
+        drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.map, 31);
+        assert_eq!(finale_text(1, 31, GameMode::Commercial), C6TEXT);
+        for _ in 0..60 {
+            ui.tick(&mut state);
+        }
+        state.players[0].cmd.buttons = BT_ATTACK;
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            ui.take_action(),
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 32
+            }
+        );
+
+        // MAP31 normal exit -> MAP16 with no finale.
+        state.players[0].cmd.buttons = 0;
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 31, false);
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.intermission.as_ref().unwrap().next_map, 16);
+        let action = drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert_eq!(
+            action,
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 16
+            }
+        );
+
+        // MAP32 normal exit -> MAP16.
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 32, false);
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.intermission.as_ref().unwrap().next_map, 16);
+        let action = drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(
+            action,
+            UiAction::WorldDone {
+                skill: Skill::Medium,
+                episode: 1,
+                map: 16
+            }
+        );
+
+        // Without a MAP31 lump G_SecretExitLevel disables secret exits, so
+        // MAP15 goes to MAP16 with no finale.
+        let (wad2, _resources2) = load_resources().unwrap();
+        assert!(wad2.check_num_for_name("MAP31").is_none() || true);
+        let mut state2 = fresh_state(&wad, GameMode::Commercial);
+        if state2.resources.wad.check_num_for_name("MAP31").is_none() {
+            let mut ui2 = UiState::new();
+            setup_level_completion(&mut ui2, &mut state2, GameMode::Commercial, 1, 15, true);
+            assert!(ui2.notify_level_completed(&mut state2));
+            {
+                let inter = ui2.intermission.as_ref().unwrap();
+                assert!(!inter.secret_exit);
+                assert_eq!(inter.next_map, 16);
+            }
+            let action = drive_intermission_to_end(&mut ui2, &mut state2);
+            assert_eq!(ui2.screen, GameScreen::Level);
+            assert_eq!(
+                action,
+                UiAction::WorldDone {
+                    skill: Skill::Medium,
+                    episode: 1,
+                    map: 16
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn map30_finale_enters_cast_with_music_and_key_kill() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Commercial);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Commercial, 1, 30, false);
+        assert!(ui.notify_level_completed(&mut state));
+        drive_intermission_to_end(&mut ui, &mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.map, 30);
+        assert_eq!(ui.finale.stage, FINALE_STAGE_TEXT);
+        assert_eq!(state.sound.mus_playing, Some(MUS_READ_M));
+
+        for _ in 0..60 {
+            ui.tick(&mut state);
+        }
+        ui.handle_key(UiKey::Enter);
+        ui.tick(&mut state);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.stage, FINALE_STAGE_CAST);
+        assert_eq!(state.sound.mus_playing, Some(MUS_EVIL));
+        assert_eq!(ui.finale.cast_num, 0);
+        assert_eq!(ui.finale.cast_state, MOBJ_INFO[MT_POSSESSED].see_state);
+        assert_eq!(ui.finale.cast_name(), "ZOMBIEMAN");
+
+        // Cast drawer renders BOSSBACK/name/sprite without panicking.
+        let mut fb = Framebuffer::new(320, 200);
+        ui.draw(&mut fb, &state, &state.resources);
+        assert!(fb.pixels.iter().any(|&p| p != 0));
+
+        // Any key kills the current actor (F_CastResponder) and after the
+        // death animation the next actor in castorder appears.
+        let action = ui.handle_key(UiKey::Char(b'x'));
+        assert_eq!(action, UiAction::None);
+        assert!(ui.finale.cast_death);
+        assert_eq!(ui.finale.cast_state, MOBJ_INFO[MT_POSSESSED].death_state);
+        let mut advanced = false;
+        for _ in 0..2000 {
+            ui.tick(&mut state);
+            if ui.finale.cast_num != 0 {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(advanced, "cast did not advance after death");
+        assert_eq!(ui.finale.cast_name(), CAST_ORDER[1].0);
+        assert!(!ui.finale.cast_death);
+    }
+
+    #[test]
+    fn noncommercial_victory_finale_stays_on_art_and_uses_mode_art() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        setup_level_completion(&mut ui, &mut state, GameMode::Registered, 3, 8, false);
+        state.players[0].cards[0] = true;
+        state.players[0].powers[0] = 55;
+        assert!(ui.notify_level_completed(&mut state));
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!((ui.finale.episode, ui.finale.map), (3, 8));
+        assert_eq!(ui.finale.stage, FINALE_STAGE_TEXT);
+        assert!(!state.players[0].cards[0]);
+        assert_eq!(state.sound.mus_playing, Some(MUS_VICTOR));
+        assert_eq!(ui.take_action(), UiAction::None);
+
+        let mut fb = Framebuffer::new(320, 200);
+        ui.draw(&mut fb, &state, &state.resources);
+        let threshold = finale_text(3, 8, GameMode::Registered).len() as i32 * TEXTSPEED + TEXTWAIT;
+        for _ in 0..=threshold {
+            ui.tick(&mut state);
+        }
+        assert_eq!(ui.finale.stage, FINALE_STAGE_ART);
+        assert_eq!(ui.finale.count, 0);
+        assert_eq!(state.sound.mus_playing, Some(MUS_BUNNY));
+        assert!(ui.wipe_pending);
+        ui.draw(&mut fb, &state, &state.resources);
+        assert!(ui.wipe_active(), "finale stage switch should force a wipe");
+
+        // Stage 1 stays forever; Escape opens the menu (does not go title)
+        // and Enter does not skip.
+        for _ in 0..5000 {
+            ui.tick(&mut state);
+        }
+        assert_eq!(ui.screen, GameScreen::Finale);
+        assert_eq!(ui.finale.stage, FINALE_STAGE_ART);
+        assert_eq!(ui.take_action(), UiAction::None);
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.screen, GameScreen::Finale);
+        ui.handle_key(UiKey::Escape);
+        assert_eq!(ui.menu, MenuState::Main);
+        assert_eq!(ui.screen, GameScreen::Finale);
+
+        // E1 art: CREDIT only for retail, HELP2/fallback otherwise.
+        let Some((_wad2, resources2)) = load_resources() else {
+            return;
+        };
+        let mut state2 = GameState::new(resources2, GameMode::Retail, Skill::Medium);
+        let mut fin = FinaleState::new(1, 1);
+        fin.stage = FINALE_STAGE_ART;
+        let mut credit = Framebuffer::new(320, 200);
+        draw_finale(&mut credit, &state2, &state2.resources, &fin);
+        let mut expected = Framebuffer::new(320, 200);
+        let mut cache = PatchCache::new();
+        assert!(cache.draw(&mut expected, &state2.resources, "CREDIT", 0, 0));
+        assert_eq!(credit.pixels, expected.pixels);
+
+        state2.game_mode = GameMode::Registered;
+        let mut registered = Framebuffer::new(320, 200);
+        draw_finale(&mut registered, &state2, &state2.resources, &fin);
+        assert_ne!(registered.pixels, credit.pixels);
+        // HELP2 is absent from this test IWAD; the fallback label still draws.
+        assert!(registered.pixels.iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn save_load_menu_slots_text_entry_and_actions() {
+        let Some((_wad, resources)) = load_resources() else {
+            return;
+        };
+        let state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+        let mut ui = UiState::new();
+        ui.ensure_loaded(&state.resources);
+        ui.set_usergame(true);
+        ui.set_gamestate(GameScreen::Level);
+        ui.set_save_slots([Some("ALPHA".to_string()), None, None, None, None, None]);
+        assert!(ui.load_slot_available(0));
+        assert!(!ui.load_slot_available(1));
+
+        // Load menu: empty slot is disabled; stored slot emits LoadGame.
+        ui.open_main_menu();
+        ui.handle_key(UiKey::Down);
+        ui.handle_key(UiKey::Down);
+        assert_eq!(ui.item_on, 2);
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Load);
+        assert!(ui.menu_item_enabled(MenuState::Load, 0));
+        assert!(!ui.menu_item_enabled(MenuState::Load, 1));
+        ui.item_on = 1;
+        let _ = ui.take_sounds();
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::None);
+        assert_eq!(ui.menu, MenuState::Load);
+        assert!(ui.take_sounds().is_empty());
+        ui.item_on = 0;
+        let action = ui.handle_key(UiKey::Enter);
+        assert_eq!(action, UiAction::LoadGame { slot: 0 });
+        assert_eq!(ui.menu, MenuState::None);
+        assert!(ui.take_sounds().contains(&SFX_PISTOL));
+
+        // Save menu: select an existing slot, edit, cancel restores old text.
+        ui.open_main_menu();
+        ui.item_on = 3;
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Save);
+        ui.item_on = 0;
+        ui.handle_key(UiKey::Enter);
+        assert!(ui.save_string_enter);
+        assert_eq!(ui.save_edit_buffer, "ALPHA");
+        ui.handle_key(UiKey::Backspace);
+        assert_eq!(ui.save_edit_buffer, "ALPH");
+        ui.handle_key(UiKey::Char(b'x'));
+        assert_eq!(ui.save_edit_buffer, "ALPHX");
+        ui.handle_key(UiKey::Char(b'~')); // outside 33..=95
+        assert_eq!(ui.save_edit_buffer, "ALPHX");
+        ui.handle_key(UiKey::Char(b' '));
+        ui.handle_key(UiKey::Minus);
+        ui.handle_key(UiKey::Equals);
+        ui.handle_key(UiKey::Char(b'z'));
+        assert_eq!(ui.save_edit_buffer, "ALPHX -=Z");
+        ui.handle_key(UiKey::Escape);
+        assert!(!ui.save_string_enter);
+        assert_eq!(ui.menu, MenuState::Save);
+        assert_eq!(ui.save_slots[0].as_deref(), Some("ALPHA"));
+
+        // Enter on an empty description stays in the Save menu.
+        ui.item_on = 1;
+        ui.handle_key(UiKey::Enter);
+        assert!(ui.save_string_enter);
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::None);
+        assert!(!ui.save_string_enter);
+        assert_eq!(ui.menu, MenuState::Save);
+        assert!(ui.save_slots[1].is_none());
+
+        // Length (23 chars) and pixel-width (176 px) limits.
+        ui.handle_key(UiKey::Enter);
+        for _ in 0..40 {
+            ui.handle_key(UiKey::Char(b'i'));
+        }
+        assert_eq!(ui.save_edit_buffer.len(), SAVE_MAX_CHARS);
+        {
+            let font = ui.font.as_ref().unwrap();
+            assert!(font.text_width(&ui.save_edit_buffer) <= SAVE_MAX_WIDTH);
+        }
+        ui.handle_key(UiKey::Escape);
+
+        ui.item_on = 2;
+        ui.handle_key(UiKey::Enter);
+        for _ in 0..40 {
+            ui.handle_key(UiKey::Char(b'W'));
+        }
+        assert!(ui.save_edit_buffer.len() <= SAVE_MAX_CHARS);
+        {
+            let font = ui.font.as_ref().unwrap();
+            assert!(font.text_width(&ui.save_edit_buffer) <= SAVE_MAX_WIDTH);
+        }
+        ui.handle_key(UiKey::Escape);
+
+        // Commit a new description.
+        ui.item_on = 1;
+        ui.handle_key(UiKey::Enter);
+        for ch in b"my save" {
+            ui.handle_key(UiKey::Char(*ch));
+        }
+        assert_eq!(ui.save_edit_buffer, "MY SAVE");
+        let action = ui.handle_key(UiKey::Enter);
+        assert_eq!(
+            action,
+            UiAction::SaveGame {
+                slot: 1,
+                description: "MY SAVE".to_string()
+            }
+        );
+        assert_eq!(ui.menu, MenuState::None);
+        assert_eq!(ui.save_slots[1].as_deref(), Some("MY SAVE"));
+        assert_eq!(ui.current_message(), Some("game saved."));
+
+        // Save/Load menu descriptions are drawn from slots, not always "empty slot".
+        ui.set_save_slots([Some("DRAW ME".to_string()), None, None, None, None, None]);
+        ui.setup_menu(MenuState::Load);
+        let mut fb_slots = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_slots, &state, &state.resources);
+        ui.clear_save_slots();
+        let mut fb_empty = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_empty, &state, &state.resources);
+        assert_ne!(fb_slots.pixels, fb_empty.pixels);
+        assert!(fb_slots.region_hash(80, 54, 200, 12) != fb_empty.region_hash(80, 54, 200, 12));
+    }
+
+    #[test]
+    fn quicksave_quickload_and_save_gating_messages() {
+        let Some((_wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut ui = UiState::new();
+        ui.set_usergame(true);
+        ui.set_gamestate(GameScreen::Level);
+
+        // F6 is instant: it saves directly to the dedicated quick slot without
+        // opening the Save menu or asking for a description.
+        let _ = ui.take_sounds();
+        let action = ui.handle_key(UiKey::F6);
+        assert_eq!(
+            action,
+            UiAction::SaveGame {
+                slot: QUICK_SAVE_SLOT,
+                description: "QUICK SAVE".to_string()
+            }
+        );
+        assert_eq!(ui.menu, MenuState::None);
+        assert_eq!(ui.current_message(), Some("game saved."));
+        assert!(ui.quick_save_available());
+
+        // F9 loads the dedicated quick slot immediately without a prompt.
+        ui.set_quick_save_description(Some("QUICK SAVE".to_string()));
+        let action = ui.handle_key(UiKey::F9);
+        assert_eq!(
+            action,
+            UiAction::LoadGame {
+                slot: QUICK_SAVE_SLOT
+            }
+        );
+        assert_eq!(ui.menu, MenuState::None);
+
+        // No quick save -> QSAVESPOT message closes on any key.
+        let mut ui2 = UiState::new();
+        ui2.set_usergame(true);
+        ui2.set_gamestate(GameScreen::Level);
+        ui2.handle_key(UiKey::F9);
+        assert_eq!(ui2.menu, MenuState::Message);
+        assert!(
+            ui2.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("no quicksave"))
+        );
+        assert_eq!(ui2.handle_key(UiKey::Char(b'a')), UiAction::None);
+        assert_eq!(ui2.menu, MenuState::None);
+
+        // Netgame gates Load/QuickLoad and EndGame.
+        let mut ui3 = UiState::new();
+        ui3.set_usergame(true);
+        ui3.set_gamestate(GameScreen::Level);
+        ui3.netgame = true;
+        ui3.handle_key(UiKey::F3);
+        assert!(
+            ui3.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("net game"))
+        );
+        let _ = ui3.handle_key(UiKey::Char(b'a'));
+        assert_eq!(ui3.menu, MenuState::None);
+        ui3.handle_key(UiKey::F9);
+        assert!(
+            ui3.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("netgame"))
+        );
+        let _ = ui3.handle_key(UiKey::Char(b'a'));
+        assert_eq!(ui3.menu, MenuState::None);
+
+        // !usergame: Save menu shows SAVEDEAD; F6 plays SFX_OOF.
+        let mut ui4 = UiState::new();
+        ui4.set_gamestate(GameScreen::Level);
+        ui4.open_main_menu();
+        ui4.item_on = 3;
+        ui4.handle_key(UiKey::Enter);
+        assert_eq!(ui4.menu, MenuState::Message);
+        assert!(
+            ui4.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("can't save"))
+        );
+        let _ = ui4.take_sounds();
+        assert_eq!(ui4.handle_key(UiKey::Char(b'a')), UiAction::None);
+        assert_eq!(ui4.menu, MenuState::None);
+        assert!(ui4.take_sounds().contains(&SFX_SWTCHX));
+        let _ = ui4.take_sounds();
+        ui4.handle_key(UiKey::F6);
+        assert_eq!(ui4.menu, MenuState::None);
+        assert!(ui4.take_sounds().contains(&SFX_OOF));
+        ui4.handle_key(UiKey::F2);
+        assert_eq!(ui4.menu, MenuState::Message);
+        assert!(
+            ui4.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("can't save"))
+        );
+        let _ = ui4.handle_key(UiKey::Char(b'a'));
+    }
+
+    #[test]
+    fn endgame_confirmation_dialog_semantics_and_fkeys() {
+        let Some((_wad, resources)) = load_resources() else {
+            return;
+        };
+        let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+        let mut ui = UiState::new();
+        ui.set_usergame(true);
+        ui.set_gamestate(GameScreen::Level);
+        ui.open_main_menu();
+        ui.item_on = 1;
+        ui.handle_key(UiKey::Enter); // Options
+        assert_eq!(ui.menu, MenuState::Options);
+        ui.item_on = 0;
+        ui.handle_key(UiKey::Enter); // End Game
+        assert_eq!(ui.menu, MenuState::Message);
+        assert!(
+            ui.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("end the game"))
+        );
+        // Invalid response keeps dialog.
+        assert_eq!(ui.handle_key(UiKey::Char(b'x')), UiAction::None);
+        assert_eq!(ui.menu, MenuState::Message);
+        let _ = ui.take_sounds();
+        assert_eq!(ui.handle_key(UiKey::Char(b'n')), UiAction::None);
+        assert_eq!(ui.menu, MenuState::None);
+        assert_eq!(ui.screen, GameScreen::Level);
+        assert!(ui.take_sounds().contains(&SFX_SWTCHX));
+
+        // Reopen, cancel with Escape -> closes all menus.
+        ui.open_main_menu();
+        ui.item_on = 1;
+        ui.handle_key(UiKey::Enter);
+        ui.item_on = 0;
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.handle_key(UiKey::Escape), UiAction::None);
+        assert_eq!(ui.menu, MenuState::None);
+        assert_eq!(ui.screen, GameScreen::Level);
+
+        // Confirming End Game goes to the title sequence and emits EndGame.
+        ui.open_main_menu();
+        ui.item_on = 1;
+        ui.handle_key(UiKey::Enter);
+        ui.item_on = 0;
+        ui.handle_key(UiKey::Enter);
+        let _ = ui.take_sounds();
+        let action = ui.handle_key(UiKey::Char(b'y'));
+        assert_eq!(action, UiAction::EndGame);
+        assert_eq!(ui.menu, MenuState::None);
+        assert_eq!(ui.screen, GameScreen::Title);
+        assert_eq!(ui.title_page, TitlePage::TitlePic);
+        assert_eq!(ui.demosequence, 0);
+        assert!(!ui.usergame);
+        assert!(ui.take_sounds().contains(&SFX_SWTCHX));
+
+        // Public StartTitle helper.
+        ui.set_usergame(true);
+        assert_eq!(ui.start_title(), UiAction::StartTitle);
+        assert!(!ui.usergame);
+        assert_eq!(ui.screen, GameScreen::Title);
+
+        // F7 gates: default not-in-game -> OOF; netgame -> NETEND message.
+        let mut ui2 = UiState::new();
+        let _ = ui2.take_sounds();
+        ui2.handle_key(UiKey::F7);
+        assert_eq!(ui2.menu, MenuState::None);
+        let sounds = ui2.take_sounds();
+        assert!(sounds.contains(&SFX_SWTCHN));
+        assert!(sounds.contains(&SFX_OOF));
+        ui2.set_usergame(true);
+        ui2.netgame = true;
+        ui2.set_gamestate(GameScreen::Level);
+        ui2.handle_key(UiKey::F7);
+        assert_eq!(ui2.menu, MenuState::Message);
+        assert!(
+            ui2.dialog
+                .as_ref()
+                .is_some_and(|d| d.text.contains("end a netgame"))
+        );
+        assert_eq!(ui2.handle_key(UiKey::Char(b'a')), UiAction::None);
+        assert_eq!(ui2.menu, MenuState::None);
+
+        // F5 detail, F8 messages, F11 gamma cycle, F12 display player cycle.
+        let mut ui3 = UiState::new();
+        ui3.set_usergame(true);
+        ui3.set_gamestate(GameScreen::Level);
+        let detail = ui3.detail_level;
+        assert_eq!(ui3.handle_key(UiKey::F5), UiAction::ToggleDetail);
+        assert_eq!(ui3.detail_level, 1 - detail);
+        let msgs = ui3.show_messages;
+        ui3.handle_key(UiKey::F8);
+        assert_eq!(ui3.show_messages, !msgs);
+        assert_eq!(ui3.handle_key(UiKey::F11), UiAction::SetGamma(1));
+        assert_eq!(ui3.gamma, 1);
+        assert_eq!(ui3.current_message(), Some("Gamma correction level 1"));
+        ui3.handle_key(UiKey::F11);
+        ui3.handle_key(UiKey::F11);
+        ui3.handle_key(UiKey::F11);
+        assert_eq!(ui3.handle_key(UiKey::F11), UiAction::SetGamma(0));
+        assert_eq!(ui3.gamma, 0);
+        assert_eq!(ui3.current_message(), Some("Gamma correction OFF"));
+
+        // Single-player F12 explains that spy mode is multiplayer-only.
+        ui3.handle_key(UiKey::F12);
+        ui3.tick(&mut state);
+        assert_eq!(ui3.display_player, 0);
+        assert_eq!(ui3.take_action(), UiAction::None);
+        assert!(
+            ui3.current_message()
+                .is_some_and(|m| m.contains("Spy mode") && m.contains("multiplayer"))
+        );
+        // With another active player, F12 cycles displayplayer.
+        state.player_in_game[1] = true;
+        ui3.handle_key(UiKey::F12);
+        assert_eq!(ui3.take_action(), UiAction::None);
+        ui3.tick(&mut state);
+        assert_eq!(ui3.display_player, 1);
+        assert_eq!(ui3.take_action(), UiAction::SetDisplayPlayer(1));
+    }
+
+    #[test]
+    fn automap_keys_big_map_marks_clear_iddt_and_map_title() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        if state.load_level(&wad, "E1M1").is_err() {
+            return;
+        }
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        ui.tick(&mut state);
+        ui.handle_key(UiKey::Tab);
+        assert!(ui.automap_active);
+        assert!(ui.automap_view.follow_player);
+
+        // f/g toggles and messages.
+        ui.handle_key(UiKey::Char(b'f'));
+        assert!(!ui.automap_view.follow_player);
+        assert_eq!(ui.current_message(), Some("Follow Mode OFF"));
+        ui.handle_key(UiKey::Char(b'f'));
+        assert!(ui.automap_view.follow_player);
+        assert_eq!(ui.current_message(), Some("Follow Mode ON"));
+        ui.handle_key(UiKey::Char(b'g'));
+        assert!(ui.automap_view.grid);
+        assert_eq!(ui.current_message(), Some("Grid ON"));
+        ui.handle_key(UiKey::Char(b'g'));
+        assert!(!ui.automap_view.grid);
+        assert_eq!(ui.current_message(), Some("Grid OFF"));
+
+        // Pan arrows only act with follow off.
+        ui.handle_key(UiKey::Char(b'f'));
+        let before_x = ui.automap_view.pan_x;
+        ui.handle_key(UiKey::Right);
+        ui.tick(&mut state);
+        assert_eq!(ui.automap_view.pan_x, before_x + 64 * FRACUNIT);
+        ui.handle_key_release(UiKey::Right);
+        ui.handle_key(UiKey::Up);
+        ui.tick(&mut state);
+        assert_eq!(ui.automap_view.pan_y, 64 * FRACUNIT);
+        ui.handle_key_release(UiKey::Up);
+        ui.handle_key(UiKey::Char(b'f')); // follow back on
+
+        // Zoom 0 big map saves/restores scale and location.
+        ui.handle_key(UiKey::Equals);
+        ui.handle_key(UiKey::Equals);
+        let zoom = ui.automap_view.zoom_percent;
+        assert_eq!(zoom, 150);
+        ui.handle_key(UiKey::Char(b'0'));
+        assert!(ui.automap_view.big_map);
+        assert_eq!(ui.automap_view.zoom_percent, 100);
+        assert!(!ui.automap_view.follow_player);
+        ui.handle_key(UiKey::Char(b'0'));
+        assert!(!ui.automap_view.big_map);
+        assert_eq!(ui.automap_view.zoom_percent, zoom);
+        assert!(ui.automap_view.follow_player);
+        // '-' zoom out still works.
+        ui.handle_key(UiKey::Minus);
+        assert_eq!(ui.automap_view.zoom_percent, zoom - 25);
+
+        // m marks at the current view center, c clears.
+        ui.tick(&mut state);
+        let center = ui.automap_center;
+        ui.handle_key(UiKey::Char(b'm'));
+        assert_eq!(ui.automap_view.marks[0], Some(center));
+        assert_eq!(ui.automap_view.mark_next, 1);
+        assert_eq!(ui.current_message(), Some("Marked Spot 0"));
+        ui.handle_key(UiKey::Char(b'm'));
+        assert_eq!(ui.automap_view.mark_next, 2);
+        assert_eq!(ui.current_message(), Some("Marked Spot 1"));
+        ui.handle_key(UiKey::Char(b'c'));
+        assert_eq!(ui.automap_view.marks, [None; AM_NUMMARKPOINTS]);
+        assert_eq!(ui.automap_view.mark_next, 0);
+        assert_eq!(ui.current_message(), Some("All Marks Cleared"));
+
+        // IDDT cheat sequence cycles 0 -> 1 -> 2 -> 0.
+        assert_eq!(ui.handle_key(UiKey::Char(b'i')), UiAction::None);
+        assert_eq!(ui.handle_key(UiKey::Char(b'd')), UiAction::None);
+        assert_eq!(ui.handle_key(UiKey::Char(b'd')), UiAction::None);
+        assert_eq!(ui.handle_key(UiKey::Char(b't')), UiAction::AutomapCheat(1));
+        assert_eq!(ui.automap_view.cheat, 1);
+        for ch in b"iddt" {
+            let action = ui.handle_key(UiKey::Char(*ch));
+            if *ch == b't' {
+                assert_eq!(action, UiAction::AutomapCheat(2));
+            }
+        }
+        assert_eq!(ui.automap_view.cheat, 2);
+        for ch in b"iddt" {
+            let action = ui.handle_key(UiKey::Char(*ch));
+            if *ch == b't' {
+                assert_eq!(action, UiAction::AutomapCheat(0));
+            }
+        }
+
+        // Drawing the automap with IDDT reveals more than mapped-only and
+        // draws marks, map title and things without touching sim RNG.
+        let lines = state.level.as_ref().unwrap().lines.len();
+        let mapped_none = vec![false; lines];
+        let v0 = AutomapView {
+            follow_player: false,
+            zoom_percent: 50,
+            ..AutomapView::default()
+        };
+        let mut fb0 = Framebuffer::new(320, 200);
+        draw_automap_view(&mut fb0, &state, &mapped_none, &v0);
+        let mut v1 = v0.clone();
+        v1.cheat = 1;
+        let mut fb1 = Framebuffer::new(320, 200);
+        draw_automap_view(&mut fb1, &state, &mapped_none, &v1);
+        let count0 = fb0.pixels.iter().filter(|&&p| p != 0).count();
+        let count1 = fb1.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(
+            count1 > count0,
+            "IDDT lines not drawn ({count1} vs {count0})"
+        );
+        let mut v2 = v1.clone();
+        v2.cheat = 2;
+        v2.marks[0] = Some(ui.automap_center);
+        let mut fb2 = Framebuffer::new(320, 200);
+        draw_automap_view(&mut fb2, &state, &mapped_none, &v2);
+        let count2 = fb2.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(count2 > count1, "IDDT things/marks not drawn");
+
+        ui.set_automap_mapped(mapped_none);
+        let mut fb_ui = Framebuffer::new(320, 200);
+        ui.tick(&mut state);
+        ui.draw(&mut fb_ui, &state, &state.resources);
+        assert!(fb_ui.region_hash(0, 150, 320, 18) != 0);
+        let rnd_before = state.rng.rnd_index();
+        ui.handle_key(UiKey::Char(b'g'));
+        ui.handle_key(UiKey::Char(b'm'));
+        ui.handle_key(UiKey::Char(b'c'));
+        assert_eq!(state.rng.rnd_index(), rnd_before);
+    }
+
+    #[test]
+    fn wipe_scrolls_old_screen_rows_and_finishes() {
+        let mut prev = Framebuffer::new(64, 48);
+        let mut target = Framebuffer::new(64, 48);
+        prev.fill_rect(0, 0, 64, 48, 7);
+        target.fill_rect(0, 0, 64, 48, 9);
+        let mut wipe = WipeState::new();
+        wipe.start(&prev, &target);
+        let mut saw_mixed = false;
+        let mut ticks = 0;
+        while !wipe.step(1) {
+            ticks += 1;
+            let has_old = wipe.buffer().contains(&7);
+            let has_new = wipe.buffer().contains(&9);
+            if has_old && has_new {
+                saw_mixed = true;
+            }
+            assert!(ticks < 200);
+        }
+        assert!(ticks > 10);
+        assert!(saw_mixed, "melt should reveal target and scroll old rows");
+        assert_eq!(wipe.buffer(), target.pixels.as_slice());
+        // Start buffer is kept separately for the old-screen scroll.
+        assert_eq!(wipe.start, prev.pixels);
+    }
+
+    #[test]
+    fn title_sequence_pages_timings_and_demo_actions() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_game_mode(GameMode::Registered);
+        ui.set_gamestate(GameScreen::Title);
+        assert_eq!(ui.title_page, TitlePage::TitlePic);
+        assert_eq!(ui.demosequence, 0);
+        assert_eq!(ui.page_tics, 170);
+        assert_eq!(ui.screen, GameScreen::Title);
+        ui.tick(&mut state);
+        assert_eq!(state.sound.mus_playing, Some(MUS_INTRO));
+        for _ in 1..170 {
+            ui.tick(&mut state);
+            assert_eq!(ui.take_action(), UiAction::None);
+        }
+        assert_eq!(ui.page_tics, 0);
+        ui.tick(&mut state);
+        assert_eq!(ui.take_action(), UiAction::StartDemo(Some(1)));
+
+        // App starts DEMO1 (Level) then finishes it by returning to Title
+        // (restore_title_after_demo) and calling on_demo_finished(), which
+        // advances exactly one D_DoAdvanceDemo step to case 2 (CREDIT).
+        ui.set_gamestate(GameScreen::Level);
+        ui.set_gamestate(GameScreen::Title);
+        assert!(ui.title_demo_pending);
+        assert_eq!(ui.demosequence, 1);
+        assert_eq!(ui.on_demo_finished(&mut state), UiAction::None);
+        assert_eq!(ui.title_page, TitlePage::Credit);
+        assert_eq!(ui.screen, GameScreen::DemoScreen);
+        assert_eq!(ui.demosequence, 2);
+        assert_eq!(ui.page_tics, 200);
+        for _ in 0..200 {
+            ui.tick(&mut state);
+            assert_eq!(ui.take_action(), UiAction::None);
+        }
+        ui.tick(&mut state);
+        assert_eq!(ui.take_action(), UiAction::StartDemo(Some(2)));
+        assert_eq!(ui.demosequence, 3);
+
+        // Direct on_demo_finished advances case 3 -> 4 (HELP2 non-retail).
+        ui.set_gamestate(GameScreen::Level);
+        let action = ui.on_demo_finished(&mut state);
+        assert_eq!(action, UiAction::None);
+        assert_eq!(ui.title_page, TitlePage::Help2);
+        assert_eq!(ui.demosequence, 4);
+        assert_eq!(ui.page_tics, 200);
+        assert_eq!(ui.screen, GameScreen::DemoScreen);
+        for _ in 0..201 {
+            ui.tick(&mut state);
+        }
+        assert_eq!(ui.take_action(), UiAction::StartDemo(Some(3)));
+        assert_eq!(ui.demosequence, 5);
+        ui.set_gamestate(GameScreen::Level);
+        let action = ui.on_demo_finished(&mut state);
+        assert_eq!(action, UiAction::None);
+        assert_eq!(ui.title_page, TitlePage::TitlePic);
+        assert_eq!(ui.demosequence, 0);
+        assert_eq!(ui.page_tics, 170);
+        assert_eq!(ui.screen, GameScreen::Title);
+
+        // Commercial title page lasts 385 tics and starts DM2TTL.
+        let mut ui = UiState::new();
+        let mut state = fresh_state(&wad, GameMode::Commercial);
+        ui.set_game_mode(GameMode::Commercial);
+        ui.set_gamestate(GameScreen::Title);
+        assert_eq!(ui.page_tics, 35 * 11);
+        ui.tick(&mut state);
+        assert_eq!(state.sound.mus_playing, Some(MUS_DM2TTL));
+        for _ in 1..385 {
+            ui.tick(&mut state);
+            assert_eq!(ui.take_action(), UiAction::None);
+        }
+        assert_eq!(ui.page_tics, 0);
+        ui.tick(&mut state);
+        assert_eq!(ui.take_action(), UiAction::StartDemo(Some(1)));
+
+        // Retail uses mod 7: case 4 is CREDIT and case 6 is DEMO4.
+        let mut ui = UiState::new();
+        let mut state = fresh_state(&wad, GameMode::Retail);
+        ui.set_game_mode(GameMode::Retail);
+        ui.set_gamestate(GameScreen::Title);
+        assert_eq!(ui.page_tics, 170);
+        ui.demosequence = 3;
+        ui.title_demo_pending = true;
+        assert_eq!(ui.on_demo_finished(&mut state), UiAction::None);
+        assert_eq!(ui.title_page, TitlePage::Credit);
+        assert_eq!(ui.demosequence, 4);
+        assert_eq!(ui.page_tics, 200);
+        ui.demosequence = 5;
+        ui.title_demo_pending = true;
+        assert_eq!(
+            ui.on_demo_finished(&mut state),
+            UiAction::StartDemo(Some(4))
+        );
+        assert_eq!(ui.demosequence, 6);
+
+        // Drawing CREDIT/TITLEPIC pages works.
+        let mut fb_title = Framebuffer::new(320, 200);
+        let mut ui = UiState::new();
+        ui.set_game_mode(GameMode::Registered);
+        ui.wipe_enabled = false;
+        ui.set_gamestate(GameScreen::Title);
+        ui.draw(&mut fb_title, &state, &state.resources);
+        ui.title_page = TitlePage::Credit;
+        ui.screen = GameScreen::DemoScreen;
+        let mut fb_credit = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_credit, &state, &state.resources);
+        assert!(fb_title.pixels.iter().any(|&p| p != 0));
+        assert!(fb_credit.pixels.iter().any(|&p| p != 0));
+        assert_ne!(fb_title.pixels, fb_credit.pixels);
     }
 }

@@ -14,10 +14,53 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::input::{
+    KEY_DOWNARROW, KEY_LEFTARROW, KEY_RALT, KEY_RCTRL, KEY_RIGHTARROW, KEY_RSHIFT, KEY_UPARROW,
+};
 use crate::presenter::FitMode;
 
 /// Name of the configuration file inside the native per-user config directory.
 pub const CONFIG_FILE_NAME: &str = "doomrc";
+
+/// Number of save slots in the original load/save menus (`m_menu.c: load_end`).
+pub const SAVE_SLOTS: u32 = 6;
+
+/// Original savegame file name for `slot` (`doomsav%d.dsg`).
+pub fn save_slot_filename(slot: u32) -> String {
+    format!("doomsav{slot}.dsg")
+}
+
+/// Native savegame path for `slot` in the given environment context.
+///
+/// When no per-user data directory can be derived (e.g. a bare test context
+/// without `HOME`), fall back to the cwd (if known) or a bare relative name.
+pub fn save_slot_path(slot: u32, env: &EnvContext) -> PathBuf {
+    let name = save_slot_filename(slot);
+    if let Some(dir) = save_dir_for(env) {
+        return dir.join(name);
+    }
+    match &env.cwd {
+        Some(cwd) => cwd.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Resolve the path used to load savegame `slot`.
+///
+/// Legacy saves live in the current working directory as `doomsavN.dsg`; if
+/// such a file exists it takes priority over the native per-user save
+/// directory. Otherwise the native save path is returned (whether or not the
+/// file currently exists, so callers can report a missing-save error).
+pub fn resolve_load_save_path(slot: u32, env: &EnvContext) -> PathBuf {
+    let name = save_slot_filename(slot);
+    if let Some(cwd) = &env.cwd {
+        let legacy = cwd.join(&name);
+        if legacy.is_file() {
+            return legacy;
+        }
+    }
+    save_slot_path(slot, env)
+}
 
 /// Original `d_main.c:IdentifyVersion` IWAD probe order (lowercase names).
 pub const IWAD_NAMES: [&str; 7] = [
@@ -391,11 +434,61 @@ impl fmt::Display for AspectMode {
     }
 }
 
+/// Keyboard/mouse bindings with the original Linux Doom `.doomrc` defaults
+/// (`m_misc.c` `defaults[]`, `NORMALUNIX` section).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputBindings {
+    pub key_right: u8,
+    pub key_left: u8,
+    pub key_up: u8,
+    pub key_down: u8,
+    pub key_strafeleft: u8,
+    pub key_straferight: u8,
+    pub key_fire: u8,
+    pub key_use: u8,
+    pub key_strafe: u8,
+    pub key_speed: u8,
+    /// Mouse button indices (0 = left, 1 = middle, 2 = right).
+    pub mouseb_fire: i32,
+    pub mouseb_strafe: i32,
+    pub mouseb_forward: i32,
+    pub use_mouse: bool,
+}
+
+impl Default for InputBindings {
+    fn default() -> Self {
+        Self::c_default()
+    }
+}
+
+impl InputBindings {
+    /// The exact `m_misc.c` defaults.
+    pub const fn c_default() -> Self {
+        Self {
+            key_right: KEY_RIGHTARROW,
+            key_left: KEY_LEFTARROW,
+            key_up: KEY_UPARROW,
+            key_down: KEY_DOWNARROW,
+            key_strafeleft: b',',
+            key_straferight: b'.',
+            key_fire: KEY_RCTRL,
+            key_use: b' ',
+            key_strafe: KEY_RALT,
+            key_speed: KEY_RSHIFT,
+            mouseb_fire: 0,
+            mouseb_strafe: 1,
+            mouseb_forward: 2,
+            use_mouse: true,
+        }
+    }
+}
+
 /// `.doomrc`-compatible key/value configuration.
 ///
-/// Known M3 keys have typed fields. Unknown keys are preserved verbatim in
-/// `extras` so rewriting a config file does not drop legacy key bindings or
-/// settings that later milestones will consume.
+/// Known C defaults have typed fields (including the original key and mouse
+/// bindings). Unknown keys are preserved verbatim in `extras` so rewriting a
+/// config file does not drop legacy settings such as `chatmacro*`, `mousedev`,
+/// or `sndserver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub screenblocks: i32,
@@ -412,12 +505,33 @@ pub struct Config {
     pub music_volume: i32,
     pub max_fps: u32,
     pub interpolate: bool,
+    // Original C default key bindings (Doom key codes, `u8`).
+    pub key_right: u8,
+    pub key_left: u8,
+    pub key_up: u8,
+    pub key_down: u8,
+    pub key_strafeleft: u8,
+    pub key_straferight: u8,
+    pub key_fire: u8,
+    pub key_use: u8,
+    pub key_strafe: u8,
+    pub key_speed: u8,
+    // Original C default mouse bindings and options.
+    pub mouseb_fire: i32,
+    pub mouseb_strafe: i32,
+    pub mouseb_forward: i32,
+    pub use_mouse: bool,
+    /// Palette gamma correction index, 0..=4 (`usegamma`).
+    pub usegamma: i32,
+    /// Logical sound channels (`snd_channels`, default 3).
+    pub snd_channels: i32,
     /// Unknown/legacy keys in original file order, value text trimmed.
     pub extras: Vec<(String, String)>,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let bindings = InputBindings::default();
         Self {
             screenblocks: 9,
             detaillevel: 0,
@@ -432,26 +546,90 @@ impl Default for Config {
             sfx_volume: 8,
             music_volume: 8,
             max_fps: 120,
-            interpolate: false,
+            // Smooth 60/120 Hz presentation by default; opt out with
+            // `-nointerpolate` / `interpolate 0`.
+            interpolate: true,
+            key_right: bindings.key_right,
+            key_left: bindings.key_left,
+            key_up: bindings.key_up,
+            key_down: bindings.key_down,
+            key_strafeleft: bindings.key_strafeleft,
+            key_straferight: bindings.key_straferight,
+            key_fire: bindings.key_fire,
+            key_use: bindings.key_use,
+            key_strafe: bindings.key_strafe,
+            key_speed: bindings.key_speed,
+            mouseb_fire: bindings.mouseb_fire,
+            mouseb_strafe: bindings.mouseb_strafe,
+            mouseb_forward: bindings.mouseb_forward,
+            use_mouse: bindings.use_mouse,
+            usegamma: 0,
+            snd_channels: 3,
             extras: Vec::new(),
         }
     }
 }
 
-fn parse_int(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        return i32::from_str_radix(hex, 16).ok();
+/// C-compatible integer parser (`sscanf("%i")`/`sscanf("%x")` subset):
+/// optional sign, `0x`/`0X` hex, leading-zero octal, otherwise decimal.
+/// Parsing stops at the first character that is not a valid digit; returns
+/// `None` when no digit is present.
+pub fn parse_c_int(text: &str) -> Option<i32> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
     }
-    text.parse::<i32>().ok()
+    let (negative, rest) = match text.as_bytes()[0] {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (radix, digits) =
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, hex)
+        } else if rest.starts_with('0') {
+            (8, rest)
+        } else {
+            (10, rest)
+        };
+    let mut any = false;
+    let mut acc: i64 = 0;
+    for ch in digits.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            break;
+        };
+        any = true;
+        acc = acc
+            .saturating_mul(i64::from(radix))
+            .saturating_add(i64::from(digit));
+    }
+    if !any {
+        return None;
+    }
+    let value = if negative { -acc } else { acc };
+    Some(value as i32)
+}
+
+/// Strip surrounding double quotes from a config string value, matching
+/// `M_LoadDefaults`' handling of quoted string defaults.
+pub fn parse_c_string(text: &str) -> String {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        match rest.strip_suffix('"') {
+            Some(inner) => inner.to_string(),
+            None => rest.to_string(),
+        }
+    } else {
+        text.to_string()
+    }
+}
+
+fn parse_int(text: &str) -> Option<i32> {
+    parse_c_int(text)
 }
 
 fn parse_u32(text: &str) -> Option<u32> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        return u32::from_str_radix(hex, 16).ok();
-    }
-    text.parse::<u32>().ok()
+    parse_c_int(text).and_then(|value| u32::try_from(value).ok())
 }
 
 fn parse_bool(text: &str) -> Option<bool> {
@@ -463,13 +641,56 @@ fn parse_bool(text: &str) -> Option<bool> {
     }
 }
 
+fn parse_key_code(text: &str) -> Option<u8> {
+    parse_int(text).and_then(|value| u8::try_from(value).ok())
+}
+
 fn format_bool(value: bool) -> &'static str {
     if value { "1" } else { "0" }
 }
 
 impl Config {
+    /// Keyboard/mouse bindings currently stored in this config.
+    pub fn bindings(&self) -> InputBindings {
+        InputBindings {
+            key_right: self.key_right,
+            key_left: self.key_left,
+            key_up: self.key_up,
+            key_down: self.key_down,
+            key_strafeleft: self.key_strafeleft,
+            key_straferight: self.key_straferight,
+            key_fire: self.key_fire,
+            key_use: self.key_use,
+            key_strafe: self.key_strafe,
+            key_speed: self.key_speed,
+            mouseb_fire: self.mouseb_fire,
+            mouseb_strafe: self.mouseb_strafe,
+            mouseb_forward: self.mouseb_forward,
+            use_mouse: self.use_mouse,
+        }
+    }
+
+    /// Replace all keyboard/mouse bindings.
+    pub fn set_bindings(&mut self, bindings: &InputBindings) {
+        self.key_right = bindings.key_right;
+        self.key_left = bindings.key_left;
+        self.key_up = bindings.key_up;
+        self.key_down = bindings.key_down;
+        self.key_strafeleft = bindings.key_strafeleft;
+        self.key_straferight = bindings.key_straferight;
+        self.key_fire = bindings.key_fire;
+        self.key_use = bindings.key_use;
+        self.key_strafe = bindings.key_strafe;
+        self.key_speed = bindings.key_speed;
+        self.mouseb_fire = bindings.mouseb_fire;
+        self.mouseb_strafe = bindings.mouseb_strafe;
+        self.mouseb_forward = bindings.mouseb_forward;
+        self.use_mouse = bindings.use_mouse;
+    }
+
     /// Parse `.doomrc` text. Accepts LF and CRLF, tabs or spaces, blank lines,
-    /// `#`/`;` comments, quoted values, and decimal/hex integers.
+    /// `#`/`;` comments, quoted values, and C-style integers (decimal, `0x`
+    /// hex, leading-zero octal, optional sign).
     pub fn parse(text: &str) -> Self {
         let mut config = Self::default();
         for raw_line in text.split('\n') {
@@ -510,6 +731,28 @@ impl Config {
             "music_volume" => parse_int(value).map(|v| self.music_volume = v).is_some(),
             "max_fps" | "maxfps" => parse_u32(value).map(|v| self.max_fps = v).is_some(),
             "interpolate" => parse_bool(value).map(|v| self.interpolate = v).is_some(),
+            "key_right" => parse_key_code(value).map(|v| self.key_right = v).is_some(),
+            "key_left" => parse_key_code(value).map(|v| self.key_left = v).is_some(),
+            "key_up" => parse_key_code(value).map(|v| self.key_up = v).is_some(),
+            "key_down" => parse_key_code(value).map(|v| self.key_down = v).is_some(),
+            "key_strafeleft" => parse_key_code(value)
+                .map(|v| self.key_strafeleft = v)
+                .is_some(),
+            "key_straferight" => parse_key_code(value)
+                .map(|v| self.key_straferight = v)
+                .is_some(),
+            "key_fire" => parse_key_code(value).map(|v| self.key_fire = v).is_some(),
+            "key_use" => parse_key_code(value).map(|v| self.key_use = v).is_some(),
+            "key_strafe" => parse_key_code(value).map(|v| self.key_strafe = v).is_some(),
+            "key_speed" => parse_key_code(value).map(|v| self.key_speed = v).is_some(),
+            "mouseb_fire" => parse_int(value).map(|v| self.mouseb_fire = v).is_some(),
+            "mouseb_strafe" => parse_int(value).map(|v| self.mouseb_strafe = v).is_some(),
+            "mouseb_forward" => parse_int(value).map(|v| self.mouseb_forward = v).is_some(),
+            "use_mouse" => parse_bool(value).map(|v| self.use_mouse = v).is_some(),
+            "usegamma" => parse_int(value)
+                .map(|v| self.usegamma = v.clamp(0, 4))
+                .is_some(),
+            "snd_channels" => parse_int(value).map(|v| self.snd_channels = v).is_some(),
             _ => false,
         }
     }
@@ -523,6 +766,12 @@ impl Config {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Look up a preserved unknown string key with surrounding quotes stripped
+    /// (e.g. `chatmacro0` -> `No`).
+    pub fn extra_string(&self, key: &str) -> Option<String> {
+        self.extra(key).map(parse_c_string)
+    }
+
     /// Set or add a preserved unknown key.
     pub fn set_extra(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
@@ -532,6 +781,18 @@ impl Config {
         } else {
             self.extras.push((key, value));
         }
+    }
+
+    /// Set or add a preserved unknown string key, serializing it quoted like
+    /// `M_SaveDefaults` does for string defaults.
+    pub fn set_extra_string(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let value = value.into();
+        let quoted = if value.starts_with('"') {
+            value
+        } else {
+            format!("\"{value}\"")
+        };
+        self.set_extra(key, quoted);
     }
 
     /// Serialize to `.doomrc` text (`key\t\tvalue\n`, matching `M_SaveDefaults`).
@@ -547,8 +808,24 @@ impl Config {
         push("sfx_volume", &self.sfx_volume.to_string());
         push("music_volume", &self.music_volume.to_string());
         push("show_messages", format_bool(self.show_messages));
+        push("key_right", &self.key_right.to_string());
+        push("key_left", &self.key_left.to_string());
+        push("key_up", &self.key_up.to_string());
+        push("key_down", &self.key_down.to_string());
+        push("key_strafeleft", &self.key_strafeleft.to_string());
+        push("key_straferight", &self.key_straferight.to_string());
+        push("key_fire", &self.key_fire.to_string());
+        push("key_use", &self.key_use.to_string());
+        push("key_strafe", &self.key_strafe.to_string());
+        push("key_speed", &self.key_speed.to_string());
+        push("use_mouse", format_bool(self.use_mouse));
+        push("mouseb_fire", &self.mouseb_fire.to_string());
+        push("mouseb_strafe", &self.mouseb_strafe.to_string());
+        push("mouseb_forward", &self.mouseb_forward.to_string());
         push("screenblocks", &self.screenblocks.to_string());
         push("detaillevel", &self.detaillevel.to_string());
+        push("snd_channels", &self.snd_channels.to_string());
+        push("usegamma", &self.usegamma.to_string());
         push("screen_width", &self.screen_width.to_string());
         push("screen_height", &self.screen_height.to_string());
         push("fullscreen", format_bool(self.fullscreen));
@@ -712,6 +989,15 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_defaults_on_and_can_be_disabled() {
+        assert!(Config::default().interpolate);
+        assert!(Config::parse("screenblocks 9\n").interpolate);
+        assert!(!Config::parse("interpolate 0\n").interpolate);
+        assert!(!Config::parse("interpolate no\n").interpolate);
+        assert!(Config::parse("interpolate 1\n").interpolate);
+    }
+
+    #[test]
     fn config_round_trips_and_tolerates_crlf_and_unknown_keys() {
         let tmp = TempDir::new("config");
         let path = tmp.path().join("nested").join("doomrc");
@@ -730,9 +1016,13 @@ mod tests {
             music_volume: 6,
             max_fps: 90,
             interpolate: true,
-            extras: Vec::new(),
+            key_fire: 0x9d,
+            mouseb_fire: 2,
+            usegamma: 3,
+            snd_channels: 5,
+            ..Config::default()
         };
-        config.set_extra("key_fire", "0x9d");
+        config.set_extra("custom_extra", "0x2a");
         config.set_extra("chatmacro0", "\"No\"");
         config.save(&path).expect("save config");
         let loaded = Config::load(&path).expect("load config");
@@ -753,6 +1043,7 @@ mod tests {
                     sfx_volume 3\r\n\
                     music_volume 2\r\n\
                     key_fire 0x9d\r\n\
+                    chatmacro0 \"No\"\r\n\
                     # comment\r\n\
                     ; another comment\r\n\
                     malformed_line_without_value\r\n";
@@ -771,13 +1062,205 @@ mod tests {
         assert!(parsed.interpolate);
         assert_eq!(parsed.sfx_volume, 3);
         assert_eq!(parsed.music_volume, 2);
-        assert_eq!(parsed.extra("key_fire"), Some("0x9d"));
+        assert_eq!(parsed.key_fire, 0x9d);
+        assert_eq!(parsed.extra("key_fire"), None);
+        assert_eq!(parsed.extra("chatmacro0"), Some("\"No\""));
+        assert_eq!(parsed.extra_string("chatmacro0").as_deref(), Some("No"));
         // CRLF input round-trips through text output.
         let reparsed = Config::parse(&parsed.to_text());
         assert_eq!(reparsed, parsed);
 
         let missing = Config::load_or_default(&tmp.path().join("missing.cfg")).unwrap();
         assert_eq!(missing, Config::default());
+    }
+
+    #[test]
+    fn c_number_parser_matches_scanf_base_zero() {
+        assert_eq!(parse_c_int("0"), Some(0));
+        assert_eq!(parse_c_int("42"), Some(42));
+        assert_eq!(parse_c_int("+42"), Some(42));
+        assert_eq!(parse_c_int("-42"), Some(-42));
+        assert_eq!(parse_c_int("0x9d"), Some(0x9d));
+        assert_eq!(parse_c_int("0X1f"), Some(0x1f));
+        assert_eq!(parse_c_int("-0x10"), Some(-16));
+        assert_eq!(parse_c_int("010"), Some(8));
+        assert_eq!(parse_c_int("-010"), Some(-8));
+        assert_eq!(parse_c_int("08"), Some(0));
+        assert_eq!(parse_c_int("12abc"), Some(12));
+        assert_eq!(parse_c_int("abc"), None);
+        assert_eq!(parse_c_int("0x"), None);
+        assert_eq!(parse_c_int(""), None);
+    }
+
+    #[test]
+    fn bindings_default_to_c_values_and_round_trip() {
+        let defaults = Config::default();
+        assert_eq!(defaults.key_right, KEY_RIGHTARROW);
+        assert_eq!(defaults.key_left, KEY_LEFTARROW);
+        assert_eq!(defaults.key_up, KEY_UPARROW);
+        assert_eq!(defaults.key_down, KEY_DOWNARROW);
+        assert_eq!(defaults.key_strafeleft, b',');
+        assert_eq!(defaults.key_straferight, b'.');
+        assert_eq!(defaults.key_fire, KEY_RCTRL);
+        assert_eq!(defaults.key_use, b' ');
+        assert_eq!(defaults.key_strafe, KEY_RALT);
+        assert_eq!(defaults.key_speed, KEY_RSHIFT);
+        assert_eq!(defaults.mouseb_fire, 0);
+        assert_eq!(defaults.mouseb_strafe, 1);
+        assert_eq!(defaults.mouseb_forward, 2);
+        assert!(defaults.use_mouse);
+        assert_eq!(defaults.usegamma, 0);
+        assert_eq!(defaults.snd_channels, 3);
+        assert_eq!(defaults.bindings(), InputBindings::c_default());
+
+        let mut changed = Config::default();
+        let bindings = InputBindings {
+            key_fire: b'f',
+            key_speed: KEY_RALT,
+            mouseb_fire: 2,
+            use_mouse: false,
+            ..InputBindings::default()
+        };
+        changed.set_bindings(&bindings);
+        assert_eq!(changed.bindings(), bindings);
+        changed.usegamma = 4;
+        changed.snd_channels = 7;
+        assert_eq!(Config::parse(&changed.to_text()), changed);
+    }
+
+    #[test]
+    fn legacy_doomrc_parse_save_round_trip() {
+        let legacy = "\
+mouse_sensitivity\t\t5
+sfx_volume\t\t8
+music_volume\t\t8
+show_messages\t\t1
+key_right\t\t0xae
+key_left\t\t0xac
+key_up\t\t0xad
+key_down\t\t0xaf
+key_strafeleft\t\t0x2c
+key_straferight\t\t0x2e
+key_fire\t\t0x9d
+key_use\t\t0x20
+key_strafe\t\t0xb8
+key_speed\t\t0xb6
+sndserver\t\t\"sndserver\"
+mb_used\t\t2
+mousedev\t\t\"/dev/ttyS0\"
+mousetype\t\t\"microsoft\"
+use_mouse\t\t1
+mouseb_fire\t\t0
+mouseb_strafe\t\t1
+mouseb_forward\t\t2
+use_joystick\t\t0
+joyb_fire\t\t0
+joyb_strafe\t\t1
+joyb_use\t\t3
+joyb_speed\t\t2
+screenblocks\t\t9
+detaillevel\t\t0
+snd_channels\t\t3
+usegamma\t\t0
+chatmacro0\t\t\"No\"
+chatmacro1\t\t\"I'm ready for action!\"
+chatmacro2\t\t\"I need health!\"
+";
+        let parsed = Config::parse(legacy);
+        assert_eq!(parsed.key_right, 0xae);
+        assert_eq!(parsed.key_left, 0xac);
+        assert_eq!(parsed.key_up, 0xad);
+        assert_eq!(parsed.key_down, 0xaf);
+        assert_eq!(parsed.key_strafeleft, 0x2c);
+        assert_eq!(parsed.key_straferight, 0x2e);
+        assert_eq!(parsed.key_fire, 0x9d);
+        assert_eq!(parsed.key_use, 0x20);
+        assert_eq!(parsed.key_strafe, 0xb8);
+        assert_eq!(parsed.key_speed, 0xb6);
+        assert_eq!(parsed.mouseb_fire, 0);
+        assert_eq!(parsed.mouseb_strafe, 1);
+        assert_eq!(parsed.mouseb_forward, 2);
+        assert!(parsed.use_mouse);
+        assert_eq!(parsed.screenblocks, 9);
+        assert_eq!(parsed.detaillevel, 0);
+        assert_eq!(parsed.snd_channels, 3);
+        assert_eq!(parsed.usegamma, 0);
+        assert_eq!(parsed.extra("sndserver"), Some("\"sndserver\""));
+        assert_eq!(
+            parsed.extra_string("sndserver").as_deref(),
+            Some("sndserver")
+        );
+        assert_eq!(parsed.extra("mb_used"), Some("2"));
+        assert_eq!(
+            parsed.extra_string("mousedev").as_deref(),
+            Some("/dev/ttyS0")
+        );
+        assert_eq!(parsed.extra("chatmacro0"), Some("\"No\""));
+        assert_eq!(
+            parsed.extra_string("chatmacro1").as_deref(),
+            Some("I'm ready for action!")
+        );
+        let saved = parsed.to_text();
+        let reparsed = Config::parse(&saved);
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn save_slot_paths_and_legacy_load_preference() {
+        assert_eq!(SAVE_SLOTS, 6);
+        assert_eq!(save_slot_filename(0), "doomsav0.dsg");
+        assert_eq!(save_slot_filename(5), "doomsav5.dsg");
+
+        let tmp = TempDir::new("save-slots");
+        let cwd = tmp.path().join("cwd");
+        let xdg_data = tmp.path().join("xdg-data");
+        fs::create_dir_all(&cwd).unwrap();
+        let env = EnvContext {
+            os: Some(HostOs::Linux),
+            home: Some(tmp.path().join("home")),
+            xdg_data_home: Some(xdg_data.clone()),
+            cwd: Some(cwd.clone()),
+            ..EnvContext::default()
+        };
+        let native = xdg_data.join("doom").join("doomsav3.dsg");
+        assert_eq!(save_slot_path(3, &env), native);
+
+        // No legacy cwd save: load resolves to the native slot path.
+        assert_eq!(resolve_load_save_path(3, &env), native);
+
+        // Existing legacy cwd save wins over the native one.
+        let legacy = cwd.join("doomsav3.dsg");
+        touch(&legacy);
+        touch(&native);
+        assert_eq!(resolve_load_save_path(3, &env), legacy);
+        // Other slots remain native.
+        assert_eq!(
+            resolve_load_save_path(4, &env),
+            xdg_data.join("doom").join("doomsav4.dsg")
+        );
+
+        // macOS puts saves under saves/.
+        let mac = EnvContext {
+            os: Some(HostOs::MacOs),
+            home: Some(tmp.path().join("mac-home")),
+            cwd: Some(cwd.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(
+            save_slot_path(1, &mac),
+            tmp.path()
+                .join("mac-home")
+                .join("Library")
+                .join("Application Support")
+                .join("DOOM")
+                .join("saves")
+                .join("doomsav1.dsg")
+        );
+        assert_eq!(
+            resolve_load_save_path(1, &mac),
+            save_slot_path(1, &mac),
+            "slot 1 has no legacy cwd save"
+        );
     }
 
     #[test]

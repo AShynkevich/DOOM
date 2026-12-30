@@ -17,3 +17,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# The software renderer and per-frame palette conversion are CPU-heavy; an
+# unoptimized debug build drops `cargo run -p doom` to ~25-30 FPS. Optimize
+# development builds so the default command stays smooth (debug assertions
+# still enabled).
+[profile.dev]
+opt-level = 2

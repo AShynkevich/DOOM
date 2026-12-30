@@ -404,3 +404,58 @@ fn sector_height_overrides_are_presentation_only_and_interpolate() {
     assert_eq!(state.trace_hash(), trace_before);
     assert_eq!(state.rng.rnd_index(), rnd_before);
 }
+
+#[test]
+fn low_detail_renders_blocky_full_width_view_without_gaps() {
+    let Some(wad) = load_wad() else { return };
+    if wad.check_num_for_name("E1M1").is_none() {
+        return;
+    }
+    let resources = Resources::load(&wad).unwrap();
+    let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+    state.load_level(&wad, "E1M1").unwrap();
+    let mut renderer = Renderer::new_with_target(
+        &state.resources,
+        ViewSettings {
+            screenblocks: 9,
+            detail: 1,
+        },
+        RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+    );
+    assert_eq!((renderer.viewwindowx, renderer.viewwindowy), (40, 36));
+    assert_eq!((renderer.viewwidth, renderer.viewheight), (360, 432));
+    renderer.render_player_view(&state, 0);
+    let vx = renderer.viewwindowx as usize;
+    let vy = renderer.viewwindowy as usize;
+    let vw = renderer.scaledviewwidth as usize;
+    let vh = renderer.viewheight as usize;
+    let mut nonblack = 0usize;
+    for y in vy..vy + vh {
+        for x in (vx..vx + vw).step_by(2) {
+            let a = renderer.screen.get(x, y);
+            let b = renderer.screen.get(x + 1, y);
+            assert_eq!(a, b, "low detail column pair differs at {x},{y}");
+            if a != 0 {
+                nonblack += 1;
+            }
+        }
+    }
+    // The right half of the viewport must be filled too (the old bug left
+    // only the left half rendered because columns were not doubled).
+    let mut right_nonblack = 0usize;
+    for y in vy..vy + vh {
+        for x in vx + vw / 2..vx + vw {
+            if renderer.screen.get(x, y) != 0 {
+                right_nonblack += 1;
+            }
+        }
+    }
+    assert!(
+        nonblack > (vw * vh) / 8,
+        "low-detail view unexpectedly empty"
+    );
+    assert!(
+        right_nonblack > (vw * vh) / 16,
+        "low-detail right half not rendered"
+    );
+}

@@ -13,6 +13,7 @@ use doom_engine::gfx::parse_playpal;
 use doom_engine::render::{AspectPolicy, RenderTarget, Renderer, ViewSettings};
 use doom_engine::resources::Resources;
 
+use crate::cli::{clamp_dimensions, parse_screen_preset};
 use crate::{find_iwad, map_labels};
 
 #[derive(Debug, Clone)]
@@ -95,9 +96,18 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String>
                     }
                 }
                 "detail" => {
-                    opts.detail = take_value()?
+                    let detail: i32 = take_value()?
                         .parse()
-                        .map_err(|_| "--detail expects 0 or 1".to_string())?;
+                        .map_err(|_| "--detail expects 0, 1, or 2".to_string())?;
+                    if !(0..=2).contains(&detail) {
+                        return Err("--detail must be 0, 1, or 2".into());
+                    }
+                    opts.detail = detail;
+                }
+                "preset" => {
+                    let (width, height) = parse_screen_preset(&take_value()?)?;
+                    opts.width = width as usize;
+                    opts.height = height as usize;
                 }
                 "ui" | "hud" => {
                     opts.ui = true;
@@ -117,6 +127,18 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String>
                 .ok_or_else(|| "-res= expects WxH".to_string())?;
             opts.width = w.parse().map_err(|_| "bad -res width".to_string())?;
             opts.height = h.parse().map_err(|_| "bad -res height".to_string())?;
+        } else if let Some(rest) = arg.strip_prefix("-preset=") {
+            let (width, height) = parse_screen_preset(rest)?;
+            opts.width = width as usize;
+            opts.height = height as usize;
+        } else if arg == "-preset" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| "missing value for -preset".to_string())?;
+            let (width, height) = parse_screen_preset(value)?;
+            opts.width = width as usize;
+            opts.height = height as usize;
         } else if matches!(arg.as_str(), "-2" | "-3" | "-4") {
             let factor: usize = arg[1..].parse().map_err(|_| "bad scale".to_string())?;
             opts.width = 320 * factor;
@@ -126,6 +148,10 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String>
         }
         i += 1;
     }
+    // Keep renderer allocations bounded for absurd --width/--height requests.
+    let (width, height) = clamp_dimensions(opts.width, opts.height);
+    opts.width = width;
+    opts.height = height;
     Ok((positional, opts))
 }
 
@@ -325,4 +351,43 @@ pub fn run_render_demo_frame(args: &[String]) -> Result<(), String> {
         opts.height
     );
     write_frame(&renderer, &state.resources, &name, opts.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn render_options_validate_detail_presets_and_clamp_size() {
+        let (positional, opts) =
+            parse_options(&args(&["E1M1", "--width", "99999", "--height", "99999"])).unwrap();
+        assert_eq!(positional, vec!["E1M1"]);
+        assert_eq!(
+            (opts.width, opts.height),
+            (MAX_RENDER_WIDTH, MAX_RENDER_HEIGHT)
+        );
+
+        let (_, opts) = parse_options(&args(&["--detail", "2"])).unwrap();
+        assert_eq!(opts.detail, 2);
+        assert!(parse_options(&args(&["--detail", "3"])).is_err());
+        assert!(parse_options(&args(&["--detail", "-1"])).is_err());
+
+        let (_, opts) = parse_options(&args(&["--preset", "800x600"])).unwrap();
+        assert_eq!((opts.width, opts.height), (800, 600));
+        let (_, opts) = parse_options(&args(&["-preset", "1280x800"])).unwrap();
+        assert_eq!((opts.width, opts.height), (1280, 800));
+        let (_, opts) = parse_options(&args(&["-preset=1440x900"])).unwrap();
+        assert_eq!((opts.width, opts.height), (1440, 900));
+        assert!(parse_options(&args(&["--preset", "999x999"])).is_err());
+
+        let (_, opts) = parse_options(&args(&["-res=1024x768", "-4"])).unwrap();
+        assert_eq!((opts.width, opts.height), (1280, 800));
+        let (_, opts) = parse_options(&args(&["-2"])).unwrap();
+        assert_eq!((opts.width, opts.height), (640, 400));
+    }
 }

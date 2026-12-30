@@ -325,9 +325,10 @@ impl GameState {
         dest: MobjId,
         mobj_type: usize,
     ) -> Option<MobjId> {
-        let (sx, sy, sz, speed) = {
+        let speed = self.mobj_speed(mobj_type);
+        let (sx, sy, sz) = {
             let s = &self.mobjs[source.index()];
-            (s.x, s.y, s.z, doom_core::info::MOBJ_INFO[mobj_type].speed)
+            (s.x, s.y, s.z)
         };
         let th = self
             .spawn_mobj(sx, sy, sz.wrapping_add(4 * 8 * FRACUNIT), mobj_type)
@@ -386,7 +387,7 @@ impl GameState {
         }
         self.mobjs[th.index()].target = Some(source);
         self.mobjs[th.index()].angle = an;
-        let speed = doom_core::info::MOBJ_INFO[mobj_type].speed;
+        let speed = self.mobj_speed(mobj_type);
         let fine = (an >> ANGLETOFINESHIFT) as usize;
         self.mobjs[th.index()].momx = fixed_mul(speed, fine_angle_cos(fine));
         self.mobjs[th.index()].momy = fixed_mul(speed, fine_angle_sin(fine));

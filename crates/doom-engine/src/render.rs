@@ -1068,7 +1068,11 @@ impl Renderer {
         }
 
         self.yslope = vec![0; self.viewheight.max(0) as usize];
-        let vertical_focal = fixed_mul(self.projection, vertical_ratio);
+        let vertical_focal = fixed_mul(
+            self.projection
+                .wrapping_shl(self.detailshift.clamp(0, 2) as u32),
+            vertical_ratio,
+        );
         for i in 0..self.viewheight as usize {
             let dy = ((i as i32 - self.viewheight / 2) << FRACBITS).wrapping_add(FRACUNIT / 2);
             let dy = abs_i32(dy);
@@ -1393,6 +1397,7 @@ fn draw_column(
     vx: i32,
     vy: i32,
     x: i32,
+    x_scale: i32,
     yl: i32,
     yh: i32,
     iscale: Fixed,
@@ -1405,10 +1410,8 @@ fn draw_column(
     if count < 0 {
         return;
     }
-    let sx = vx + x;
-    if sx < 0 || sx as usize >= screen.width {
-        return;
-    }
+    let x_scale = x_scale.max(1);
+    let sx0 = vx + x * x_scale;
     let mut frac = texturemid.wrapping_add(yl.wrapping_sub(centery).wrapping_mul(iscale));
     for i in 0..=count {
         let y = vy + yl + i;
@@ -1416,7 +1419,13 @@ fn draw_column(
             let idx = ((frac >> FRACBITS) & 127) as usize;
             let pixel = source.get(idx).copied().unwrap_or(0);
             let color = colormap.get(pixel as usize).copied().unwrap_or(pixel);
-            screen.pixels[y as usize * screen.width + sx as usize] = color;
+            let row = y as usize * screen.width;
+            for dx in 0..x_scale {
+                let sx = sx0 + dx;
+                if sx >= 0 && (sx as usize) < screen.width {
+                    screen.pixels[row + sx as usize] = color;
+                }
+            }
         }
         frac = frac.wrapping_add(iscale);
     }
@@ -1428,6 +1437,7 @@ fn draw_fuzz_column(
     vx: i32,
     vy: i32,
     x: i32,
+    x_scale: i32,
     yl: i32,
     yh: i32,
     iscale: Fixed,
@@ -1449,27 +1459,31 @@ fn draw_fuzz_column(
     if count < 0 {
         return;
     }
-    let sx = vx + x;
-    if sx < 0 || sx as usize >= screen.width {
-        return;
-    }
+    let x_scale = x_scale.max(1);
+    let sx0 = vx + x * x_scale;
     let mut frac = texturemid.wrapping_add(yl.wrapping_sub(centery).wrapping_mul(iscale));
     let row_width = screen.width as isize;
     for i in 0..=count {
         let y = vy + yl + i;
         if y >= 0 && (y as usize) < screen.height {
-            let base = y as usize * screen.width + sx as usize;
-            let sample = base as isize + FUZZOFFSET[*fuzzpos] as isize * row_width;
-            let sample_px = if sample >= 0 && (sample as usize) < screen.pixels.len() {
-                screen.pixels[sample as usize]
-            } else {
-                0
-            };
             let cmap = 6 * 256;
-            screen.pixels[base] = colormaps
-                .get(cmap + sample_px as usize)
-                .copied()
-                .unwrap_or(sample_px);
+            for dx in 0..x_scale {
+                let sx = sx0 + dx;
+                if sx < 0 || sx as usize >= screen.width {
+                    continue;
+                }
+                let base = y as usize * screen.width + sx as usize;
+                let sample = base as isize + FUZZOFFSET[*fuzzpos] as isize * row_width;
+                let sample_px = if sample >= 0 && (sample as usize) < screen.pixels.len() {
+                    screen.pixels[sample as usize]
+                } else {
+                    0
+                };
+                screen.pixels[base] = colormaps
+                    .get(cmap + sample_px as usize)
+                    .copied()
+                    .unwrap_or(sample_px);
+            }
         }
         *fuzzpos += 1;
         if *fuzzpos == FUZZTABLE {
@@ -1485,6 +1499,7 @@ fn draw_translated_column(
     vx: i32,
     vy: i32,
     x: i32,
+    x_scale: i32,
     yl: i32,
     yh: i32,
     iscale: Fixed,
@@ -1498,10 +1513,8 @@ fn draw_translated_column(
     if count < 0 {
         return;
     }
-    let sx = vx + x;
-    if sx < 0 || sx as usize >= screen.width {
-        return;
-    }
+    let x_scale = x_scale.max(1);
+    let sx0 = vx + x * x_scale;
     let mut frac = texturemid.wrapping_add(yl.wrapping_sub(centery).wrapping_mul(iscale));
     for i in 0..=count {
         let y = vy + yl + i;
@@ -1510,7 +1523,13 @@ fn draw_translated_column(
             let pixel = source.get(idx).copied().unwrap_or(0);
             let mapped = translation[pixel as usize];
             let color = colormap.get(mapped as usize).copied().unwrap_or(mapped);
-            screen.pixels[y as usize * screen.width + sx as usize] = color;
+            let row = y as usize * screen.width;
+            for dx in 0..x_scale {
+                let sx = sx0 + dx;
+                if sx >= 0 && (sx as usize) < screen.width {
+                    screen.pixels[row + sx as usize] = color;
+                }
+            }
         }
         frac = frac.wrapping_add(iscale);
     }
@@ -1563,6 +1582,7 @@ fn draw_span_low(
     x1: i32,
     x2: i32,
     y: i32,
+    x_scale: i32,
     xfrac: Fixed,
     yfrac: Fixed,
     xstep: Fixed,
@@ -1577,6 +1597,7 @@ fn draw_span_low(
     if sy < 0 || sy as usize >= screen.height {
         return;
     }
+    let x_scale = x_scale.max(1);
     let mut xf = xfrac;
     let mut yf = yfrac;
     let row = sy as usize * screen.width;
@@ -1585,8 +1606,8 @@ fn draw_span_low(
         let spot = (((yf >> 10) & 4032) + ((xf >> 16) & 63)) as usize;
         let pixel = flat.get(spot).copied().unwrap_or(0);
         let color = colormap.get(pixel as usize).copied().unwrap_or(pixel);
-        for dx in 0..2 {
-            let sx = vx + (x1 << 1) + i * 2 + dx;
+        for dx in 0..x_scale {
+            let sx = vx + x1 * x_scale + i * x_scale + dx;
             if sx >= 0 && (sx as usize) < screen.width {
                 screen.pixels[row + sx as usize] = color;
             }
@@ -1597,6 +1618,10 @@ fn draw_span_low(
 }
 
 impl Renderer {
+    fn detail_x_scale(&self) -> i32 {
+        1i32 << self.detailshift.clamp(0, 2) as u32
+    }
+
     fn sector_floor_height(&self, level: &Level, sector: SectorId) -> Fixed {
         self.sector_heights
             .get(sector.index())
@@ -2068,11 +2093,13 @@ impl Renderer {
         let max_cmap = self.colormaps.len() / 256;
         let cmap_start = cmap_idx.min(max_cmap.saturating_sub(1)) * 256;
         let colormap = &self.colormaps[cmap_start..cmap_start + 256];
+        let x_scale = self.detail_x_scale();
         draw_column(
             &mut self.screen,
             self.viewwindowx,
             self.viewwindowy,
             x,
+            x_scale,
             yl,
             yh,
             iscale,
@@ -2549,6 +2576,7 @@ fn draw_masked_column(
     viewheight: i32,
     viewwidth: i32,
     x: i32,
+    x_scale: i32,
     posts: &[Post],
     spryscale: Fixed,
     sprtopscreen: Fixed,
@@ -2583,12 +2611,13 @@ fn draw_masked_column(
                     let start = cmap_idx.min(max_cmap.saturating_sub(1)) * 256;
                     let colormap = &colormaps[start..start + 256];
                     draw_column(
-                        screen, vx, vy, x, yl, yh, iscale, texturemid, centery, colormap, &post.raw,
+                        screen, vx, vy, x, x_scale, yl, yh, iscale, texturemid, centery, colormap,
+                        &post.raw,
                     );
                 }
                 MaskMode::Fuzz => {
                     draw_fuzz_column(
-                        screen, vx, vy, x, yl, yh, iscale, texturemid, centery, colormaps,
+                        screen, vx, vy, x, x_scale, yl, yh, iscale, texturemid, centery, colormaps,
                         viewheight, fuzzpos,
                     );
                 }
@@ -2596,7 +2625,7 @@ fn draw_masked_column(
                     let start = 0;
                     let colormap = &colormaps[start..start + 256];
                     draw_translated_column(
-                        screen, vx, vy, x, yl, yh, iscale, texturemid, centery, colormap,
+                        screen, vx, vy, x, x_scale, yl, yh, iscale, texturemid, centery, colormap,
                         &post.raw, table,
                     );
                 }
@@ -2629,11 +2658,13 @@ impl Renderer {
                             if col < self.textures[self.sky_texture].columns.len() {
                                 let sources = &self.textures[self.sky_texture].columns[col];
                                 let _ = colormap;
+                                let x_scale = self.detail_x_scale();
                                 draw_column(
                                     &mut self.screen,
                                     self.viewwindowx,
                                     self.viewwindowy,
                                     x,
+                                    x_scale,
                                     yl,
                                     yh,
                                     iscale,
@@ -2793,6 +2824,7 @@ impl Renderer {
                 flat,
             );
         } else {
+            let x_scale = self.detail_x_scale();
             draw_span_low(
                 &mut self.screen,
                 self.viewwindowx,
@@ -2800,6 +2832,7 @@ impl Renderer {
                 x1,
                 x2,
                 y,
+                x_scale,
                 xfrac,
                 yfrac,
                 xstep,
@@ -3002,6 +3035,7 @@ impl Renderer {
                 } else {
                     MaskMode::Fuzz
                 };
+                let x_scale = self.detail_x_scale();
                 draw_masked_column(
                     &mut self.screen,
                     self.viewwindowx,
@@ -3010,6 +3044,7 @@ impl Renderer {
                     self.viewheight,
                     self.viewwidth,
                     x,
+                    x_scale,
                     posts,
                     spryscale,
                     sprtopscreen,
@@ -3107,6 +3142,7 @@ impl Renderer {
                     let col = ((texcol & mask as i32) as usize)
                         .min(self.textures[texnum].column_posts.len().saturating_sub(1));
                     let posts = self.textures[texnum].column_posts[col].clone();
+                    let x_scale = self.detail_x_scale();
                     draw_masked_column(
                         &mut self.screen,
                         self.viewwindowx,
@@ -3115,6 +3151,7 @@ impl Renderer {
                         self.viewheight,
                         self.viewwidth,
                         x,
+                        x_scale,
                         &posts,
                         spryscale,
                         sprtopscreen,

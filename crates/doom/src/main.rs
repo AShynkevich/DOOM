@@ -21,17 +21,36 @@ mod cli;
 mod render_cmd;
 
 fn main() -> ExitCode {
+    // C `I_Error` prints `Error: ...` to stderr and exits with -1 (255).
+    // Route unexpected panics through the same fatal-error path so malformed
+    // external data never leaks a Rust panic message/exit code 101.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "fatal internal error".to_string()
+        };
+        eprintln!("Error: {msg}");
+        std::process::exit(255);
+    }));
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Error: {err}");
-            ExitCode::FAILURE
+            ExitCode::from(255)
         }
     }
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let args = if raw_args.iter().any(|arg| arg.starts_with('@')) {
+        crate::cli::expand_response_files(&raw_args)?
+    } else {
+        raw_args
+    };
     if args.first().is_some_and(|arg| arg == "--render-frame") {
         return render_cmd::run_render_frame(&args[1..]);
     }
@@ -515,9 +534,11 @@ fn play_demo_cli(demo_name: &str, wad_arg: Option<&String>) -> Result<(), String
 pub(crate) fn print_usage() {
     println!(
         "Usage: doom [interactive] [-iwad <wad>] [-file <pwad>...] [-warp <map>] [-skill 1-5]\n\
-         \x20             [-res WxH | -width W -height H | -2|-3|-4] [-aspect widescreen|pillarbox]\n\
-         \x20             [-fullscreen] [-fit fit|integer|stretch] [-screenblocks 3-11]\n\
-         \x20             [-playdemo <name>] [-timedemo <name>] [-config <path>] [-maxfps N] [-nosound]\n\
+         \x20             [-res WxH | -preset NAME | -width W -height H | -2|-3|-4]\n\
+         \x20             [-aspect widescreen|pillarbox] [-fullscreen] [-fit fit|integer|stretch]\n\
+         \x20             [-screenblocks 3-11] [-playdemo <name>] [-timedemo <name>]\n\
+         \x20             [-loadgame <slot>] [-record <name> [-maxdemo N]] [-turbo [scale]]\n\
+         \x20             [-config <path>] [-maxfps N] [-nointerpolate] [-nosound]\n\
          \x20      doom --wad-info [<wad>] | --validate-maps [<wad>]\n\
          \x20      doom --spawn-preview <map> [<wad>]\n\
          \x20      doom --map-preview <map> [<wad>] [<out.bmp>]\n\

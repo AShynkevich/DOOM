@@ -71,6 +71,8 @@ pub enum PlatformEvent {
     /// Window lost focus, was minimized, or became occluded. The caller should
     /// pause/reset its frame pacer and drop held input.
     FocusLost,
+    /// User-requested windowed/borderless-fullscreen toggle (Alt+Enter).
+    ToggleFullscreen,
 }
 
 /// Map a printable ASCII character to a Doom key code, uppercasing ASCII
