@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 doom-core = { path = "../doom-core" }
 doom-engine = { path = "../doom-engine" }
+doom-platform = { path = "../doom-platform" }

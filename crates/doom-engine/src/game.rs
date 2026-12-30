@@ -11,8 +11,9 @@ use doom_core::bbox::BBox;
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed};
 use doom_core::info::{
     Action, MF_AMBUSH, MF_COUNTITEM, MF_COUNTKILL, MF_DROPPED, MF_NOBLOCKMAP, MF_NOSECTOR,
-    MF_NOTDMATCH, MF_SKULLFLY, MF_SPAWNCEILING, MF_SPECIAL, MF_TRANSSHIFT, MOBJ_INFO, MT_INS,
-    MT_INV, MT_PLAYER, MT_SKULL, MobjTypeId, NUMMOBJTYPES, S_NULL, STATES, SpriteId, StateId,
+    MF_NOTDMATCH, MF_SHADOW, MF_SKULLFLY, MF_SPAWNCEILING, MF_SPECIAL, MF_TRANSSHIFT, MOBJ_INFO,
+    MT_INS, MT_INV, MT_PLAYER, MT_SKULL, MobjTypeId, NUMMOBJTYPES, S_NULL, STATES, SpriteId,
+    StateId,
 };
 use doom_core::map::MapThing;
 use doom_core::rng::RandomState;
@@ -498,8 +499,25 @@ impl GameState {
     }
 
     /// Load a map, reset per-level state, and spawn its map things
-    /// (`G_InitNew`/`G_DoLoadLevel`/`P_SetupLevel` subset).
+    /// (`G_InitNew`/`G_DoLoadLevel`/`P_SetupLevel` subset). Players are
+    /// reborn with a fresh inventory, as for a new game/demo/death reload.
     pub fn load_level(&mut self, wad: &WadDirectory, map_name: &str) -> Result<(), GameError> {
+        self.load_level_inner(wad, map_name, true)
+    }
+
+    /// Load the next map in a campaign while preserving the player's
+    /// inventory/health/armor (C `G_DoLoadLevel` without `PST_REBORN`).
+    /// Per-level kill/item/secret counters are reset by `P_SetupLevel`.
+    pub fn load_next_level(&mut self, wad: &WadDirectory, map_name: &str) -> Result<(), GameError> {
+        self.load_level_inner(wad, map_name, false)
+    }
+
+    fn load_level_inner(
+        &mut self,
+        wad: &WadDirectory,
+        map_name: &str,
+        respawn_players: bool,
+    ) -> Result<(), GameError> {
         let level = Level::load(wad, &self.resources, map_name)?;
         self.level = Some(level);
         self.mobjs.clear();
@@ -515,8 +533,13 @@ impl GameState {
         self.ique_tail = 0;
         self.ique.fill(None);
         for player in &mut self.players {
-            player.player_state = PlayerState::Reborn;
+            if respawn_players || player.player_state == PlayerState::Dead {
+                player.player_state = PlayerState::Reborn;
+            }
             player.frags = [0; MAXPLAYERS];
+            player.kill_count = 0;
+            player.item_count = 0;
+            player.secret_count = 0;
         }
 
         self.doors.clear();
@@ -536,6 +559,26 @@ impl GameState {
         self.load_things(&things)?;
         self.spawn_specials();
         Ok(())
+    }
+
+    /// `G_PlayerFinishLevel`: clear cards/powers and transient screen effects
+    /// when leaving a completed level, keeping weapons/ammo/health/armor.
+    pub fn finish_level_player(&mut self, player_index: usize) {
+        if player_index >= MAXPLAYERS {
+            return;
+        }
+        if let Some(mo_id) = self.players[player_index].mo {
+            let mo = &mut self.mobjs[mo_id.index()];
+            mo.flags &= !MF_SHADOW;
+        }
+        let player = &mut self.players[player_index];
+        player.powers = [0; NUMPOWERS];
+        player.cards = [false; NUMCARDS];
+        player.extra_light = 0;
+        player.fixed_colormap = 0;
+        player.colormap = 0;
+        player.damage_count = 0;
+        player.bonus_count = 0;
     }
 
     /// `P_LoadThings`: filter Doom 2-only things outside commercial mode and

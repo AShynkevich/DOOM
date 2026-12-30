@@ -1,0 +1,15 @@
+# C-oracle 320x200 software renderer view hashes (screenblocks=11, detail=0,
+# full 320x200 view window at 0,0) for representative demo tics.
+# format: lump tic view_hash
+DEMO1 1 0x8a5ae2d68f889830
+DEMO1 60 0x03a70ed3fa914462
+DEMO1 300 0x108a5271f2de11e9
+DEMO1 1000 0x48b287ad89890a8b
+DEMO2 1 0x863fc3c5f40e952d
+DEMO2 60 0x9b27027518bbf148
+DEMO2 300 0xfa22a3858f056015
+DEMO2 1000 0x4be10807b3ff1ff0
+DEMO3 1 0xe43c53ba7edcf6ce
+DEMO3 60 0xe5e00a30d8de4941
+DEMO3 300 0x2dca79ef97295d26
+DEMO3 1000 0x0998760e86409274

@@ -161,7 +161,7 @@ pub struct Lump {
     pub size: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WadSource {
     name: String,
     data: Vec<u8>,
@@ -170,7 +170,7 @@ struct WadSource {
 
 /// Collection of loaded WAD/single-lump files with the combined lump
 /// directory, mirroring `w_wad.c` (`W_AddFile`, `W_CheckNumForName`, ...).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct WadDirectory {
     sources: Vec<WadSource>,
     lumps: Vec<Lump>,

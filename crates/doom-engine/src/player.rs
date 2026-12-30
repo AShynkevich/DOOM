@@ -150,6 +150,7 @@ impl GameState {
         let Some(mo_id) = self.players[player_index].mo else {
             return;
         };
+        self.move_psprites(player_index);
         {
             let player = &mut self.players[player_index];
             if player.view_height > 6 * FRACUNIT {

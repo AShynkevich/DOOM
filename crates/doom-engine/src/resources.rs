@@ -75,6 +75,10 @@ pub struct Resources {
     pub num_sprite_lumps: usize,
     pub colormap: Vec<u8>,
     pub sky_flat: FlatId,
+    /// Cloned WAD directory for renderer/UI graphics lookups.
+    pub wad: WadDirectory,
+    /// Raw PLAYPAL lump (14 palettes of 768 bytes each, if present).
+    pub playpal: Vec<u8>,
 }
 
 impl Resources {
@@ -121,6 +125,10 @@ impl Resources {
                 "COLORMAP is shorter than 256 bytes".into(),
             ));
         }
+        let playpal = wad
+            .read_lump_by_name("PLAYPAL")
+            .map(|data| data.to_vec())
+            .unwrap_or_default();
 
         let mut resources = Self {
             textures,
@@ -134,6 +142,8 @@ impl Resources {
             num_sprite_lumps,
             colormap,
             sky_flat: 0,
+            wad: wad.clone(),
+            playpal,
         };
         resources.sky_flat = resources.flat_num_for_name("F_SKY1")?;
         Ok(resources)

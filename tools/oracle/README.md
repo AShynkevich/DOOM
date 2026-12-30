@@ -21,10 +21,10 @@ tools/oracle/
   overlay/
     i_video_headless.c        no-X11 replacement for i_video.c
     i_sound_headless.c        no-sndserver//dev/dsp replacement for i_sound.c
-    oracle_trace.c/.h         deterministic per-tic trace hooks
+    oracle_trace.c/.h         deterministic per-tic trace hooks + M3 renderer frame hashes/dumps
   patches/oracle.patch        minimal patches applied to the copied C tree in the image
   rust-trace/                 small external helper using existing public Rust engine API
-  out/                        generated traces/logs (gitignored)
+  out/                        generated traces/logs/frame dumps (gitignored)
 ```
 
 The oracle is built as a **32-bit i386** static binary with
@@ -115,6 +115,11 @@ cmp /tmp/demo1.a tools/oracle/out/demo1.trace   # byte-identical
 - `r_things.c`: bound `sprnames[]` scan to `NUMSPRITES` (this source tree's
   `sprnames[NUMSPRITES]` has no NULL sentinel; unbounded scan read past the
   array and segfaulted with the modern static link).
+- `w_wad.c`: allocate 256 extra zero bytes after every cached lump. Original
+  `R_DrawColumn`/`R_DrawMaskedColumn` occasionally read a few bytes past short
+  patch columns (e.g. when `frac` is negative at a clipped post edge); the
+  padding makes those legacy out-of-bounds reads deterministic zeros, matching
+  the Rust renderer's zero-padded post buffers.
 
 Platform files are replaced in the build copy only:
 
@@ -138,7 +143,8 @@ p0_hasmo=1 p0_mx=... p0_my=... p0_mz=... p0_angle=... p0_mstate=...
 p0_armortype=... p0_weapons=... p0_killcount=... p0_itemcount=... p0_secretcount=...
 p0_ps0_state=... p0_ps0_tics=... p0_ps1_state=... p0_ps1_tics=... p0_powers=...
 mobjs=257 active=257 hash=0x... hash_sim=0x... hash_players=0x...
-hash_mobjs=0x... hash_world=0x...
+hash_mobjs=0x... hash_world=0x... view=320x200+0+0
+view_hash=0x... frame_hash=0x...
 ```
 
 Hashes use the same FNV-1a 64-bit byte mixing as Rust's
@@ -162,6 +168,86 @@ informationally because C's `M_Random` cursor also advances in status-bar and
 sound code that M2 does not simulate. A `MATCH` verdict requires equal tic
 counts and zero mismatches in all compared gameplay fields.
 
+### Renderer-only fields (M3)
+
+Each C oracle trace line also emits three renderer-only fields, computed after
+the gameplay hashes for that tic (so gameplay values remain bit-identical to
+M0–M2):
+
+- `view=WxH+X+Y`: the active view window, i.e. `scaledviewwidth`,
+  `viewheight`, `viewwindowx`, `viewwindowy`.
+- `view_hash=0x%016llx`: FNV-1a 64-bit over the active view-window pixels in
+  `screens[0]`: rows `viewwindowy..viewwindowy+viewheight-1`, columns
+  `viewwindowx..viewwindowx+scaledviewwidth-1`, row-major top-to-bottom,
+  left-to-right, one 8-bit palette-index byte per pixel, no palette
+  conversion.
+- `frame_hash=0x%016llx`: FNV-1a 64-bit over the entire 320x200 `screens[0]`
+  buffer, row-major top-to-bottom left-to-right (64000 raw palette-index
+  bytes).
+
+The default oracle baseline is `screenblocks=11`, `detailLevel=0`:
+`view=320x200+0+0`, fullscreen world view with no status bar, so
+`view_hash == frame_hash`. `ORACLE_SCREENBLOCKS=10` selects the 320x168 world
+viewport at `0,0` (`view=320x168+0+0`); the status-bar strip is not drawn by
+the oracle world-frame renderer, so `frame_hash` includes those unrendered
+rows while `view_hash` covers only the world window. Values 3..11 are
+accepted; default is 11 (the original config default is 9, overridden here
+only for the oracle render baseline).
+
+`-nodraw` skips `D_Display`, which normally calls `R_ExecuteSetViewSize` on
+its first frame. The oracle overlay therefore forces `R_SetViewSize` +
+`R_ExecuteSetViewSize` at demo load (after `R_Init`/`V_Init`/`P_Init` have
+initialized textures, flats, sprites, colormaps, translation tables and
+`PLAYPAL` access), then calls `R_RenderPlayerView(&players[0])` once per demo
+tic after `P_Ticker` has run (same point in the frame as `D_Display` would
+render). This draws the full original C software world view: walls, flats,
+sky, masked mid-textures, sprites and player psprites, including the engine's
+`validcount` and `ML_MAPPED` renderer side effects, verified not to change any
+gameplay trace field or `hash_sim` on DEMO1–3. It does not run `ST_Drawer`,
+`HU_Drawer`, automap, menus, wipes, palette tinting (red/bonus/gold) or
+`I_UpdateNoBlit`/`I_FinishUpdate`.
+
+The Rust trace helper now emits the same `view`/`view_hash`/`frame_hash`
+fields from the Rust software renderer, so `compare_traces.py` compares all
+three on every tic (use `--require-renderer` in CI/scripts to fail if a helper
+omits them). `hash`/`rnd` remain informational as above.
+
+### Frame dumps for visual inspection
+
+Set these environment variables when running the container (the `/out` volume
+is already mounted; `ORACLE_FRAME_DIR` defaults to `/out`):
+
+```sh
+docker run --rm \
+  -v "$PWD/testdata/wads:/wads:ro" \
+  -v "$PWD/tools/oracle/out:/out" \
+  -e ORACLE_DUMP_FRAME_TIC=1,60,300,1000 \
+  -e ORACLE_DUMP_VIEW_TIC=1,60,300,1000 \
+  doom-oracle demo1
+```
+
+- `ORACLE_DUMP_FRAME_TIC=<tic[,tic...]>` writes `frame_<tag>_<tic>.raw`
+  (64000 bytes, 320x200 8-bit palette indices, row-major) and
+  `frame_<tag>_<tic>.ppm` (24-bit P6 PPM via `PLAYPAL` palette 0, gamma 0).
+- `ORACLE_DUMP_VIEW_TIC=<tic[,tic...]>` writes `view_<tag>_<tic>.raw` /
+  `.ppm` cropped to the active view window (`scaledviewwidth x viewheight`).
+- `<tag>` is the demo name from `defdemoname` (e.g. `demo1`), avoiding
+  collisions when dumping sample tics from all demos into the shared `/out`.
+- Dumps are debug-only and do not alter hashes or traces; raw frame bytes and
+  traces are identical across repeated runs.
+
+Sample 320x200 default-view hashes (`view=320x200+0+0`,
+`view_hash == frame_hash`):
+
+| Demo | Tic 1 | Tic 60 | Tic 300 | Tic 1000 |
+|---|---|---|---|---|
+| DEMO1 | `0x8a5ae2d68f889830` | `0x03a70ed3fa914462` | `0x108a5271f2de11e9` | `0x48b287ad89890a8b` |
+| DEMO2 | `0x863fc3c5f40e952d` | `0x9b27027518bbf148` | `0xfa22a3858f056015` | `0x4be10807b3ff1ff0` |
+| DEMO3 | `0xe43c53ba7edcf6ce` | `0xe5e00a30d8de4941` | `0x2dca79ef97295d26` | `0x0998760e86409274` |
+
+Sample raw/PPM dumps for these tics currently live in `tools/oracle/out/`
+(gitignored; regenerate with the command above).
+
 ## Results (DOOM.WAD registered, 2026-12-30)
 
 C oracle playback succeeds headlessly for all three demos and
@@ -177,6 +263,17 @@ Every compared gameplay field matches on every tic, including player
 state/position/angle/health/armor/ammo/weapons/powers, both psprites
 (state + tics), all mobjs, active count, spawn-order hash, player/hash/mobj/
 world component hashes, and canonical `hash_sim`.
+
+**M3 software renderer parity:** `view`, `view_hash`, and `frame_hash` also
+match on all **7,920 frames** (DEMO1 1710 + DEMO2 2347 + DEMO3 3863 tics)
+between the 32-bit C oracle and Rust `doom-engine::render::Renderer` at the
+320x200 default baseline (`screenblocks=11`, detail 0, full 320x200 view). This
+covers walls/textures, flats, sky, masked midtextures, sprites, shadow/fuzz,
+translation, invulnerability colormap, psprites and death lowering. Sample
+hashes are in `tests/golden/render_frames.txt`; `tests/render.rs` checks those
+sample tics plus high-res/widescreen framing. The C oracle frame hash covers
+the world renderer only (no HUD/status bar/menu/wipe/automap/palette tinting);
+those UI layers are verified separately in Rust tests/manual smoke tests.
 
 The only informational difference is `rnd` / full `hash`: C advances
 `rndindex` via `M_Random()` in `ST_Ticker` (status-bar face) and
@@ -216,8 +313,12 @@ trace output matches the golden demo playback path.
 
 ## Blockers / limitations
 
-- This harness is simulation-only (`-timedemo -nodraw`); no 320x200 frame
-  buffer hash is emitted yet (renderer-related work belongs to M3).
+- The renderer trace covers the world view only (`R_RenderPlayerView`):
+  no status bar/HUD/menus/automap/wipe/intermission rendering, no damage or
+  item palette shifts, and PPM dumps use base `PLAYPAL` palette 0. The
+  default oracle view is `screenblocks=11` fullscreen (`320x200+0+0`);
+  `ORACLE_SCREENBLOCKS=10` renders the `320x168+0+0` world viewport without
+  its status-bar strip.
 - C `M_Random` (`rndindex`) is not modeled by Rust M2; full `hash` includes it.
   Use `hash_sim` and the gameplay fields for canonical simulation parity until
   status-bar/sound/audio systems land (M4).

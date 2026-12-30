@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Early command-line entrypoint for the Rust DOOM port.
+//! Command-line entrypoint for the Rust DOOM port.
 //!
-//! The playable game loop is still being ported; this binary currently wires
-//! up WAD discovery and map validation so the foundation can be exercised on
-//! real IWADs.
+//! With no arguments (or with `-warp`/`-res`/`-playdemo`/... flags) this opens
+//! the playable native window. Headless inspection, preview, demo-trace, and
+//! single-frame renderer commands remain available via `--...` flags.
 
 use std::env;
 use std::fs;
@@ -14,6 +14,10 @@ use std::process::ExitCode;
 use doom_core::wad::{LumpName, WadDirectory};
 use doom_engine::game::{GameMode, GameState, Skill};
 use doom_engine::resources::Resources;
+
+mod app;
+mod cli;
+mod render_cmd;
 
 fn main() -> ExitCode {
     match run() {
@@ -27,6 +31,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--render-frame") {
+        return render_cmd::run_render_frame(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--render-demo-frame") {
+        return render_cmd::run_render_demo_frame(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "--spawn-preview") {
         return spawn_preview(
             args.get(1).map(String::as_str).unwrap_or("E1M1"),
@@ -67,74 +77,93 @@ fn run() -> Result<(), String> {
             args.get(3),
         );
     }
-    let (command, path) = match args.as_slice() {
-        [] => ("status", None),
-        [one] if one == "--help" || one == "-h" => {
-            print_usage();
-            return Ok(());
-        }
-        [one] => {
-            if one.starts_with('-') {
-                (one.as_str(), None)
-            } else {
-                ("status", Some(PathBuf::from(one)))
-            }
-        }
-        [cmd, path, ..] => (cmd.as_str(), Some(PathBuf::from(path))),
-    };
-
-    let wad_path = match path {
-        Some(path) => path,
-        None => find_iwad().ok_or_else(|| {
-            "no WAD found; pass a path or set DOOMWADDIR (expected testdata/wads/)".to_string()
-        })?,
-    };
-    let mut wads = WadDirectory::new();
-    wads.add_file(&wad_path).map_err(|e| e.to_string())?;
-
-    match command {
-        "status" => {
-            println!("Rust DOOM port (foundation stage)");
-            println!("Loaded WAD: {}", wad_path.display());
-            print_wad_summary(&wads, &wad_path);
-            println!("Game simulation/renderer port is in progress; see doc/rust-port-plan.md.");
-            Ok(())
-        }
-        "--wad-info" => {
-            print_wad_summary(&wads, &wad_path);
-            let maps = map_labels(&wads);
-            println!("maps ({}): {}", maps.len(), maps.join(" "));
-            Ok(())
-        }
-        "--validate-maps" => {
-            print_wad_summary(&wads, &wad_path);
-            let maps = map_labels(&wads);
-            if maps.is_empty() {
-                return Err("no map labels found in WAD".into());
-            }
-            for name in &maps {
-                let map = wads.load_map(name).map_err(|e| e.to_string())?;
-                map.validate()
-                    .map_err(|e| format!("map {name} failed validation: {e}"))?;
-                println!(
-                    "map {name}: {} vertices, {} sectors, {} linedefs, {} sidedefs, {} segs, {} subsectors, {} nodes, {} things",
-                    map.vertices.len(),
-                    map.sectors.len(),
-                    map.line_defs.len(),
-                    map.side_defs.len(),
-                    map.segs.len(),
-                    map.sub_sectors.len(),
-                    map.nodes.len(),
-                    map.things.len()
-                );
-            }
-            Ok(())
-        }
-        other => {
-            print_usage();
-            Err(format!("unknown command: {other}"))
-        }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--help" || arg == "-h" || arg == "-?")
+    {
+        print_usage();
+        return Ok(());
     }
+
+    let first = args.first().map(String::as_str);
+    if matches!(
+        first,
+        Some("--wad-info") | Some("--validate-maps") | Some("status")
+    ) {
+        let command = first.unwrap();
+        let path = args.get(1).map(PathBuf::from);
+        let wad_path = match path {
+            Some(path) => path,
+            None => find_iwad().ok_or_else(|| {
+                "no WAD found; pass a path or set DOOMWADDIR (expected testdata/wads/)".to_string()
+            })?,
+        };
+        let mut wads = WadDirectory::new();
+        wads.add_file(&wad_path).map_err(|e| e.to_string())?;
+        print_wad_summary(&wads, &wad_path);
+        return match command {
+            "status" => {
+                println!(
+                    "Rust DOOM port: playable interactive renderer (M3); see doc/rust-port-plan.md."
+                );
+                Ok(())
+            }
+            "--wad-info" => {
+                let maps = map_labels(&wads);
+                println!("maps ({}): {}", maps.len(), maps.join(" "));
+                Ok(())
+            }
+            "--validate-maps" => {
+                let maps = map_labels(&wads);
+                if maps.is_empty() {
+                    return Err("no map labels found in WAD".into());
+                }
+                for name in &maps {
+                    let map = wads.load_map(name).map_err(|e| e.to_string())?;
+                    map.validate()
+                        .map_err(|e| format!("map {name} failed validation: {e}"))?;
+                    println!(
+                        "map {name}: {} vertices, {} sectors, {} linedefs, {} sidedefs, {} segs, {} subsectors, {} nodes, {} things",
+                        map.vertices.len(),
+                        map.sectors.len(),
+                        map.line_defs.len(),
+                        map.side_defs.len(),
+                        map.segs.len(),
+                        map.sub_sectors.len(),
+                        map.nodes.len(),
+                        map.things.len()
+                    );
+                }
+                Ok(())
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    app::run_interactive(&args)
+}
+
+pub(crate) fn resolve_iwad_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        if path.is_dir() {
+            let env = doom_platform::EnvContext::from_process();
+            if let Some(found) = doom_platform::find_iwad_with(Some(path), &env) {
+                return Ok(found);
+            }
+        }
+        return Err(format!("IWAD not found: {}", path.display()));
+    }
+    let env = doom_platform::EnvContext::from_process();
+    if let Some(found) = doom_platform::find_iwad_with(None, &env) {
+        return Ok(found);
+    }
+    find_iwad().ok_or_else(|| {
+        "no WAD found; pass -iwad <path>, set DOOMWADDIR, or place an IWAD in testdata/wads/"
+            .to_string()
+    })
 }
 
 fn resolve_wad(wad_arg: Option<&String>) -> Result<PathBuf, String> {
@@ -482,18 +511,25 @@ fn play_demo_cli(demo_name: &str, wad_arg: Option<&String>) -> Result<(), String
     Ok(())
 }
 
-fn print_usage() {
+pub(crate) fn print_usage() {
     println!(
-        "Usage: doom [--wad-info <wad> | --validate-maps <wad>]\n\
+        "Usage: doom [interactive] [-iwad <wad>] [-file <pwad>...] [-warp <map>] [-skill 1-5]\n\
+         \x20             [-res WxH | -width W -height H | -2|-3|-4] [-aspect widescreen|pillarbox]\n\
+         \x20             [-fullscreen] [-fit fit|integer|stretch] [-screenblocks 3-11]\n\
+         \x20             [-playdemo <name>] [-timedemo <name>] [-config <path>] [-maxfps N]\n\
+         \x20      doom --wad-info [<wad>] | --validate-maps [<wad>]\n\
          \x20      doom --spawn-preview <map> [<wad>]\n\
          \x20      doom --map-preview <map> [<wad>] [<out.bmp>]\n\
          \x20      doom --walk-preview <map> [<wad>] [<out.bmp>]\n\
          \x20      doom --shoot-preview <map> [<wad>] [<out.bmp>]\n\
          \x20      doom --monster-preview <map> [<wad>] [<out.bmp>]\n\
          \x20      doom --play-demo <DEMO1|file.lmp> [<wad>]\n\
+         \x20      doom --render-frame <map> [--ui] [--width W --height H --aspect widescreen|pillarbox]\n\
+         \x20           [--screenblocks N] [--wad <wad>] [--out <out.bmp>]\n\
+         \x20      doom --render-demo-frame <DEMO1|file.lmp> [--tic N] [same render options]\n\
          \n\
-         Without arguments, finds an IWAD in DOOMWADDIR, the current directory,\n\
-         or testdata/wads/."
+         Without arguments, opens the native window and searches for an IWAD in\n\
+         DOOMWADDIR, the current directory, the per-OS data dir, or testdata/wads/."
     );
     println!();
 }
@@ -519,7 +555,7 @@ fn print_wad_summary(wads: &WadDirectory, wad_path: &Path) {
     );
 }
 
-fn map_labels(wads: &WadDirectory) -> Vec<String> {
+pub(crate) fn map_labels(wads: &WadDirectory) -> Vec<String> {
     let mut maps = Vec::new();
     for index in 0..wads.num_lumps() {
         let Ok(name) = wads.lump_name(index) else {
@@ -556,7 +592,7 @@ fn is_map_label(name: &LumpName) -> bool {
 
 /// Find an IWAD using a deterministic search order similar to modern Doom
 /// ports: DOOMWADDIR, cwd, executable dir, then repo `testdata/wads/`.
-fn find_iwad() -> Option<PathBuf> {
+pub(crate) fn find_iwad() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = env::var("DOOMWADDIR") {
         dirs.push(PathBuf::from(dir));

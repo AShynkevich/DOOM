@@ -8,3 +8,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+winit = "0.30"
+softbuffer = "0.4"

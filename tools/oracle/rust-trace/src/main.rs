@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use doom_core::wad::WadDirectory;
 use doom_engine::demo::parse_demo_header;
 use doom_engine::game::{GameMode, GameState, PlayerState, TicCmd};
+use doom_engine::render::{Renderer, ViewSettings};
 use doom_engine::resources::Resources;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -196,6 +197,7 @@ fn run() -> Result<(), String> {
     state
         .load_level(&wad, &map_name)
         .map_err(|e| format!("failed to load {map_name}: {e}"))?;
+    let mut renderer = Renderer::new(&state.resources, ViewSettings { screenblocks: 11, detail: 0 });
 
     if env::var_os("ORACLE_TRACE_DUMP").is_some() {
         let active = state.mobjs.iter().filter(|m| !m.removed).count();
@@ -232,6 +234,7 @@ hash_players=0x{:016x} hash_mobjs=0x{:016x} hash_world=0x{:016x}",
         offset += 4;
         state.players[0].cmd = cmd;
         state.tick();
+        renderer.render_player_view(&state, 0);
         tics += 1;
 
         let p = &state.players[0];
@@ -296,7 +299,8 @@ p0_hasmo={} p0_mx={} p0_my={} p0_mz={} p0_angle={} p0_mstate={} \
 p0_armortype={} p0_weapons={} p0_killcount={} p0_itemcount={} p0_secretcount={} \
 p0_ps0_state={} p0_ps0_tics={} p0_ps1_state={} p0_ps1_tics={} p0_powers={} \
 mobjs={} active={} hash=0x{:016x} hash_sim=0x{:016x} \
-hash_players=0x{:016x} hash_mobjs=0x{:016x} hash_world=0x{:016x}",
+hash_players=0x{:016x} hash_mobjs=0x{:016x} hash_world=0x{:016x} \
+view={}x{}+{}+{} view_hash=0x{:016x} frame_hash=0x{:016x}",
             tics,
             state.leveltime,
             state.rng.rnd_index(),
@@ -336,6 +340,12 @@ hash_players=0x{:016x} hash_mobjs=0x{:016x} hash_world=0x{:016x}",
             hash_players,
             hash_mobjs,
             hash_world,
+            renderer.scaledviewwidth,
+            renderer.viewheight,
+            renderer.viewwindowx,
+            renderer.viewwindowy,
+            renderer.view_hash(),
+            renderer.screen.region_hash(0, 0, 320, 200),
         );
 
         if state.level_completed || tics >= 50_000 {

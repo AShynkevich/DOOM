@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Headless single-frame renderer command for M3 screenshots and golden
+//! checks (`--render-frame` / `--render-demo-frame`).
+
+use std::fs;
+use std::path::PathBuf;
+
+use doom_core::wad::WadDirectory;
+use doom_engine::demo::{demo_lump_or_file, parse_demo_header};
+use doom_engine::game::{GameMode, GameState, Skill, TicCmd};
+use doom_engine::gfx::parse_playpal;
+use doom_engine::render::{AspectPolicy, RenderTarget, Renderer, ViewSettings};
+use doom_engine::resources::Resources;
+
+use crate::{find_iwad, map_labels};
+
+#[derive(Debug, Clone)]
+pub struct FrameOptions {
+    pub width: usize,
+    pub height: usize,
+    pub aspect: AspectPolicy,
+    pub screenblocks: i32,
+    pub detail: i32,
+    pub tic: u32,
+    pub out: Option<PathBuf>,
+    pub wad: Option<PathBuf>,
+    /// Composite the full M3 session UI/HUD/menu frame instead of world only.
+    pub ui: bool,
+}
+
+impl Default for FrameOptions {
+    fn default() -> Self {
+        Self {
+            width: 320,
+            height: 200,
+            aspect: AspectPolicy::Widescreen,
+            screenblocks: 11,
+            detail: 0,
+            tic: 1,
+            out: None,
+            wad: None,
+            ui: false,
+        }
+    }
+}
+
+fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String> {
+    let mut positional = Vec::new();
+    let mut opts = FrameOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (key, inline) = match rest.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (rest, None),
+            };
+            let mut take_value = || -> Result<String, String> {
+                if let Some(v) = inline.clone() {
+                    return Ok(v);
+                }
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for --{key}"))
+            };
+            match key {
+                "width" | "w" => {
+                    opts.width = take_value()?
+                        .parse()
+                        .map_err(|_| "--width expects a number".to_string())?;
+                }
+                "height" | "h" => {
+                    opts.height = take_value()?
+                        .parse()
+                        .map_err(|_| "--height expects a number".to_string())?;
+                }
+                "aspect" => {
+                    let value = take_value()?;
+                    opts.aspect = match value.to_ascii_lowercase().as_str() {
+                        "widescreen" | "wide" | "fov" => AspectPolicy::Widescreen,
+                        "pillarbox" | "43" | "4:3" | "classic" => AspectPolicy::Pillarbox43,
+                        _ => {
+                            return Err(format!("unknown aspect '{value}' (widescreen|pillarbox)"));
+                        }
+                    };
+                }
+                "screenblocks" | "blocks" => {
+                    opts.screenblocks = take_value()?
+                        .parse()
+                        .map_err(|_| "--screenblocks expects 3..11".to_string())?;
+                    if !(3..=11).contains(&opts.screenblocks) {
+                        return Err("--screenblocks must be between 3 and 11".into());
+                    }
+                }
+                "detail" => {
+                    opts.detail = take_value()?
+                        .parse()
+                        .map_err(|_| "--detail expects 0 or 1".to_string())?;
+                }
+                "ui" | "hud" => {
+                    opts.ui = true;
+                }
+                "tic" | "tics" => {
+                    opts.tic = take_value()?
+                        .parse()
+                        .map_err(|_| "--tic expects a tic number".to_string())?;
+                }
+                "out" | "output" => opts.out = Some(PathBuf::from(take_value()?)),
+                "wad" | "iwad" => opts.wad = Some(PathBuf::from(take_value()?)),
+                other => return Err(format!("unknown option --{other}")),
+            }
+        } else if let Some(rest) = arg.strip_prefix("-res=") {
+            let (w, h) = rest
+                .split_once('x')
+                .ok_or_else(|| "-res= expects WxH".to_string())?;
+            opts.width = w.parse().map_err(|_| "bad -res width".to_string())?;
+            opts.height = h.parse().map_err(|_| "bad -res height".to_string())?;
+        } else if matches!(arg.as_str(), "-2" | "-3" | "-4") {
+            let factor: usize = arg[1..].parse().map_err(|_| "bad scale".to_string())?;
+            opts.width = 320 * factor;
+            opts.height = 200 * factor;
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+    Ok((positional, opts))
+}
+
+fn resolve_wad(explicit: Option<&PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path.clone());
+    }
+    find_iwad().ok_or_else(|| {
+        "no WAD found; pass --wad <path> or set DOOMWADDIR (expected testdata/wads/)".into()
+    })
+}
+
+fn load_wads(path: &PathBuf) -> Result<WadDirectory, String> {
+    let mut wads = WadDirectory::new();
+    wads.add_file(path).map_err(|e| e.to_string())?;
+    Ok(wads)
+}
+
+fn palette0(resources: &Resources) -> [u8; 768] {
+    parse_playpal(&resources.playpal)
+        .into_iter()
+        .next()
+        .unwrap_or([0; 768])
+}
+
+fn write_frame(
+    renderer: &Renderer,
+    resources: &Resources,
+    default_name: &str,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    let out_path = out.unwrap_or_else(|| {
+        PathBuf::from("testdata")
+            .join("generated")
+            .join(format!("{default_name}.bmp"))
+    });
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let palette = palette0(resources);
+    let bmp = renderer.screen.encode_bmp(&palette);
+    fs::write(&out_path, &bmp)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    println!(
+        "Wrote {} ({}x{}, view={}x{}+{}+{}, view_hash=0x{:016x}, frame_hash=0x{:016x})",
+        out_path.display(),
+        renderer.screen.width,
+        renderer.screen.height,
+        renderer.scaledviewwidth,
+        renderer.viewheight,
+        renderer.viewwindowx,
+        renderer.viewwindowy,
+        renderer.view_hash(),
+        renderer
+            .screen
+            .region_hash(0, 0, renderer.screen.width, renderer.screen.height)
+    );
+    Ok(())
+}
+
+/// Render the first-person view for a map (`--render-frame`).
+pub fn run_render_frame(args: &[String]) -> Result<(), String> {
+    let (positional, opts) = parse_options(args)?;
+    let map_name = positional.first().map(String::as_str).unwrap_or("E1M1");
+    let wad_path = resolve_wad(opts.wad.as_ref())?;
+    let wads = load_wads(&wad_path)?;
+    let maps = map_labels(&wads);
+    if !maps.iter().any(|m| m == map_name) {
+        return Err(format!(
+            "map {map_name} not found (available: {})",
+            maps.join(" ")
+        ));
+    }
+    let game_mode = crate::cli::detect_game_mode(Some(&wad_path), &wads);
+    let target = RenderTarget::new(opts.width, opts.height, opts.aspect);
+    if opts.ui {
+        let settings = crate::app::SessionSettings {
+            target,
+            skill: Skill::Medium,
+            screenblocks: opts.screenblocks,
+            detail: opts.detail,
+            start_map: Some(map_name.to_string()),
+            ..Default::default()
+        };
+        let mut session = crate::app::DoomSession::new(wads, game_mode, settings)?;
+        session.tick_tics(opts.tic.max(1));
+        session.render_frame();
+        let out_path = opts.out.unwrap_or_else(|| {
+            PathBuf::from("testdata").join("generated").join(format!(
+                "{}-ui-{}x{}-blocks{}.bmp",
+                map_name.to_ascii_lowercase(),
+                opts.width,
+                opts.height,
+                opts.screenblocks
+            ))
+        });
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let palette = session.frame_palette();
+        let bmp = session.frame.encode_bmp(&palette);
+        fs::write(&out_path, &bmp)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!(
+            "Wrote {} ({}x{}, UI composited, screenblocks={}, view_hash=0x{:016x})",
+            out_path.display(),
+            session.frame.width,
+            session.frame.height,
+            opts.screenblocks,
+            session.renderer.view_hash()
+        );
+        return Ok(());
+    }
+    let resources = Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
+    let mut state = GameState::new(resources, game_mode, Skill::Medium);
+    state
+        .load_level(&wads, map_name)
+        .map_err(|e| format!("failed to load {map_name}: {e}"))?;
+    let mut renderer = Renderer::new_with_target(
+        &state.resources,
+        ViewSettings {
+            screenblocks: opts.screenblocks,
+            detail: opts.detail,
+        },
+        target,
+    );
+    let tics = opts.tic.max(1);
+    for _ in 0..tics {
+        state.tick();
+        renderer.render_player_view(&state, 0);
+    }
+    let name = format!(
+        "{}-view-{}x{}",
+        map_name.to_ascii_lowercase(),
+        opts.width,
+        opts.height
+    );
+    write_frame(&renderer, &state.resources, &name, opts.out)
+}
+
+/// Render a frame from demo playback (`--render-demo-frame DEMO1 --tic N`).
+pub fn run_render_demo_frame(args: &[String]) -> Result<(), String> {
+    let (positional, opts) = parse_options(args)?;
+    let demo_name = positional.first().map(String::as_str).unwrap_or("DEMO1");
+    let wad_path = resolve_wad(opts.wad.as_ref())?;
+    let wads = load_wads(&wad_path)?;
+    let demo = demo_lump_or_file(&wads, demo_name)?;
+    let (skill, episode, map, _, _, _, _, mut offset) =
+        parse_demo_header(&demo).map_err(|e| e.to_string())?;
+    let game_mode = if wads.check_num_for_name("MAP01").is_some() {
+        GameMode::Commercial
+    } else {
+        GameMode::Registered
+    };
+    let resources = Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
+    let mut state = GameState::new(resources, game_mode, skill);
+    state
+        .load_level(&wads, &format!("E{episode}M{map}"))
+        .map_err(|e| format!("failed to load E{episode}M{map}: {e}"))?;
+    let target = RenderTarget::new(opts.width, opts.height, opts.aspect);
+    let mut renderer = Renderer::new_with_target(
+        &state.resources,
+        ViewSettings {
+            screenblocks: opts.screenblocks,
+            detail: opts.detail,
+        },
+        target,
+    );
+    let target_tic = opts.tic.max(1);
+    let mut tic = 0u32;
+    while offset + 4 <= demo.len() && demo[offset] != 0x80 && tic < target_tic {
+        let cmd = TicCmd {
+            forward_move: demo[offset] as i8,
+            side_move: demo[offset + 1] as i8,
+            angle_turn: i16::from_be_bytes([demo[offset + 2], 0]),
+            consistancy: 0,
+            chat_char: 0,
+            buttons: demo[offset + 3],
+        };
+        offset += 4;
+        state.players[0].cmd = cmd;
+        state.tick();
+        renderer.render_player_view(&state, 0);
+        tic += 1;
+    }
+    let name = format!(
+        "{}-tic{}-{}x{}",
+        demo_name.to_ascii_lowercase(),
+        tic,
+        opts.width,
+        opts.height
+    );
+    write_frame(&renderer, &state.resources, &name, opts.out)
+}

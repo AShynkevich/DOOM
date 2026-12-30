@@ -2,10 +2,16 @@
 """Compare C-oracle and Rust per-tic trace files line by line.
 
 Usage: compare_traces.py <c.trace> <rust.trace> [--ignore field,field]
+                         [--require-renderer]
 
 Reads `key=value` tokens from each non-comment line. Reports tic counts,
 per-field mismatch counts and the first mismatching tic, and exits 0 when
 all compared fields match.
+
+Renderer-only fields (`view`, `view_hash`, `frame_hash`) are skipped by
+default when the Rust trace does not contain them yet (M2 gameplay-only
+traces); if Rust emits them they are compared. Pass `--require-renderer`
+to treat missing renderer fields as a mismatch.
 """
 
 import sys
@@ -39,8 +45,12 @@ def main(argv):
     # sound code that M2 intentionally does not simulate yet (canonical gameplay
     # parity is checked via hash_sim and the explicit simulation fields).
     ignore = {"hash", "rnd"}
+    renderer_fields = {"view", "view_hash", "frame_hash"}
+    require_renderer = False
     for arg in argv[3:]:
-        if arg.startswith("--ignore="):
+        if arg == "--require-renderer":
+            require_renderer = True
+        elif arg.startswith("--ignore="):
             ignore.update(arg.split("=", 1)[1].split(","))
 
     c_rows, c_keys = read_trace(c_path)
@@ -50,7 +60,27 @@ def main(argv):
     if len(c_rows) != len(r_rows):
         print(f"   TIC COUNT MISMATCH (C={len(c_rows)} Rust={len(r_rows)})")
 
-    keys = [k for k in c_keys if k not in ignore]
+    r_key_set = set(r_keys)
+    renderer_missing = [
+        k for k in c_keys if k in renderer_fields and k not in r_key_set
+    ]
+    skipped_renderer = set()
+    if renderer_missing:
+        if require_renderer:
+            print(
+                "   renderer fields missing from Rust (required): "
+                + ", ".join(renderer_missing)
+            )
+        else:
+            skipped_renderer = set(renderer_missing)
+            print(
+                "   renderer-only fields absent from Rust (ignored for now): "
+                + ", ".join(renderer_missing)
+            )
+
+    keys = [
+        k for k in c_keys if k not in ignore and k not in skipped_renderer
+    ]
     mismatches = {}
     first_bad = None
     for i in range(min(len(c_rows), len(r_rows))):

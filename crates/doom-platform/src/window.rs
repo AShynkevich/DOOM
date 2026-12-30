@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Native window, event loop, input translation, and presentation driver.
+//!
+//! Uses winit 0.30's `ApplicationHandler`/`EventLoop::run_app` with a
+//! `softbuffer` presenter. The event loop must be created and run on the main
+//! thread (required by macOS/Windows). Tests must not call [`run_window`]; all
+//! scaling/conversion logic lives in the pure functions in [`crate::presenter`].
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button};
+use crate::pacing::MAX_RENDER_FPS;
+use crate::presenter::Presenter;
+
+/// Error returned by the native window/presenter layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformError {
+    EventLoop(String),
+    Window(String),
+    Present(String),
+}
+
+impl fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EventLoop(msg) => write!(f, "event loop error: {msg}"),
+            Self::Window(msg) => write!(f, "window error: {msg}"),
+            Self::Present(msg) => write!(f, "presentation error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PlatformError {}
+
+/// Callbacks invoked by [`run_window`] on the main/event-loop thread.
+pub trait AppHandler {
+    /// A translated input or window lifecycle event.
+    fn on_event(&mut self, event: PlatformEvent, control: &mut AppControl);
+
+    /// Called when a frame should be rendered/presented. Call
+    /// [`Presenter::present_indexed`] with the latest indexed framebuffer.
+    fn on_frame(&mut self, presenter: &mut Presenter);
+
+    /// Frame callback that also receives window controls. The built-in
+    /// window loop calls this variant; the default forwards to [`Self::on_frame`]
+    /// so simple handlers do not need to implement it.
+    fn on_frame_with_control(&mut self, presenter: &mut Presenter, _control: &mut AppControl) {
+        self.on_frame(presenter);
+    }
+}
+
+/// Options for the native window loop.
+#[derive(Debug, Clone)]
+pub struct WindowOptions {
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
+    pub fullscreen: bool,
+    pub max_fps: u32,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 400,
+            title: "DOOM".to_string(),
+            fullscreen: false,
+            max_fps: MAX_RENDER_FPS,
+        }
+    }
+}
+
+/// Window controls available from [`AppHandler::on_event`].
+pub struct AppControl {
+    window: Option<Arc<Window>>,
+    exit_requested: bool,
+    mouse_captured: bool,
+    max_fps: u32,
+}
+
+impl AppControl {
+    fn new(window: Arc<Window>) -> Self {
+        Self {
+            window: Some(window),
+            exit_requested: false,
+            mouse_captured: false,
+            max_fps: MAX_RENDER_FPS,
+        }
+    }
+
+    /// Ask the window system to deliver a redraw soon.
+    pub fn request_redraw(&mut self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Set the window title.
+    pub fn set_title(&mut self, title: &str) {
+        if let Some(window) = &self.window {
+            window.set_title(title);
+        }
+    }
+
+    /// Toggle between windowed and borderless-fullscreen on the current
+    /// monitor.
+    pub fn toggle_fullscreen(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        } else {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+    }
+
+    /// Switch between windowed and borderless fullscreen.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if let Some(window) = &self.window {
+            window.set_fullscreen(if fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.fullscreen().is_some())
+    }
+
+    /// Request closure of the event loop after the current callback returns.
+    pub fn exit(&mut self) {
+        self.exit_requested = true;
+    }
+
+    /// Request an inner window size in logical pixels (HiDPI-aware: winit
+    /// scales this by the monitor scale factor).
+    pub fn set_inner_size(&mut self, width: u32, height: u32) {
+        if let Some(window) = &self.window {
+            let _ = window.request_inner_size(LogicalSize::new(width, height));
+        }
+    }
+
+    /// Enable/disable relative mouse capture for gameplay. Capturing locks the
+    /// cursor to the window and hides it; best-effort across platforms.
+    pub fn set_mouse_capture(&mut self, captured: bool) {
+        self.mouse_captured = captured;
+        self.apply_mouse_capture();
+    }
+
+    pub fn mouse_captured(&self) -> bool {
+        self.mouse_captured
+    }
+
+    fn apply_mouse_capture(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if self.mouse_captured {
+            window.set_cursor_visible(false);
+            if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            }
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+    }
+
+    fn release_cursor(&self) {
+        if let Some(window) = &self.window {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+    }
+
+    /// Redraw/pacing cap used by the built-in timed redraw scheduler (`0`
+    /// disables the built-in cap and polls continuously; caller must then
+    /// provide its own wait/vsync).
+    pub fn set_max_fps(&mut self, max_fps: u32) {
+        self.max_fps = max_fps;
+    }
+
+    pub fn max_fps(&self) -> u32 {
+        self.max_fps
+    }
+
+    /// Current HiDPI scale factor.
+    pub fn scale_factor(&self) -> f64 {
+        self.window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor())
+    }
+
+    /// Current inner size in physical pixels.
+    pub fn inner_size(&self) -> (u32, u32) {
+        self.window.as_ref().map_or((0, 0), |window| {
+            let size = window.inner_size();
+            (size.width, size.height)
+        })
+    }
+
+    fn take_exit(&mut self) -> bool {
+        std::mem::take(&mut self.exit_requested)
+    }
+}
+
+struct Active {
+    window: Arc<Window>,
+    presenter: Presenter,
+    control: AppControl,
+    focused: bool,
+    occluded: bool,
+    minimized: bool,
+}
+
+struct WindowApp<'a, H: AppHandler> {
+    handler: &'a mut H,
+    initial_width: u32,
+    initial_height: u32,
+    title: String,
+    fullscreen: bool,
+    max_fps: u32,
+    active: Option<Active>,
+    next_frame: Option<Instant>,
+    error: Option<PlatformError>,
+}
+
+impl<H: AppHandler> WindowApp<'_, H> {
+    fn emit(&mut self, event: PlatformEvent, event_loop: &ActiveEventLoop) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        self.handler.on_event(event, &mut active.control);
+        if active.control.take_exit() {
+            event_loop.exit();
+        }
+    }
+
+    fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
+        let mut attributes = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(self.initial_width, self.initial_height))
+            .with_resizable(true);
+        if self.fullscreen {
+            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|err| PlatformError::Window(err.to_string()))?,
+        );
+        let presenter = Presenter::new(window.clone())?;
+        let mut control = AppControl::new(window.clone());
+        let monitor_mhz = window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        control.max_fps = effective_max_fps(self.max_fps, monitor_mhz);
+        self.active = Some(Active {
+            window: window.clone(),
+            presenter,
+            control,
+            focused: true,
+            occluded: false,
+            minimized: false,
+        });
+        self.next_frame = Some(Instant::now());
+        window.request_redraw();
+        Ok(())
+    }
+
+    fn is_paused(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.focused || active.occluded || active.minimized)
+    }
+
+    fn resume_rendering(&mut self) {
+        if self.is_paused() {
+            return;
+        }
+        self.next_frame = Some(Instant::now());
+        if let Some(active) = self.active.as_ref() {
+            active.window.request_redraw();
+        }
+    }
+}
+
+impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.active.is_none()
+            && let Err(err) = self.create_window(event_loop)
+        {
+            self.error = Some(err);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.emit(PlatformEvent::QuitRequested, event_loop);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                if let Some(code) = map_winit_key(&event.logical_key) {
+                    let platform_event = match event.state {
+                        ElementState::Pressed => PlatformEvent::KeyDown(code),
+                        ElementState::Released => PlatformEvent::KeyUp(code),
+                    };
+                    self.emit(platform_event, event_loop);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let index = map_winit_mouse_button(button);
+                self.emit(
+                    PlatformEvent::MouseButton {
+                        button: index,
+                        down: state == ElementState::Pressed,
+                    },
+                    event_loop,
+                );
+            }
+            WindowEvent::Focused(focused) => {
+                let mut lost = false;
+                if let Some(active) = self.active.as_mut() {
+                    lost = active.focused && !focused;
+                    active.focused = focused;
+                    if focused {
+                        active.control.apply_mouse_capture();
+                    } else {
+                        active.control.release_cursor();
+                    }
+                }
+                if lost {
+                    self.emit(PlatformEvent::FocusLost, event_loop);
+                } else if focused {
+                    self.resume_rendering();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                let mut lost = false;
+                if let Some(active) = self.active.as_mut() {
+                    lost = occluded && !active.occluded;
+                    active.occluded = occluded;
+                    if occluded {
+                        active.control.release_cursor();
+                    } else {
+                        active.control.apply_mouse_capture();
+                    }
+                }
+                if lost {
+                    self.emit(PlatformEvent::FocusLost, event_loop);
+                } else if !occluded {
+                    self.resume_rendering();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(active) = self.active.as_mut() else {
+                    return;
+                };
+                if !active.focused || active.occluded || active.minimized {
+                    return;
+                }
+                self.handler
+                    .on_frame_with_control(&mut active.presenter, &mut active.control);
+                if active.control.take_exit() {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                let zero_sized = size.width == 0 || size.height == 0;
+                let mut lost = false;
+                if let Some(active) = self.active.as_mut() {
+                    if zero_sized {
+                        if !active.minimized {
+                            active.minimized = true;
+                            active.control.release_cursor();
+                            lost = true;
+                        }
+                    } else if active.minimized {
+                        active.minimized = false;
+                        active.control.apply_mouse_capture();
+                    }
+                }
+                if lost {
+                    self.emit(PlatformEvent::FocusLost, event_loop);
+                } else if !zero_sized {
+                    self.resume_rendering();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // Presenter queries window.inner_size()/scale_factor() at
+                // present time, so HiDPI changes are handled there.
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            let allowed = self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.focused && !active.occluded);
+            if !allowed {
+                return;
+            }
+            let dx = delta
+                .0
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            let dy = delta
+                .1
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            if dx != 0 || dy != 0 {
+                self.emit(PlatformEvent::MouseMove { dx, dy }, event_loop);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(active) = self.active.as_ref() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        if active.control.exit_requested {
+            event_loop.exit();
+            return;
+        }
+        if !active.focused || active.occluded || active.minimized {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let max_fps = active.control.max_fps;
+        let now = Instant::now();
+        let due = self.next_frame.is_none_or(|deadline| now >= deadline);
+        if due {
+            active.window.request_redraw();
+            self.next_frame = frame_interval(max_fps).map(|interval| now + interval);
+        }
+        match self.next_frame {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Poll),
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(active) = self.active.as_ref() {
+            active.control.release_cursor();
+        }
+    }
+}
+
+/// Cap a requested presentation rate to the current monitor refresh rate
+/// (up to the requested cap). `max_fps == 0` means uncapped and is preserved;
+/// unknown/invalid monitor rates leave the requested cap unchanged.
+fn effective_max_fps(requested: u32, monitor_millihertz: Option<u32>) -> u32 {
+    if requested == 0 {
+        return 0;
+    }
+    match monitor_millihertz {
+        Some(mhz) if mhz > 0 => {
+            let refresh = (mhz.saturating_add(500) / 1000).max(1);
+            requested.min(refresh)
+        }
+        _ => requested,
+    }
+}
+
+fn frame_interval(max_fps: u32) -> Option<Duration> {
+    if max_fps == 0 {
+        None
+    } else {
+        let period_ns = (1_000_000_000u64 / u64::from(max_fps)).max(1);
+        Some(Duration::from_nanos(period_ns))
+    }
+}
+
+/// Run the native window/event loop until the handler requests exit or the
+/// window is closed.
+///
+/// `initial_width`/`initial_height` are logical pixels (scaled to physical
+/// pixels according to the monitor's HiDPI scale factor). Must be called on
+/// the main thread; on macOS/Windows the OS event loop requires it. The loop
+/// schedules redraws at up to [`MAX_RENDER_FPS`] via a timed wait (not a busy
+/// spin); use [`AppControl::set_max_fps`] to change the cap.
+pub fn run_window<H: AppHandler>(
+    initial_width: u32,
+    initial_height: u32,
+    title: &str,
+    handler: &mut H,
+) -> Result<(), PlatformError> {
+    run_window_with_options(
+        WindowOptions {
+            width: initial_width,
+            height: initial_height,
+            title: title.to_string(),
+            ..WindowOptions::default()
+        },
+        handler,
+    )
+}
+
+/// Run the native window loop with explicit startup options (initial size,
+/// fullscreen, and render-rate cap). Must be called on the main thread.
+pub fn run_window_with_options<H: AppHandler>(
+    options: WindowOptions,
+    handler: &mut H,
+) -> Result<(), PlatformError> {
+    let event_loop = EventLoop::new().map_err(|err| PlatformError::EventLoop(err.to_string()))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = WindowApp {
+        handler,
+        initial_width: options.width.max(1),
+        initial_height: options.height.max(1),
+        title: options.title,
+        fullscreen: options.fullscreen,
+        max_fps: options.max_fps,
+        active: None,
+        next_frame: None,
+        error: None,
+    };
+    let loop_result = event_loop
+        .run_app(&mut app)
+        .map_err(|err| PlatformError::EventLoop(err.to_string()));
+    if let Some(err) = app.error {
+        return Err(err);
+    }
+    loop_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_refresh_caps_presentation_rate() {
+        // 59.94 Hz monitor reported in millihertz.
+        assert_eq!(effective_max_fps(120, Some(59_940)), 60);
+        assert_eq!(effective_max_fps(120, Some(120_000)), 120);
+        assert_eq!(effective_max_fps(60, Some(144_000)), 60);
+        assert_eq!(effective_max_fps(120, None), 120);
+        assert_eq!(effective_max_fps(0, Some(60_000)), 0);
+    }
+
+    #[test]
+    fn frame_intervals_respect_cap_and_uncapped_mode() {
+        assert_eq!(frame_interval(120), Some(Duration::from_nanos(8_333_333)));
+        assert_eq!(frame_interval(60), Some(Duration::from_nanos(16_666_666)));
+        assert_eq!(frame_interval(0), None);
+        assert_eq!(frame_interval(u32::MAX), Some(Duration::from_nanos(1)));
+    }
+}

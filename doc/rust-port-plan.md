@@ -1,6 +1,6 @@
 # Rust Port Plan
 
-Status: active implementation (M0–M2 complete; M3 next). Target: a Rust
+Status: active implementation (M0–M3 complete; M4 next). Target: a Rust
 implementation of Linux Doom 1.10 with gameplay, rendering, demo, and WAD
 behavior compatible with the original C release, plus a modern cross-platform
 layer for Linux, macOS, and Windows and smooth presentation on displays up to
@@ -20,18 +20,22 @@ sessions know the real state without re-reading the whole Rust tree.
 | M0 — Oracle and fixtures | Complete | `testdata/wads/` asset convention, Rust integration/golden tests, and Docker C-oracle harness (`tools/oracle/`: static 32-bit i386 build + qemu-user, headless video/sound stubs, per-tic traces, Rust compare helper). `./tools/oracle/oracle.sh all` reports `MATCH` for DEMO1–3 on all compared gameplay fields and canonical `hash_sim` (C `rnd`/full `hash` is informational because status/sound `M_Random` is modeled in M4). Details in `tools/oracle/README.md`. |
 | M1 — Workspace and pure foundations | Complete | Workspace, fixed-point/BAM tables, RNG, WAD/map parsing, generated `info`/`sounds` tables, argv/bbox, timing accumulator; 58 workspace tests passing. |
 | M2 — Headless simulation parity | Complete | Resources, world/BSP, spawning, mobjs/thinkers, collision/movement, player, pickups/damage, psprites/weapons, hitscan/missiles, sight/noise/core enemy AI, specials (`p_spec`), save/load (`RDOOMSV1`), demo playback (`DEMO1`–`DEMO3`) verified tic-for-tic against the C oracle on every compared gameplay field and `hash_sim`; Rust golden hashes in `tests/golden/doom_demos.txt` updated, BFG spray/exit hooks. Exotic boss/vile/brain actions and minor p_spec edge cases outside DEMO1–3 coverage remain tracked for M5/M7 parity passes. |
-| M3 — Software renderer/window | Not started | Only temporary top-down BMP previews (`doom-engine::preview`) exist; real index-8 renderer, X11/winit presentation, input, 120 Hz loop UI are TODO. |
+| M3 — Software renderer/window | Complete | Index-8 software renderer (`gfx.rs`/`render.rs`: BSP, walls/masked midtextures, flats, sky, sprites/fuzz/translation/colormaps, psprites) matches the C oracle on `view`, `view_hash`, and `frame_hash` for all 7,920 DEMO1–3 tics at 320x200 baseline; configurable high-res (800x600/1024x768/1080p) and widescreen FOV/pillarbox framing with logical 320x200 UI compositing (status bar anchored bottom/centered in widescreen, tiled border for reduced views, melt wipes spanning target). UI layer (`ui.rs`: font, title/menus, HUD/status bar, messages, automap, wipe, intermission/finale). Platform layer (`doom-platform`: winit 0.30 window/input, softbuffer nearest-neighbor presentation/HiDPI, 35 Hz/up-to-120 Hz pacer, monitor-refresh cap, per-OS config/save/WAD paths). Playable `doom` app (`crates/doom/src/{app,cli}.rs`: title/demo loop, menu new game, warp/skill, mouse/keys, optional camera interpolation, `-res/-width/-height/-aspect/-fullscreen/-fit/-screenblocks/-config/-file/-playdemo/-timedemo`, `@response`). 60/120 Hz pacing and resolution-aspect simulation-invariance tested. |
 | M4 — Cross-platform audio | Not started | `cpal` mixer/audio backend not started. |
-| M5 — Full single-player parity | Not started | Config/save paths, CLI parity, demo record/loadgame, polish. |
+| M5 — Full single-player parity | Not started | Remaining CLI/key-binding parity, `-loadgame`, demo recording, `-turbo`, high-res UX polish, and edge-case parity passes. |
 | M6 — Multiplayer | Not started | UDP protocol/port; single-player loop only today. |
-| M7 — Hardening/cutover | Not started | CI matrix, fuzzing, performance, docs. |
+| M7 — Hardening/cutover | Not started | CI matrix, fuzzing, performance, docs, high-res/widescreen cutover checks. |
+| M8 — Optional modern rendering, filters, and mouselook | Not started (post-parity, opt-in) | GPU world renderer/presentation backend, shader upscaling/filtering, optional mouselook; off by default, never affects default parity/demo playback. |
 
 Agent execution workflow (phase-completion protocol and subagent roles) is in
 `doc/agent-workflow.md`.
 
-Current user-visible hooks: `cargo run -p doom -- --wad-info`, `--validate-maps`,
-`--spawn-preview E1M1`, `--map-preview E1M1`, `--walk-preview E1M1`,
-`--shoot-preview E1M1`, `--monster-preview E1M1` (see `AGENTS.md`).
+Current user-visible hooks: interactive `cargo run -p doom --`
+(`-warp E1M1`, `-res 800x600`, `-aspect widescreen|pillarbox`, `-playdemo DEMO1`,
+...); headless `--wad-info`, `--validate-maps`, `--spawn-preview E1M1`,
+`--map-preview E1M1`, `--walk-preview E1M1`, `--shoot-preview E1M1`,
+`--monster-preview E1M1`, `--play-demo DEMO1`, `--render-frame` / `--render-demo-frame`
+(including `--ui` composited HUD frames), and `-timedemo DEMO1` (see `AGENTS.md`).
 
 ## Goals and non-goals
 
@@ -43,6 +47,14 @@ Current user-visible hooks: `cargo run -p doom -- --wad-info`, `--validate-maps`
   monster AI, collision, specials, RNG order, and save/load restoration.
 - Match the software renderer output for the original 320x200 frame buffer,
   palette, colormaps, lighting, and screen-size multipliers (`-2`/`-3`/`-4`).
+- Support higher-resolution software rendering (e.g. `800x600`, `1024x768`,
+  `1280x720`, `1920x1080`) and widescreen aspect ratios (16:9/16:10) without
+  changing simulation or 35 Hz tic behavior, while keeping the original 4:3
+  320x200 mode as the exact golden-parity baseline.
+- Keep the software renderer and vanilla controls as the faithful default;
+  optionally add GPU rendering/presentation, shader post-processing/filters,
+  and mouselook in the post-parity milestone M8 behind explicit opt-in
+  settings. M8 features must never affect default demo/simulation parity.
 - Preserve existing CLI behavior useful to players: `-warp`, `-skill`,
   `-file`, `-playdemo`, `-timedemo`, `-record`, `-loadgame`, `-config`,
   response files (`@file`), `-nomonsters`, `-fast`, `-respawn`, `-turbo`,
@@ -58,9 +70,13 @@ Current user-visible hooks: `cargo run -p doom -- --wad-info`, `--validate-maps`
 
 ### Initially out of scope
 
-- New rendering features (OpenGL/Vulkan, high resolution, widescreen, mouselook).
-  The first target is a faithful 8-bit software renderer presented through a
-  modern window.
+- During the faithful M0–M7 baseline: a GPU world renderer replacing the
+  software renderer, shader post-processing/filtering, mouselook, and
+  gameplay-changing widescreen hacks. The default renderer stays 8-bit
+  palette-indexed software, and simulation parity is always measured with
+  vanilla controls/rendering. Optional GPU rendering/presentation, shader
+  filters, and mouselook are planned for the post-parity, opt-in milestone M8
+  (off by default, disabled in demo/timedemo parity runs).
 - Modding/scripting APIs, new game modes, or gameplay rebalancing.
 - `-statcopy` (a raw pointer passed in argv), `-cdrom` (Windows path hack),
   and developer-only flags that point at the missing `../data` tree
@@ -204,8 +220,10 @@ Keep the engine crate free of window-system/audio/network APIs. `doom-platform`
 defines the contracts; `doom` wires them to the OS. Recommended crates:
 
 - **Window/input**: `winit` (Win32, Cocoa, X11/Wayland).
-- **Presentation**: `pixels`/`wgpu` for a GPU-presented 320x200 texture with
-  vsync and nearest-neighbor scaling, or `softbuffer` as a lighter fallback.
+- **Presentation**: `pixels`/`wgpu` for a GPU-presented indexed framebuffer
+  (default 320x200, optionally higher internal resolutions) with vsync and
+  nearest-neighbor/aspect-correct scaling, or `softbuffer` as a lighter
+  fallback.
   Convert the 8-bit indexed buffer to RGBA via the active palette in a shader
   or a CPU LUT pass; keep the software renderer itself palette-indexed.
 - **Audio**: `cpal` (CoreAudio, WASAPI, ALSA/PipeWire/PulseAudio), 16-bit
@@ -257,13 +275,58 @@ Rules:
   selection order (`d_main.c:IdentifyVersion`) within a directory.
 - Window behavior: resizable window, fullscreen/borderless toggle, hi-DPI
   aware (Retina 2x, Windows scaling), integer or aspect-correct nearest-neighbor
-  scaling with black bars rather than blurry filtering. Handle minimize/focus
-  loss by pausing presentation and resetting timing baselines, not by running
-  simulation in the background.
+  scaling with black bars rather than blurry filtering. Support selectable
+  internal resolutions (320x200 parity baseline plus e.g. 800x600, 1024x768,
+  1280x720, 1920x1080) and widescreen aspect ratios (16:9/16:10) via CLI/config
+  (planned names: `-width`/`-height` or `-res WxH`, config `screen_width`,
+  `screen_height`, `aspect`), preserving `-2`/`-3`/`-4` as the original
+  scaling/multiplier modes. Handle minimize/focus loss by pausing presentation
+  and resetting timing baselines, not by running simulation in the background.
 - Release builds are ordinary cargo binaries (`doom`, `doom.exe`, macOS app
   bundle optional later). Document platform prerequisites (e.g. X11/Wayland
   dev libs on Linux, MSVC build tools on Windows, Xcode command line tools on
   macOS) in the eventual Rust README.
+
+## Software renderer resolution and widescreen support
+
+The original game renders to an 8-bit indexed 320x200 buffer with a 1.2:1
+pixel aspect (displayed as 4:3). Keep that mode byte-for-byte faithful for C
+parity and golden tests, and make the same software renderer resolution-aware
+for modern displays.
+
+- **Parameterized internal resolution.** The renderer must not hard-code
+  `SCREENWIDTH=320`/`SCREENHEIGHT=200`: thread the target width/height through
+  projection setup (`centerx`, `centery`, `centerxfrac`, view angle/focal
+  length, `viewangletox`/`fuzz` tables where applicable), BSP/seg/plane/thing
+  clipping, and screen buffers. Rendering at the chosen internal resolution
+  should be true high-resolution rasterization (not a blurry GPU upscale);
+  pixel art/blending still uses the palette/colormaps and nearest sampling.
+- **Presets and custom sizes.** Default to 320x200 parity mode; provide presets
+  for 640x400, 800x600, 1024x768, 1280x720, and 1920x1080, plus explicit
+  width/height configuration with sane min/max limits (clamped to renderer
+  allocations). 800x600 and 1024x768 are 4:3 square-pixel modes; 1280x720 and
+  1920x1080 are 16:9 widescreen modes. Presentation scales to the window or
+  fullscreen monitor with integer scaling when possible and aspect-correct
+  black bars otherwise (letterbox/pillarbox).
+- **Widescreen framing.** Keep the original 4:3 vertical framing and pixel
+  scale, and extend horizontal field of view for wider aspect ratios so the
+  extra width is real level geometry rather than stretched pixels or black
+  bars. Handle wide projection consistently for walls, flats, sky wrapping,
+  sprites, psprites/weapon, crosshair/aiming, and mouse-look yaw mapping (input
+  must not become more sensitive with resolution). Offer an aspect/fit setting
+  so users can choose widescreen FOV extension or centered 4:3 pillarboxing.
+- **HUD/menus across modes.** Keep status-bar/HUD/menu/finale/wipe/fullscreen
+  screens usable at every resolution and aspect: anchor the classic 320x200
+  status bar at the bottom (scaled to match the render scale or centered in
+  widescreen in a documented layout), center menus/help/intermission screens
+  over the full palette clear color, and extend wipes over the entire target.
+  Do not crop HUD elements at wide aspect ratios.
+- **Determinism and parity.** Resolution/aspect are presentation/render
+  configuration only: they must never alter simulation ticks, RNG, save data,
+  or demo playback. Golden frame-hash tests stay pinned to 320x200; add
+  deterministic frame tests/checks for 800x600, 1024x768, 16:9 and 16:10
+  (framing consistency, no geometric distortion, HUD alignment, sky tiling)
+  and update the manual checklist for fullscreen/window resize.
 
 ## High-refresh presentation (up to 120 Hz)
 
@@ -429,9 +492,21 @@ on all compared gameplay fields and `hash_sim`).
 
 ### M3 — Video, renderer, UI, and high-refresh loop (playable single-player)
 
+Status: complete (see Implementation status table; renderer hashes match C on
+all 7,920 demo frames; interactive app and high-res/widescreen modes landed).
+
 - Implement `r_data` texture/flat/sprite/colormap loading and `r_*` software
   renderer (`r_bsp`, `r_segs`, `r_plane`, `r_things`, `r_sky`, `r_draw`,
-  `r_main`), verified by frame hashes.
+  `r_main`), verified by 320x200 frame hashes against C.
+- Parameterize the software renderer for configurable internal resolution and
+  aspect ratio: keep 320x200 as parity default, support high-resolution modes
+  such as 800x600 and 1024x768, and implement widescreen (16:9/16:10) framing
+  with horizontal FOV extension plus optional 4:3 pillarboxing. Add config/CLI
+  options (`-width`/`-height` or `-res WxH`, config `screen_width`,
+  `screen_height`, `aspect`, `fullscreen`) and keep `-2`/`-3`/`-4` behavior.
+- Make UI/HUD/menus/wipes/automap resolution- and aspect-aware (status bar
+  anchoring, centering, sky tiling, psprites/weapon placement, mouse yaw
+  scaling) so nothing crops or distorts at wide or high-res modes.
 - Implement presentation (`I_FinishUpdate` equivalent, palette, scaling) and
   input translation to Doom key codes with `winit`, mouse handling, and the
   cross-platform game loop.
@@ -441,9 +516,13 @@ on all compared gameplay fields and `hash_sim`).
 - Implement per-OS config/save/WAD path resolution and legacy fallbacks.
 - Port UI modules: `v_video`, `m_menu`, `hu_*`, `st_*`, `am_map`, `wi_stuff`,
   `f_finale`, `f_wipe`, and `s_sound` calls into a no-op/audio backend.
+- Add deterministic renderer/presentation tests for 320x200 parity, 800x600,
+  1024x768, 16:9 and 16:10 framing/HUD alignment, and confirm resolution or
+  aspect changes never alter demo traces.
 - Exit: playable `-warp`/title/demo loop with menus and HUD on Linux/macOS/
-  Windows; renderer hashes match C for scripted demo frames; pacing tests pass
-  at 60/120 Hz virtual refresh rates.
+  Windows; 320x200 renderer hashes match C for scripted demo frames; 800x600,
+  1024x768 and widescreen modes work without cropping/distortion; pacing tests
+  pass at 60/120 Hz virtual refresh rates.
 
 ### M4 — Cross-platform audio
 
@@ -459,11 +538,18 @@ on all compared gameplay fields and `hash_sim`).
 
 - Finish CLI/response-file handling, all WAD probing order and `-file`
   shareware/registered checks, `.doomrc` defaults/key bindings, `-config`,
-  `-loadgame`, demo recording, `-timedemo`, `-turbo`, screen sizes, and
-  end-game flows.
+  `-loadgame`, demo recording, `-timedemo`, `-turbo`, screen sizes including
+  high-resolution/widescreen config, and end-game flows.
+- Finish high-resolution/widescreen UX parity: expose/persist presets and
+  custom sizes (320x200, 800x600, 1024x768, 1280x720, 1920x1080) plus
+  `aspect`/`fullscreen`/`fit` options, keep CLI/config overrides and legacy
+  `-2`/`-3`/`-4` semantics working, and verify HUD/status bar/menus/
+  intermission/finale/automap/wipes and mouse aim at 4:3, 16:10 and 16:9.
 - Audit every `I_Error`/`I_Quit` path and shutdown/cleanup behavior.
 - Exit: parity checklist below passes for single-player; traces and frame
-  hashes cover both demos and interactive scripted sessions.
+  hashes cover both demos and interactive scripted sessions; 320x200 remains
+  the exact C parity default while high-res/widescreen modes are fully
+  playable and settings round-trip from config.
 
 ### M6 — Multiplayer
 
@@ -478,13 +564,53 @@ on all compared gameplay fields and `hash_sim`).
 ### M7 — Hardening and cutover
 
 - Run full golden suite, add missing edge-case tests, fuzz WAD/lump/config/
-  packet parsers, check memory/performance on large levels, and run
+  packet parsers, check memory/performance on large levels (including 800x600,
+  1024x768 and 1920x1080 software-renderer frame timings), and run
   `cargo fmt`/`clippy`.
 - Write build/run docs for the Rust binary and update `AGENTS.md`/README;
   keep `linuxdoom-1.10/` buildable as the reference implementation.
 - Finish cross-platform smoke runs (Linux/macOS/Windows) and manual 60/120 Hz
   display checks; verify WAD/save/config path behavior on each OS.
-- Exit: release-ready Rust binary with documented known differences.
+- Finish cross-platform high-resolution/widescreen cutover checks: 800x600,
+  1024x768, 1920x1080 16:9, 16:10/ultrawide, window resize, borderless/
+  fullscreen, HiDPI/scaling and multi-monitor refresh; verify no cropping or
+  geometric distortion, correct HUD/status-bar anchoring, sky/flat tiling,
+  mouse aim, and that resolution/aspect never changes demo/simulation state.
+- Exit: release-ready Rust binary with documented known differences,
+  including verified high-resolution/widescreen modes on all three desktop
+  platforms.
+
+### M8 — Optional modern rendering, filters, and mouselook (post-parity, opt-in)
+
+All M8 features are explicitly opt-in and off by default. The M0–M7 software
+renderer, vanilla input, and 320x200 golden/canonical `hash_sim` parity remain
+the reference path; M8 must not change simulation, demos, save data, or
+release-default behavior.
+
+- **Optional GPU renderer/presentation backend.** Add a configurable
+  accelerated backend (e.g. `wgpu`) alongside the software renderer, preserving
+  the palette-indexed art/lighting/colormap look and supporting all internal
+  resolutions and widescreen modes from M3/M5. Keep the software backend
+  selectable and default for parity/headless CI; avoid `unsafe` in game logic.
+- **Presentation filters.** Add configurable post-process shader filters
+  (nearest/integer, CRT/scanlines, sharp-bilinear/upscale, optional palette
+  effects) applied only at presentation time after the indexed render buffer;
+  disabled for golden frame hashes, `-timedemo`, and parity runs. Provide a
+  clear `renderer=software|gpu` / `filter=...` config/CLI surface.
+- **Mouselook (optional).** Add opt-in free-look/pitch mouse control with
+  configurable sensitivity and invert-Y. Keep vanilla autoaim/aim behavior
+  when off; when on, document that vertical aiming changes gameplay and is not
+  a vanilla-parity mode. Disable mouselook automatically for demo recording/
+  playback and `-timedemo`.
+- **HUD/menu/widescreen integration.** Ensure alternate backends/filters and
+  mouselook work with high-res/widescreen modes, resize/fullscreen/HiDPI,
+  HUD/menu/wipes, and per-OS config persistence; preserve keyboard-only fallback.
+- **Verification and exit.** Add regression tests proving default-off M8
+  produces identical demo traces and 320x200 hashes; test each filter/backend
+  and mouselook toggles for startup/config round-trip and switch-back to
+  software; document known differences/costs. Exit: optional M8 features run
+  stably on Linux/macOS/Windows while the default release path remains
+  bit-identical to M7.
 
 ## Suggested parallel work
 
@@ -507,6 +633,12 @@ on all compared gameplay fields and `hash_sim`).
   pacing tests pass at 60/120 Hz and manual 120 Hz checks look smooth.
 - [ ] Window scaling, input, audio, config/save paths, and legacy fallbacks
   work on each OS; no X11/OSS/`sndserver` requirement for the Rust binary.
+- [ ] High-resolution software modes (at least 800x600 and 1024x768) and
+  widescreen (16:9/16:10) presentation/FOV work without cropping, distortion,
+  or simulation changes; 320x200 parity hashes remain unchanged.
+- [ ] Optional M8 GPU/filter/mouselook features are off by default, document
+  their non-parity status, and leave default demo traces/frame hashes
+  unchanged.
 - [ ] `testdata/wads/` is gitignored and documented; no WAD/demo binaries are
   committed.
 - [ ] Demo replay (`-playdemo`/`-timedemo`) matches C traces frame-for-frame

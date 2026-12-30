@@ -91,3 +91,19 @@
  	check++;
  
      numsprites = check-namelist;
+--- a/w_wad.c
++++ b/w_wad.c
+@@ -487,8 +487,12 @@
+ 	// read the lump in
+ 	
+ 	//printf ("cache miss on lump %i\n",lump);
+-	ptr = Z_Malloc (W_LumpLength (lump), tag, &lumpcache[lump]);
++	/* Oracle determinism: keep 256 zero bytes after every cached lump so
++	   legacy renderer reads past short column posts become deterministic
++	   (original C reads arbitrary heap bytes there). */
++	ptr = Z_Malloc (W_LumpLength (lump) + 256, tag, &lumpcache[lump]);
+ 	W_ReadLump (lump, lumpcache[lump]);
++	memset (lumpcache[lump] + W_LumpLength (lump), 0, 256);
+     }
+     else
+     {

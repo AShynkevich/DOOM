@@ -2,8 +2,28 @@
 
 //! Platform abstraction layer (clock, window/input, audio, networking).
 //!
-//! Native implementations will be added in M3/M4 of the port plan. The engine
-//! only depends on these traits, never on a window system directly.
+//! Native implementations live here behind the `doom-platform` crate so the
+//! engine never depends on a window system directly. M3 provides path/config
+//! resolution ([`paths`]), input translation ([`input`]), the 35 Hz/120 Hz
+//! frame pacer ([`pacing`]), palette-indexed presentation ([`presenter`]), and
+//! the winit/softbuffer window loop ([`window`]).
+
+pub mod input;
+pub mod pacing;
+pub mod paths;
+pub mod presenter;
+pub mod window;
+
+pub use input::{PlatformEvent, scale_mouse_delta};
+pub use pacing::{FramePacer, FrameStep, MAX_RENDER_FPS, TICRATE};
+pub use paths::{
+    AspectMode, Config, EnvContext, IWAD_NAMES, find_iwad, find_iwad_with, resolve_config_path,
+    wad_search_dirs_for,
+};
+pub use presenter::{FitMode, Presenter, scale_indexed_to_rgba};
+pub use window::{
+    AppControl, AppHandler, PlatformError, WindowOptions, run_window, run_window_with_options,
+};
 
 use std::time::Instant;
 
