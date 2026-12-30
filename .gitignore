@@ -1,0 +1,17 @@
+# macOS metadata
+.DS_Store
+
+.idea
+
+# Rust build outputs
+/target/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local game data for tests — never commit WADs or demo lumps
+/testdata/wads/*.wad
+/testdata/wads/*.WAD
+/testdata/demos/*.lmp
+/testdata/generated/

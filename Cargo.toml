@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/doom",
+    "crates/doom-core",
+    "crates/doom-engine",
+    "crates/doom-platform",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

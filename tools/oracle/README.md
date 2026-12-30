@@ -1,0 +1,234 @@
+# C oracle (Docker) and Rust comparison harness
+
+This directory contains the reproducible headless build of the original Linux
+Doom 1.10 C sources (`linuxdoom-1.10/`) and a per-tic trace comparison against
+the Rust port.
+
+**Nothing outside `tools/oracle/` is modified.** The C tree is copied inside
+the Docker image and patched there (`patches/oracle.patch`); the original
+`linuxdoom-1.10/` files and Rust crates are untouched.
+
+## Layout
+
+```text
+tools/oracle/
+  Dockerfile                  Debian bookworm + 32-bit i686 cross toolchain + qemu-user
+  build.sh                    copies/patch sources inside image, builds static i386 oracle
+  run_demo.sh                 extracts demos from WAD, runs -timedemo -nodraw for each demo
+  oracle.sh                   host-side convenience wrapper (build/run/rust-trace/compare)
+  extract_demos.py            extracts DEMO1..DEMO3 raw lumps to demo1.lmp...
+  compare_traces.py           per-field C vs Rust trace comparator
+  overlay/
+    i_video_headless.c        no-X11 replacement for i_video.c
+    i_sound_headless.c        no-sndserver//dev/dsp replacement for i_sound.c
+    oracle_trace.c/.h         deterministic per-tic trace hooks
+  patches/oracle.patch        minimal patches applied to the copied C tree in the image
+  rust-trace/                 small external helper using existing public Rust engine API
+  out/                        generated traces/logs (gitignored)
+```
+
+The oracle is built as a **32-bit i386** static binary with
+`i686-linux-gnu-gcc` and executed with `qemu-i386` inside the container. This
+keeps the original 32-bit assumptions (e.g. `m_misc.c` storing string pointers
+through `int`) without requiring 32-bit binfmt support on the host. The image
+is multi-arch: it builds natively on arm64 (`debian:bookworm-slim` + cross
+toolchain) and also works on amd64 Docker hosts.
+
+## Exact commands
+
+From the repository root:
+
+```sh
+# 1. Build the Docker image and the 32-bit C oracle
+./tools/oracle/oracle.sh build
+# equivalently:
+# docker build -f tools/oracle/Dockerfile -t doom-oracle .
+
+# 2. Run C oracle demo playback (DEMO1-3 by default)
+./tools/oracle/oracle.sh run
+# selected demos:
+./tools/oracle/oracle.sh run demo1
+
+# 3. Emit per-tic traces from the Rust engine (external helper, no crate edits)
+./tools/oracle/oracle.sh rust-trace
+
+# 4. Compare C vs Rust traces field-by-field
+./tools/oracle/oracle.sh compare
+# or all steps:
+./tools/oracle/oracle.sh all
+```
+
+Raw Docker invocation if preferred:
+
+```sh
+mkdir -p tools/oracle/out
+docker run --rm \
+  -v "$PWD/testdata/wads:/wads:ro" \
+  -v "$PWD/tools/oracle/out:/out" \
+  doom-oracle demo1 demo2 demo3
+```
+
+`run_demo.sh` copies `/wads/DOOM.WAD` to `/work/doom.wad` (the C
+`IdentifyVersion` probe is lowercase/case-sensitive on Linux) and extracts
+`DEMO1..DEMO3` lumps to `/work/demo1.lmp..demo3.lmp` before running:
+
+```sh
+cd /work
+ORACLE_TRACE_FILE=/out/demo1.trace \
+  qemu-i386 /oracle/build/doom-oracle -timedemo demo1 -nodraw
+```
+
+`-timedemo` sets `singletics` (no wall-clock dependency) and `-nodraw` skips
+`D_Display` rendering. The demo end path in the original C calls
+`I_Error("timed N gametics...")`, so the process exits 255; `run_demo.sh`
+treats that as success when both the `timed ... gametics` message and trace
+lines are present.
+
+Generated files:
+
+```text
+tools/oracle/out/demo1.trace        C oracle trace (one line per tic)
+tools/oracle/out/demo1.rust.trace   Rust trace (same format)
+tools/oracle/out/demo1.log          C startup/timing log
+```
+
+Determinism check:
+
+```sh
+./tools/oracle/oracle.sh run
+cp tools/oracle/out/demo1.trace /tmp/demo1.a
+./tools/oracle/oracle.sh run
+cmp /tmp/demo1.a tools/oracle/out/demo1.trace   # byte-identical
+```
+
+## What the oracle harness patches in the image copy
+
+`tools/oracle/patches/oracle.patch` contains only these changes:
+
+- `p_tick.c`: call `oracle_reset_mobjs()` in `P_InitThinkers`; call
+  `oracle_trace_tick()` at the end of `P_Ticker` (after `leveltime++`).
+- `p_mobj.c`: call `oracle_note_spawn()` in `P_SpawnMobj` and
+  `oracle_note_remove()` in `P_RemoveMobj` so spawn order and removed-mobj
+  snapshots are preserved.
+- `g_game.c`: accept demo format byte `109` (standard v1.9 IWAD DEMO1-3)
+  in addition to `VERSION` 110; call `oracle_trace_init()` after demo load.
+- `r_things.c`: bound `sprnames[]` scan to `NUMSPRITES` (this source tree's
+  `sprnames[NUMSPRITES]` has no NULL sentinel; unbounded scan read past the
+  array and segfaulted with the modern static link).
+
+Platform files are replaced in the build copy only:
+
+- `i_video.c` -> `overlay/i_video_headless.c` (no X11/XShm; no-op present)
+- `i_sound.c` -> `overlay/i_sound_headless.c` (SNDSERV-compatible stub; keeps
+  `I_GetSfxLumpNum` / `I_StartSound` / `I_SoundIsPlaying` behavior so
+  `s_sound.c` still performs its deterministic `M_Random` calls)
+
+Compiler flags: `-O2 -g -DNORMALUNIX -DLINUX -fno-strict-aliasing -fcommon
+-fwrapv`, static i386 link with `-lm`.
+
+## Trace format
+
+Each non-comment line is `key=value` tokens (both C and Rust emitters use the
+same order/format):
+
+```text
+tic=1 leveltime=1 rnd=0 prnd=195 kills=... items=... secrets=...
+p0_state=0 p0_health=100 p0_armor=0 p0_ammo=50,0,0,0 p0_ready=1 p0_pending=10
+p0_hasmo=1 p0_mx=... p0_my=... p0_mz=... p0_angle=... p0_mstate=...
+p0_armortype=... p0_weapons=... p0_killcount=... p0_itemcount=... p0_secretcount=...
+p0_ps0_state=... p0_ps0_tics=... p0_ps1_state=... p0_ps1_tics=... p0_powers=...
+mobjs=257 active=257 hash=0x... hash_sim=0x... hash_players=0x...
+hash_mobjs=0x... hash_world=0x...
+```
+
+Hashes use the same FNV-1a 64-bit byte mixing as Rust's
+`GameState::trace_hash()` (`crates/doom-engine/src/save.rs`):
+
+- `hash`: exact Rust `trace_hash()` field list, including `rnd_index` and all
+  4 player slots.
+- `hash_sim`: canonical gameplay hash (`hash` minus `rnd_index`, skipping
+  inactive player slots; keeps `prnd_index`, active players, all mobjs in
+  spawn order, sectors/lines/sides).
+- `hash_players`, `hash_mobjs`, `hash_world`: independent component hashes.
+- `p0_*` is the console player summary for quick inspection.
+
+Setting `ORACLE_TRACE_DUMP=1` on either side prints initial post-load state
+(`DUMP init ...`) and the full static world (`DUMP sector/line/side ...`) to
+stderr, which is useful for isolating the first differing field.
+
+`compare_traces.py` checks every shared gameplay field plus `hash_sim`,
+`hash_players`, `hash_mobjs`, and `hash_world`; `hash` and `rnd` are reported
+informationally because C's `M_Random` cursor also advances in status-bar and
+sound code that M2 does not simulate. A `MATCH` verdict requires equal tic
+counts and zero mismatches in all compared gameplay fields.
+
+## Results (DOOM.WAD registered, 2026-12-30)
+
+C oracle playback succeeds headlessly for all three demos and
+`./tools/oracle/oracle.sh compare` reports **MATCH** for DEMO1–DEMO3:
+
+| Demo | Map | Tics (C/Rust) | Final `hash_sim` (C = Rust) | C final `hash` | Rust golden `hash` |
+|---|---|---:|---|---|---|
+| DEMO1 | E1M5 | 1710 / 1710 | `0xb551c72e54736cb6` | `0x4b3424fda1ec42ae` | `0x4d75ffaf63e05b70` |
+| DEMO2 | E2M2 | 2347 / 2347 | `0x481ac49574103425` | `0xc1e95937b67991fd` | `0xe19598781f4317bb` |
+| DEMO3 | E3M5 | 3863 / 3863 | `0xb6a99b8c285a1680` | `0x829c1bfc682628d7` | `0x039a7cbf8c2fcc96` |
+
+Every compared gameplay field matches on every tic, including player
+state/position/angle/health/armor/ammo/weapons/powers, both psprites
+(state + tics), all mobjs, active count, spawn-order hash, player/hash/mobj/
+world component hashes, and canonical `hash_sim`.
+
+The only informational difference is `rnd` / full `hash`: C advances
+`rndindex` via `M_Random()` in `ST_Ticker` (status-bar face) and
+`S_StartSoundAtVolume` pitch perturbation, while Rust M2 does not model
+status-bar/sound `M_Random` calls. `hash_sim` excludes `rnd_index`, and
+`compare_traces.py` reports `rnd`/full `hash` separately. Rust's golden hashes
+in `tests/golden/doom_demos.txt` match the Rust trace helper exactly.
+
+Parity bugs found and fixed while cross-checking against the C oracle:
+
+- Blockmap sector bounds indexed `BOXLEFT`/`BOXRIGHT` in the wrong order, so
+  `P_ChangeSector` missed things and crush/pickup timing drifted.
+- Sector-special setup now clears `sector.special` like C and consumes the
+  `P_Random()` calls in light/strobe spawning.
+- `T_MovePlane`/`P_ChangeSector` semantics ported: height clipping,
+  `crushed` vs `pastdest`, blocking/reverting moves, gibs/dropped-item
+  crushing, blood spray RNG calls, and crusher speed changes.
+- Doors: exact types/speeds/top/bottom/wait/close30/reopen-on-crushed
+  behavior; blazed doors use `VDOORSPEED * 4`; `P_DropWeapon` on player death.
+- Plats: fixed enum values, speeds (`PLATSPEED/2`, `*4`, `*8`), wait counts
+  (`35 * PLATWAIT`), `raiseAndChange` floorpic/special handling, and exact
+  `T_PlatRaise` state machine.
+- Ceilings: exact `EV_DoCeiling` parameters and `T_MoveCeiling` state machine.
+- Teleports: back-side rejection, missile rejection, `P_TeleportMove`,
+  fog spawn order/positions, viewz/reactiontime updates, and RNG.
+- Switch textures: corrected which specials restore/use-again per C
+  `P_ChangeSector`/`P_UseSpecialLine` rules.
+- `P_PathTraverse` now stops intercepts past `FRACUNIT` (`maxfrac`), fixing
+  melee/hitscan hits beyond weapon range (e.g. fist at ~74 units).
+- Exotic AI action details: `A_BruisAttack` does not call `A_FaceTarget` (C
+  quirk); VileChase raise/attack/fire and boss/brain hooks ported closer to C.
+- Player death now lowers psprites via `P_DropWeapon`; trace output includes
+  psprites, powers, armor, weapons, and kill/item/secret counts.
+
+Traces are byte-for-byte identical across repeated C oracle runs, and Rust
+trace output matches the golden demo playback path.
+
+## Blockers / limitations
+
+- This harness is simulation-only (`-timedemo -nodraw`); no 320x200 frame
+  buffer hash is emitted yet (renderer-related work belongs to M3).
+- C `M_Random` (`rndindex`) is not modeled by Rust M2; full `hash` includes it.
+  Use `hash_sim` and the gameplay fields for canonical simulation parity until
+  status-bar/sound/audio systems land (M4).
+- Exotic AI actions outside DEMO1–3 coverage (BossBrain/spawn cubes, some
+  Vile interactions) are simplified; core DEMO1–3 behavior is verified exact.
+  Tracked for the M5/M7 parity passes.
+- Xvfb/real X11 is not used: original `i_video.c` needs 8-bit PseudoColor Xvfb
+  plus obsolete `errnos.h`/XShm headers, so headless platform stubs are used
+  instead.
+- The available IWAD is `testdata/wads/DOOM.WAD` (registered); DEMO1-3 are
+  extracted. Other IWADs (shareware/commercial) are not present here.
+- The C originals are patched only inside the Docker image copy for the
+  documented demo-version/`sprnames`/trace-hook reasons; `linuxdoom-1.10/`
+  remains untouched.

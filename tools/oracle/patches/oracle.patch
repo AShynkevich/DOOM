@@ -1,0 +1,93 @@
+--- a/g_game.c
++++ b/g_game.c
+@@ -69,6 +69,7 @@
+ 
+ 
+ #include "g_game.h"
++#include "oracle_trace.h"
+ 
+ 
+ #define SAVEGAMESIZE	0x2c000
+@@ -1586,7 +1587,9 @@
+ 	 
+     gameaction = ga_nothing; 
+     demobuffer = demo_p = W_CacheLumpName (defdemoname, PU_STATIC); 
+-    if ( *demo_p++ != VERSION)
++    /* Oracle compatibility: the IWAD DEMO1..DEMO3 lumps are format 109
++       (Doom 1.9) while this source's VERSION is 110. Accept both. */
++    if ( *demo_p++ != VERSION && *(demo_p - 1) != 109)
+     {
+       fprintf( stderr, "Demo is from a different game version!\n");
+       gameaction = ga_nothing;
+@@ -1617,6 +1620,7 @@
+ 
+     usergame = false; 
+     demoplayback = true; 
++    oracle_trace_init(); 
+ } 
+ 
+ //
+--- a/p_tick.c
++++ b/p_tick.c
+@@ -29,6 +29,7 @@
+ #include "p_local.h"
+ 
+ #include "doomstat.h"
++#include "oracle_trace.h"
+ 
+ 
+ int	leveltime;
+@@ -53,6 +54,7 @@
+ void P_InitThinkers (void)
+ {
+     thinkercap.prev = thinkercap.next  = &thinkercap;
++    oracle_reset_mobjs();
+ }
+ 
+ 
+@@ -155,4 +157,5 @@
+ 
+     // for par times
+     leveltime++;	
++    oracle_trace_tick();
+ }
+--- a/p_mobj.c
++++ b/p_mobj.c
+@@ -38,6 +38,7 @@
+ #include "s_sound.h"
+ 
+ #include "doomstat.h"
++#include "oracle_trace.h"
+ 
+ 
+ void G_PlayerReborn (int player);
+@@ -529,6 +530,7 @@
+     mobj->thinker.function.acp1 = (actionf_p1)P_MobjThinker;
+ 	
+     P_AddThinker (&mobj->thinker);
++    oracle_note_spawn(mobj);
+ 
+     return mobj;
+ }
+@@ -567,6 +569,7 @@
+     
+     // free block
+     P_RemoveThinker ((thinker_t*)mobj);
++    oracle_note_remove(mobj);
+ }
+ 
+ 
+--- a/r_things.c
++++ b/r_things.c
+@@ -187,8 +187,10 @@
+     int		patched;
+ 		
+     // count the number of sprite names
++    // (oracle fix: sprnames[] has NUMSPRITES entries and no NULL
++    // sentinel in this source tree; bound the scan to avoid UB)
+     check = namelist;
+-    while (*check != NULL)
++    while (check - namelist < NUMSPRITES && *check != NULL)
+ 	check++;
+ 
+     numsprites = check-namelist;

@@ -1,0 +1,11 @@
+[package]
+name = "oracle-rust-trace"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[dependencies]
+doom-core = { path = "../../../crates/doom-core" }
+doom-engine = { path = "../../../crates/doom-engine" }
+
+[workspace]
