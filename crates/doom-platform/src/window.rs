@@ -18,7 +18,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button};
+use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button, map_winit_physical_key};
 use crate::pacing::MAX_RENDER_FPS;
 use crate::presenter::Presenter;
 
@@ -91,22 +91,81 @@ impl Default for WindowOptions {
     }
 }
 
+/// Requested presentation cap combined with the current monitor refresh cap.
+///
+/// `requested == 0` means uncapped and is preserved regardless of the
+/// monitor rate. Monitor refreshes are rounded to the nearest whole Hz;
+/// missing/zero refresh values leave the requested rate unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateLimitModel {
+    requested: u32,
+    monitor_millihertz: Option<u32>,
+    effective: u32,
+}
+
+impl RateLimitModel {
+    fn new(requested: u32, monitor_millihertz: Option<u32>) -> Self {
+        Self {
+            requested,
+            monitor_millihertz,
+            effective: effective_max_fps(requested, monitor_millihertz),
+        }
+    }
+
+    fn set_requested(&mut self, requested: u32) {
+        self.requested = requested;
+        self.recompute();
+    }
+
+    /// Update the monitor refresh rate; returns true when the effective cap
+    /// changed.
+    fn set_monitor_millihertz(&mut self, monitor_millihertz: Option<u32>) -> bool {
+        if self.monitor_millihertz == monitor_millihertz {
+            return false;
+        }
+        let previous = self.effective;
+        self.monitor_millihertz = monitor_millihertz;
+        self.recompute();
+        self.effective != previous
+    }
+
+    fn effective(&self) -> u32 {
+        self.effective
+    }
+
+    fn recompute(&mut self) {
+        self.effective = effective_max_fps(self.requested, self.monitor_millihertz);
+    }
+}
+
 /// Window controls available from [`AppHandler::on_event`].
 pub struct AppControl {
     window: Option<Arc<Window>>,
     exit_requested: bool,
     mouse_captured: bool,
-    max_fps: u32,
+    rate: RateLimitModel,
 }
 
 impl AppControl {
-    fn new(window: Arc<Window>) -> Self {
+    fn new(window: Arc<Window>, requested_max_fps: u32, monitor_millihertz: Option<u32>) -> Self {
         Self {
             window: Some(window),
             exit_requested: false,
             mouse_captured: false,
-            max_fps: MAX_RENDER_FPS,
+            rate: RateLimitModel::new(requested_max_fps, monitor_millihertz),
         }
+    }
+
+    /// Re-query the window's current monitor refresh rate and update the
+    /// effective presentation cap. Returns true when the effective cap
+    /// changed.
+    fn refresh_monitor_rate(&mut self) -> bool {
+        let monitor_millihertz = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        self.rate.set_monitor_millihertz(monitor_millihertz)
     }
 
     /// Ask the window system to deliver a redraw soon.
@@ -134,6 +193,7 @@ impl AppControl {
         } else {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
+        let _ = self.refresh_monitor_rate();
     }
 
     /// Switch between windowed and borderless fullscreen.
@@ -145,6 +205,7 @@ impl AppControl {
                 None
             });
         }
+        let _ = self.refresh_monitor_rate();
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -203,13 +264,16 @@ impl AppControl {
 
     /// Redraw/pacing cap used by the built-in timed redraw scheduler (`0`
     /// disables the built-in cap and polls continuously; caller must then
-    /// provide its own wait/vsync).
+    /// provide its own wait/vsync). The requested cap is still limited by the
+    /// current monitor refresh rate.
     pub fn set_max_fps(&mut self, max_fps: u32) {
-        self.max_fps = max_fps;
+        self.rate.set_requested(max_fps);
     }
 
+    /// Effective presentation cap (requested cap clamped to the current
+    /// monitor refresh rate; `0` means uncapped).
     pub fn max_fps(&self) -> u32 {
-        self.max_fps
+        self.rate.effective()
     }
 
     /// Current HiDPI scale factor.
@@ -279,11 +343,10 @@ impl<H: AppHandler> WindowApp<'_, H> {
                 .map_err(|err| PlatformError::Window(err.to_string()))?,
         );
         let presenter = Presenter::new(window.clone())?;
-        let mut control = AppControl::new(window.clone());
         let monitor_mhz = window
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz());
-        control.max_fps = effective_max_fps(self.max_fps, monitor_mhz);
+        let control = AppControl::new(window.clone(), self.max_fps, monitor_mhz);
         self.active = Some(Active {
             window: window.clone(),
             presenter,
@@ -314,6 +377,15 @@ impl<H: AppHandler> WindowApp<'_, H> {
         if let Some(active) = self.active.as_ref() {
             active.window.request_redraw();
         }
+    }
+
+    /// Recompute the monitor refresh cap after the window moved to another
+    /// monitor, changed fullscreen state, or changed scale factor. Returns
+    /// true when the effective cap changed.
+    fn refresh_monitor_cap(&mut self) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|active| active.control.refresh_monitor_rate())
     }
 }
 
@@ -356,7 +428,9 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                     self.emit(PlatformEvent::ToggleMouseCapture, event_loop);
                     return;
                 }
-                if let Some(code) = map_winit_key(&event.logical_key) {
+                if let Some(code) = map_winit_key(&event.logical_key)
+                    .or_else(|| map_winit_physical_key(event.physical_key))
+                {
                     let platform_event = match event.state {
                         ElementState::Pressed => PlatformEvent::KeyDown(code),
                         ElementState::Released => PlatformEvent::KeyUp(code),
@@ -422,6 +496,10 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                 }
             }
             WindowEvent::Resized(size) => {
+                // Fullscreen toggles and moves across monitors with different
+                // scaling also resize the window; refresh the monitor cap
+                // here as well as on Moved.
+                let _ = self.refresh_monitor_cap();
                 let zero_sized = size.width == 0 || size.height == 0;
                 let mut lost = false;
                 if let Some(active) = self.active.as_mut() {
@@ -442,9 +520,19 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                     self.resume_rendering();
                 }
             }
+            WindowEvent::Moved(_) => {
+                // Moving to another monitor can change the refresh rate;
+                // recompute the presentation cap, and if it changed restart
+                // the frame deadline so the new rate applies immediately.
+                if self.refresh_monitor_cap() {
+                    self.resume_rendering();
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 // Presenter queries window.inner_size()/scale_factor() at
-                // present time, so HiDPI changes are handled there.
+                // present time, so HiDPI changes are handled there. Monitor
+                // refresh can also change with the scale factor.
+                let _ = self.refresh_monitor_cap();
             }
             _ => {}
         }
@@ -493,7 +581,7 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
-        let max_fps = active.control.max_fps;
+        let max_fps = active.control.max_fps();
         let now = Instant::now();
         let due = self.next_frame.is_none_or(|deadline| now >= deadline);
         if due {
@@ -516,14 +604,7 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                 event_loop.exit();
                 return;
             }
-            let target_fps = if visible {
-                max_fps
-            } else if max_fps == 0 {
-                60
-            } else {
-                max_fps.min(60)
-            };
-            self.next_frame = frame_interval(target_fps).map(|interval| now + interval);
+            self.next_frame = next_frame_interval(visible, max_fps).map(|interval| now + interval);
         }
         match self.next_frame {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -561,6 +642,24 @@ fn frame_interval(max_fps: u32) -> Option<Duration> {
         let period_ns = (1_000_000_000u64 / u64::from(max_fps)).max(1);
         Some(Duration::from_nanos(period_ns))
     }
+}
+
+/// Effective frame-rate target for the timed scheduler. Foreground frames use
+/// the effective cap (`0` = uncapped/Poll); background multiplayer frames are
+/// additionally capped to 60 Hz even when the foreground cap is uncapped.
+fn target_frame_fps(visible: bool, max_fps: u32) -> u32 {
+    if visible {
+        max_fps
+    } else if max_fps == 0 {
+        60
+    } else {
+        max_fps.min(60)
+    }
+}
+
+/// Deadline interval for the next scheduled frame (`None` = uncapped Poll).
+fn next_frame_interval(visible: bool, max_fps: u32) -> Option<Duration> {
+    frame_interval(target_frame_fps(visible, max_fps))
 }
 
 /// Run the native window/event loop until the handler requests exit or the
@@ -641,6 +740,77 @@ mod tests {
         assert_eq!(effective_max_fps(60, Some(144_000)), 60);
         assert_eq!(effective_max_fps(120, None), 120);
         assert_eq!(effective_max_fps(0, Some(60_000)), 0);
+        // Invalid/zero refresh rates leave the requested cap unchanged.
+        assert_eq!(effective_max_fps(120, Some(0)), 120);
+        // Rounding to the nearest whole Hz, never below 1.
+        assert_eq!(effective_max_fps(120, Some(499)), 1);
+        assert_eq!(effective_max_fps(120, Some(60_500)), 61);
+        assert_eq!(effective_max_fps(1, Some(59_940)), 1);
+    }
+
+    #[test]
+    fn rate_limit_model_recomputes_on_monitor_and_requested_changes() {
+        let mut rate = RateLimitModel::new(120, Some(59_940));
+        assert_eq!(rate.effective(), 60);
+        // Re-reporting the same monitor rate is a no-op.
+        assert!(!rate.set_monitor_millihertz(Some(59_940)));
+        assert_eq!(rate.effective(), 60);
+
+        // Moving to a 120 Hz monitor raises the cap.
+        assert!(rate.set_monitor_millihertz(Some(120_000)));
+        assert_eq!(rate.effective(), 120);
+        // A faster monitor does not raise the requested cap above 120.
+        assert!(!rate.set_monitor_millihertz(Some(144_000)));
+        assert_eq!(rate.effective(), 120);
+
+        // Requested changes are re-clamped to the current monitor.
+        rate.set_requested(60);
+        assert_eq!(rate.effective(), 60);
+        rate.set_requested(120);
+        assert_eq!(rate.effective(), 120);
+        // Uncapped stays uncapped on any monitor.
+        rate.set_requested(0);
+        assert_eq!(rate.effective(), 0);
+        assert!(!rate.set_monitor_millihertz(Some(60_000)));
+        assert_eq!(rate.effective(), 0);
+        // Leaving uncapped mode re-applies the 60 Hz monitor limit.
+        rate.set_requested(120);
+        assert_eq!(rate.effective(), 60);
+        // Unknown monitor refresh falls back to the requested cap.
+        assert!(rate.set_monitor_millihertz(None));
+        assert_eq!(rate.effective(), 120);
+        // Monitor moves to a slower 30 Hz panel while requested stays 120.
+        assert!(rate.set_monitor_millihertz(Some(30_000)));
+        assert_eq!(rate.effective(), 30);
+    }
+
+    #[test]
+    fn frame_scheduling_helpers_cover_foreground_background_and_uncapped() {
+        // Foreground uses the effective cap; 0 means uncapped/Poll.
+        assert_eq!(target_frame_fps(true, 120), 120);
+        assert_eq!(target_frame_fps(true, 60), 60);
+        assert_eq!(target_frame_fps(true, 0), 0);
+        assert_eq!(next_frame_interval(true, 120), frame_interval(120));
+        assert_eq!(next_frame_interval(true, 60), frame_interval(60));
+        assert_eq!(next_frame_interval(true, 0), None);
+
+        // Background multiplayer frames are capped to min(60, max_fps); an
+        // uncapped foreground present runs background frames at 60 Hz.
+        assert_eq!(target_frame_fps(false, 120), 60);
+        assert_eq!(target_frame_fps(false, 60), 60);
+        assert_eq!(target_frame_fps(false, 30), 30);
+        assert_eq!(target_frame_fps(false, 0), 60);
+        assert_eq!(target_frame_fps(false, u32::MAX), 60);
+        assert_eq!(next_frame_interval(false, 120), frame_interval(60));
+        assert_eq!(next_frame_interval(false, 30), frame_interval(30));
+        assert_eq!(
+            next_frame_interval(false, 0),
+            Some(frame_interval(60).unwrap())
+        );
+        assert_eq!(
+            next_frame_interval(false, 0),
+            Some(Duration::from_nanos(16_666_666))
+        );
     }
 
     #[test]

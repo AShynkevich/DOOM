@@ -159,21 +159,35 @@ impl<S: AudioSource> StreamRenderer<S> {
         if idx + 1 >= self.buf_frames {
             return (0, 0);
         }
-        let l0 = i64::from(self.buf[idx * 2]);
-        let r0 = i64::from(self.buf[idx * 2 + 1]);
-        let l1 = i64::from(self.buf[(idx + 1) * 2]);
-        let r1 = i64::from(self.buf[(idx + 1) * 2 + 1]);
+        let l0 = self.buf[idx * 2];
+        let r0 = self.buf[idx * 2 + 1];
+        let l1 = self.buf[(idx + 1) * 2];
+        let r1 = self.buf[(idx + 1) * 2 + 1];
         let den = i64::from(self.dst_rate);
         let w = self.frac_num as i64;
-        let inv = den - w;
-        let l = ((l0 * inv + l1 * w + den / 2) / den) as i16;
-        let r = ((r0 * inv + r1 * w + den / 2) / den) as i16;
+        let l = interpolate_sample(l0, l1, w, den);
+        let r = interpolate_sample(r0, r1, w, den);
 
         self.frac_num += u64::from(CANONICAL_RATE);
         self.src_abs += self.frac_num / u64::from(self.dst_rate);
         self.frac_num %= u64::from(self.dst_rate);
         (l, r)
     }
+}
+
+/// Round `a*(den-w) + b*w` divided by `den` to the nearest integer,
+/// symmetrically around zero (half away from zero). Using floor/round-half-up
+/// unconditionally would bias negative samples toward zero and turn a
+/// constant -32768 signal into -32767; symmetric rounding preserves DC
+/// exactly for both signs.
+fn interpolate_sample(a: i16, b: i16, w: i64, den: i64) -> i16 {
+    let numerator = i64::from(a) * (den - w) + i64::from(b) * w;
+    let rounded = if numerator >= 0 {
+        (numerator + den / 2) / den
+    } else {
+        (numerator - den / 2) / den
+    };
+    rounded as i16
 }
 
 /// Fill a typed cpal output buffer from a canonical stereo source with channel
@@ -187,7 +201,10 @@ fn fill_output<S: AudioSource, T: SizedSample + FromSample<f32>>(
     if channels == 0 {
         return;
     }
-    for frame in data.chunks_mut(channels) {
+    // Only consume complete interleaved frames; a trailing partial frame (if a
+    // backend ever hands one over) is left untouched rather than indexed out
+    // of bounds.
+    for frame in data.chunks_exact_mut(channels) {
         let (l, r) = renderer.next_frame();
         let lf = f32::from(l) / 32768.0;
         let rf = f32::from(r) / 32768.0;
@@ -501,5 +518,89 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(silent.next_frame(), (0, 0));
         }
+    }
+
+    #[test]
+    fn negative_dc_and_interpolation_round_symmetrically() {
+        struct Dc(i16);
+        impl AudioSource for Dc {
+            fn fill(&mut self, out: &mut [i16]) {
+                out.fill(self.0);
+            }
+        }
+        for dst_rate in [11_025u32, 22_050, 44_100, 48_000, 96_000] {
+            let mut min = StreamRenderer::new(Dc(i16::MIN), dst_rate);
+            let mut low = StreamRenderer::new(Dc(-32767), dst_rate);
+            let mut neg_one = StreamRenderer::new(Dc(-1), dst_rate);
+            for _ in 0..200 {
+                assert_eq!(min.next_frame(), (i16::MIN, i16::MIN));
+                assert_eq!(low.next_frame(), (-32767, -32767));
+                assert_eq!(neg_one.next_frame(), (-1, -1));
+            }
+        }
+
+        // Symmetric nearest rounding around zero, matching the positive
+        // half-up behavior at exactly .5.
+        let den = 48_000;
+        assert_eq!(interpolate_sample(1234, 1234, 12_345, den), 1234);
+        assert_eq!(
+            interpolate_sample(i16::MIN, i16::MIN, den / 3, den),
+            i16::MIN
+        );
+        assert_eq!(
+            interpolate_sample(i16::MAX, i16::MAX, den / 3, den),
+            i16::MAX
+        );
+        assert_eq!(interpolate_sample(1, 2, den / 2, den), 2); // +1.5 -> +2
+        assert_eq!(interpolate_sample(-1, -2, den / 2, den), -2); // -1.5 -> -2
+        assert_eq!(interpolate_sample(2, 1, den / 2, den), 2); // +1.5 -> +2
+        assert_eq!(interpolate_sample(-2, -1, den / 2, den), -2); // -1.5 -> -2
+        assert_eq!(interpolate_sample(i16::MIN, 0, den / 2, den), -16384);
+        assert_eq!(interpolate_sample(0, i16::MIN, den / 2, den), -16384);
+        assert_eq!(interpolate_sample(i16::MIN, 0, 0, den), i16::MIN);
+        assert_eq!(interpolate_sample(i16::MIN, 0, den, den), 0);
+        // Truncating toward zero would give -32767 for this 1-sample dip.
+        assert_eq!(interpolate_sample(-32768, -32767, 0, den), -32768);
+        assert_eq!(interpolate_sample(-32767, -32768, den, den), -32768);
+    }
+
+    #[test]
+    fn fill_output_ignores_trailing_partial_frames() {
+        struct Constant(i16);
+        impl AudioSource for Constant {
+            fn fill(&mut self, out: &mut [i16]) {
+                out.fill(self.0);
+            }
+        }
+
+        // Two channels with an odd length: 2 complete frames + 1 leftover.
+        let mut stereo = StreamRenderer::new(Constant(16_384), 48_000);
+        let mut odd = vec![9f32; 5];
+        fill_output(&mut stereo, &mut odd, 2);
+        assert_eq!(odd[0], 0.5);
+        assert_eq!(odd[1], 0.5);
+        assert_eq!(odd[2], 0.5);
+        assert_eq!(odd[3], 0.5);
+        assert_eq!(odd[4], 9.0, "trailing partial sample left untouched");
+
+        // 4 channels with only 1 or 6 samples must not panic or index past
+        // the frame.
+        let mut surround = StreamRenderer::new(Constant(16_384), 48_000);
+        let mut one = vec![7f32; 1];
+        fill_output(&mut surround, &mut one, 4);
+        assert_eq!(one, vec![7.0]);
+        let mut six = vec![8f32; 6];
+        fill_output(&mut surround, &mut six, 4);
+        assert_eq!(six[0], 0.5);
+        assert_eq!(six[1], 0.5);
+        assert_eq!(six[2], 0.0);
+        assert_eq!(six[3], 0.0);
+        assert_eq!(six[4], 8.0);
+        assert_eq!(six[5], 8.0);
+
+        // Zero channels and empty buffers are no-ops.
+        let mut empty: Vec<f32> = Vec::new();
+        fill_output(&mut surround, &mut empty, 0);
+        fill_output(&mut surround, &mut empty, 2);
     }
 }

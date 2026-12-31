@@ -30,16 +30,32 @@ fn parse_host_port(host: &str, default_port: u16) -> Result<(String, u16), Strin
         let Some((addr, tail)) = rest.split_once(']') else {
             return Err(format!("invalid IPv6 host '{host}'"));
         };
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p
+        if addr.is_empty() {
+            return Err(format!("empty network host '{host}'"));
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            let port = p
                 .parse::<u16>()
-                .map_err(|_| format!("invalid port in host '{host}'"))?,
-            None => default_port,
+                .map_err(|_| format!("invalid port in host '{host}'"))?;
+            if port == 0 {
+                return Err(format!("invalid port 0 in host '{host}'"));
+            }
+            port
+        } else {
+            return Err(format!("invalid IPv6 host '{host}'"));
         };
         return Ok((addr.to_string(), port));
     }
-    if host.matches(':').count() == 1 {
-        let (addr, port_str) = host.rsplit_once(':').unwrap();
+    let colon_count = host.matches(':').count();
+    if colon_count == 1 {
+        let Some((addr, port_str)) = host.rsplit_once(':') else {
+            return Err(format!("invalid network host '{host}'"));
+        };
+        if addr.is_empty() {
+            return Err(format!("empty network host '{host}'"));
+        }
         let port = port_str
             .parse::<u16>()
             .map_err(|_| format!("invalid port in host '{host}'"))?;
@@ -47,6 +63,14 @@ fn parse_host_port(host: &str, default_port: u16) -> Result<(String, u16), Strin
             return Err(format!("invalid port 0 in host '{host}'"));
         }
         return Ok((addr.to_string(), port));
+    }
+    if colon_count > 1 {
+        // Bare IPv6 literals (no port) are accepted; malformed host:port:extra
+        // strings are rejected instead of being treated as a hostname.
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok((host.to_string(), default_port));
+        }
+        return Err(format!("invalid network host '{host}'"));
     }
     Ok((host.to_string(), default_port))
 }
@@ -177,9 +201,83 @@ mod tests {
             parse_host_port("127.0.0.1:6100", 5029).unwrap(),
             ("127.0.0.1".to_string(), 6100)
         );
+        assert_eq!(
+            parse_host_port("  example.com:7000  ", 5029).unwrap(),
+            ("example.com".to_string(), 7000)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:7000", 5029).unwrap(),
+            ("::1".to_string(), 7000)
+        );
+        assert_eq!(
+            parse_host_port("[::1]", 5029).unwrap(),
+            ("::1".to_string(), 5029)
+        );
+        // Bare IPv6 literal without a port is still accepted.
+        assert_eq!(
+            parse_host_port("2001:db8::1", 5029).unwrap(),
+            ("2001:db8::1".to_string(), 5029)
+        );
+        // Default port is passed through; resolve_host rejects port 0.
+        assert_eq!(
+            parse_host_port("example.com", 0).unwrap(),
+            ("example.com".to_string(), 0)
+        );
+        assert!(resolve_host("127.0.0.1", 0).is_err());
         assert!(parse_host_port("127.0.0.1:0", 5029).is_err());
         assert!(parse_host_port("127.0.0.1:nope", 5029).is_err());
         assert!(parse_host_port("", 5029).is_err());
+    }
+
+    #[test]
+    fn host_port_parsing_rejects_malformed_inputs() {
+        for bad in [
+            "   ",
+            ":5000",
+            "127.0.0.1:",
+            "127.0.0.1:-1",
+            "127.0.0.1:65536",
+            "127.0.0.1:999999999999999999999",
+            "127.0.0.1:abc",
+            "host:5000:extra",
+            "a:b:c",
+            "[::1",
+            "[]:5000",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:70000",
+            "[::1]:nope",
+            "[::1]junk",
+        ] {
+            assert!(
+                parse_host_port(bad, 5029).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_rejects_zero_port_and_malformed_hosts() {
+        // Port 0 is rejected before any socket is bound.
+        assert!(UdpNet::bind(0, &[], 5029).is_err());
+        assert!(UdpNet::bind(0, &["127.0.0.1:7000".into()], 5029).is_err());
+
+        // Malformed remote port/host is rejected after binding. Pick a free
+        // local port; loopback only, no external network.
+        let free = {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+        let err = UdpNet::bind(free, &["127.0.0.1:0".into()], 5029).unwrap_err();
+        assert!(
+            err.contains("invalid port") || err.contains("BindToPort"),
+            "unexpected error: {err}"
+        );
+        let err = UdpNet::bind(free, &["[::1".into()], 5029).unwrap_err();
+        assert!(
+            err.contains("invalid IPv6") || err.contains("BindToPort"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

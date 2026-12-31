@@ -11,7 +11,7 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::input::{
@@ -45,13 +45,13 @@ pub fn save_slot_path(slot: u32, env: &EnvContext) -> PathBuf {
     }
 }
 
-/// Resolve the path used to load savegame `slot`.
+/// Resolve the path used to write savegame `slot`.
 ///
-/// Legacy saves live in the current working directory as `doomsavN.dsg`; if
-/// such a file exists it takes priority over the native per-user save
-/// directory. Otherwise the native save path is returned (whether or not the
-/// file currently exists, so callers can report a missing-save error).
-pub fn resolve_load_save_path(slot: u32, env: &EnvContext) -> PathBuf {
+/// Mirrors [`resolve_load_save_path`]: when a legacy save already exists in
+/// the current working directory (`doomsavN.dsg`), writes go to that file so
+/// saves and loads continue to agree; otherwise the native save slot path is
+/// returned.
+pub fn resolve_save_write_path(slot: u32, env: &EnvContext) -> PathBuf {
     let name = save_slot_filename(slot);
     if let Some(cwd) = &env.cwd {
         let legacy = cwd.join(&name);
@@ -60,6 +60,16 @@ pub fn resolve_load_save_path(slot: u32, env: &EnvContext) -> PathBuf {
         }
     }
     save_slot_path(slot, env)
+}
+
+/// Resolve the path used to load savegame `slot`.
+///
+/// Legacy saves live in the current working directory as `doomsavN.dsg`; if
+/// such a file exists it takes priority over the native per-user save
+/// directory. Otherwise the native save path is returned (whether or not the
+/// file currently exists, so callers can report a missing-save error).
+pub fn resolve_load_save_path(slot: u32, env: &EnvContext) -> PathBuf {
+    resolve_save_write_path(slot, env)
 }
 
 /// Original `d_main.c:IdentifyVersion` IWAD probe order (lowercase names).
@@ -111,16 +121,30 @@ pub struct EnvContext {
     pub exe_dir: Option<PathBuf>,
 }
 
+/// Pick the home directory from the environment variables.
+///
+/// Windows prefers the native `USERPROFILE` (a `HOME` inherited from
+/// MSYS/Cygwin may point into a POSIX-style tree), while Unix platforms keep
+/// `HOME` first and fall back to `USERPROFILE`.
+fn select_home(os: HostOs, home: Option<PathBuf>, userprofile: Option<PathBuf>) -> Option<PathBuf> {
+    if os == HostOs::Windows {
+        userprofile.or(home)
+    } else {
+        home.or(userprofile)
+    }
+}
+
 impl EnvContext {
     /// Capture the current process environment.
     pub fn from_process() -> Self {
-        let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+        let os = HostOs::current();
+        let home = select_home(os, env_path("HOME"), env_path("USERPROFILE"));
         let cwd = env::current_dir().ok();
         let exe_dir = env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
         Self {
-            os: Some(HostOs::current()),
+            os: Some(os),
             home,
             xdg_config_home: env_path("XDG_CONFIG_HOME"),
             xdg_data_home: env_path("XDG_DATA_HOME"),
@@ -143,6 +167,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn non_empty(path: &Option<PathBuf>) -> Option<&Path> {
+    path.as_deref().filter(|path| !path.as_os_str().is_empty())
+}
+
 impl EnvContext {
     fn config_dir_linux(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.xdg_config_home
@@ -150,9 +178,7 @@ impl EnvContext {
         {
             return Some(dir.join("doom"));
         }
-        self.home
-            .as_ref()
-            .map(|home| home.join(".config").join("doom"))
+        non_empty(&self.home).map(|home| home.join(".config").join("doom"))
     }
 
     fn data_dir_linux(&self) -> Option<PathBuf> {
@@ -161,13 +187,11 @@ impl EnvContext {
         {
             return Some(dir.join("doom"));
         }
-        self.home
-            .as_ref()
-            .map(|home| home.join(".local").join("share").join("doom"))
+        non_empty(&self.home).map(|home| home.join(".local").join("share").join("doom"))
     }
 
     fn mac_app_dir(&self) -> Option<PathBuf> {
-        self.home.as_ref().map(|home| {
+        non_empty(&self.home).map(|home| {
             home.join("Library")
                 .join("Application Support")
                 .join("DOOM")
@@ -175,13 +199,12 @@ impl EnvContext {
     }
 
     fn windows_config_dir(&self) -> Option<PathBuf> {
-        self.appdata.as_ref().map(|dir| dir.join("DOOM"))
+        non_empty(&self.appdata).map(|dir| dir.join("DOOM"))
     }
 
     fn windows_data_dir(&self) -> Option<PathBuf> {
-        self.localappdata
-            .as_ref()
-            .or(self.appdata.as_ref())
+        non_empty(&self.localappdata)
+            .or_else(|| non_empty(&self.appdata))
             .map(|dir| dir.join("DOOM"))
     }
 }
@@ -218,7 +241,7 @@ pub fn save_dir_for(env: &EnvContext) -> Option<PathBuf> {
 
 /// Legacy `~/.doomrc` path (Linux compatibility fallback).
 pub fn legacy_config_path_for(env: &EnvContext) -> Option<PathBuf> {
-    env.home.as_ref().map(|home| home.join(".doomrc"))
+    non_empty(&env.home).map(|home| home.join(".doomrc"))
 }
 
 /// Primary native config file path (without legacy fallback).
@@ -344,12 +367,45 @@ pub fn wad_search_dirs_with(explicit_dir: Option<&Path>, env: &EnvContext) -> Ve
 }
 
 /// Probe one directory using the original `IdentifyVersion` order, returning
-/// the first existing regular file. Case sensitivity is left to the OS.
+/// the first existing regular file. Filenames are matched case-insensitively
+/// within the directory (so `DOOM.WAD` works on case-sensitive filesystems),
+/// while never selecting arbitrary `.wad` files outside [`IWAD_NAMES`].
 pub fn find_iwad_in_dir(dir: &Path) -> Option<PathBuf> {
-    for name in IWAD_NAMES {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    let entries: Vec<(String, PathBuf)> = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                Some((name, path))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for wanted in IWAD_NAMES {
+        if let Some((_, path)) = entries.iter().find(|(name, _)| name == wanted) {
+            return Some(path.clone());
+        }
+        let mut matches: Vec<&(String, PathBuf)> = entries
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .collect();
+        // Deterministic tie-break if a directory contains several case
+        // variants of the same IWAD name.
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, path)) = matches.first() {
+            return Some(path.clone());
+        }
+        if entries.is_empty() {
+            // read_dir may fail on exotic permissions; keep exact probing as
+            // a best-effort fallback.
+            let candidate = dir.join(wanted);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -573,7 +629,8 @@ impl Default for Config {
 /// C-compatible integer parser (`sscanf("%i")`/`sscanf("%x")` subset):
 /// optional sign, `0x`/`0X` hex, leading-zero octal, otherwise decimal.
 /// Parsing stops at the first character that is not a valid digit; returns
-/// `None` when no digit is present.
+/// `None` when no digit is present. Values outside the `i32` range saturate
+/// deterministically at [`i32::MIN`]/[`i32::MAX`] instead of wrapping.
 pub fn parse_c_int(text: &str) -> Option<i32> {
     let text = text.trim_start();
     if text.is_empty() {
@@ -606,8 +663,9 @@ pub fn parse_c_int(text: &str) -> Option<i32> {
     if !any {
         return None;
     }
-    let value = if negative { -acc } else { acc };
-    Some(value as i32)
+    let value = if negative { acc.saturating_neg() } else { acc };
+    let clamped = value.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    Some(clamped as i32)
 }
 
 /// Strip surrounding double quotes from a config string value, matching
@@ -855,11 +913,63 @@ impl Config {
         }
     }
 
-    /// Write the config to `path`, creating parent directories as needed.
+    /// Write the config to `path` atomically: a uniquely named temporary file
+    /// is created in the same directory, fully written and flushed, then
+    /// renamed over `path`. Parent directories are created as needed.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        ensure_parent_dir(path)?;
-        fs::write(path, self.to_text())
+        write_file_atomic(path, self.to_text().as_bytes())
     }
+}
+
+/// Write `contents` to `path` via a unique temporary file in the same
+/// directory followed by a rename, so readers never observe a partial file.
+/// Existing destination files are replaced and a failed write/rename removes
+/// the temporary file. Parent directories are created as needed.
+pub fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    ensure_parent_dir(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot atomically write a path without a file name",
+        )
+    })?;
+    let name_lossy = file_name.to_string_lossy();
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut attempts = 0u32;
+    let (temp_path, mut file) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_name = format!(".{}.tmp.{}.{}", name_lossy, std::process::id(), id);
+        let temp_path = parent.join(temp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl fmt::Display for Config {
@@ -1371,5 +1481,421 @@ chatmacro2\t\t\"I need health!\"
             .unwrap();
         assert_eq!(resolved, explicit);
         assert!(resolved.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn iwad_discovery_is_case_insensitive_and_never_picks_arbitrary_wads() {
+        let tmp = TempDir::new("iwad-case");
+        let explicit = tmp.path().join("explicit");
+        let cwd = tmp.path().join("cwd");
+        fs::create_dir_all(&explicit).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        // An arbitrary .wad file is never selected.
+        touch(&explicit.join("custom.wad"));
+        assert_eq!(find_iwad_in_dir(&explicit), None);
+
+        // Uppercase DOOM.WAD is found both directly and via -iwad <dir>.
+        touch(&explicit.join("DOOM.WAD"));
+        assert_eq!(find_iwad_in_dir(&explicit), Some(explicit.join("DOOM.WAD")));
+        let env = EnvContext {
+            os: Some(HostOs::Linux),
+            cwd: Some(cwd.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(
+            find_iwad_with(Some(&explicit), &env),
+            Some(explicit.join("DOOM.WAD"))
+        );
+
+        // Mixed-case names still honor the original priority order.
+        let mixed = tmp.path().join("mixed");
+        fs::create_dir_all(&mixed).unwrap();
+        touch(&mixed.join("DOOM1.WAD"));
+        assert_eq!(find_iwad_in_dir(&mixed), Some(mixed.join("DOOM1.WAD")));
+        touch(&mixed.join("Doom.WAD"));
+        assert_eq!(find_iwad_in_dir(&mixed), Some(mixed.join("Doom.WAD")));
+        touch(&mixed.join("DOOM2.WAD"));
+        assert_eq!(find_iwad_in_dir(&mixed), Some(mixed.join("DOOM2.WAD")));
+        touch(&mixed.join("Doom2F.WAD"));
+        assert_eq!(find_iwad_in_dir(&mixed), Some(mixed.join("Doom2F.WAD")));
+
+        // Case-insensitive discovery also applies to standard search dirs.
+        let cwd_mixed = tmp.path().join("cwd-mixed");
+        fs::create_dir_all(&cwd_mixed).unwrap();
+        touch(&cwd_mixed.join("Plutonia.WAD"));
+        let env = EnvContext {
+            os: Some(HostOs::Linux),
+            cwd: Some(cwd_mixed.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(
+            find_iwad_with(None, &env),
+            Some(cwd_mixed.join("Plutonia.WAD"))
+        );
+        assert_eq!(find_iwad_in_dir(&tmp.path().join("missing-dir")), None);
+    }
+
+    #[test]
+    fn home_selection_prefers_userprofile_on_windows_and_home_elsewhere() {
+        let home = PathBuf::from("/posix/home");
+        let userprofile = PathBuf::from("C:\\Users\\doom");
+        assert_eq!(
+            select_home(
+                HostOs::Windows,
+                Some(home.clone()),
+                Some(userprofile.clone())
+            ),
+            Some(userprofile.clone())
+        );
+        assert_eq!(
+            select_home(HostOs::Windows, None, Some(userprofile.clone())),
+            Some(userprofile.clone())
+        );
+        // HOME is still a fallback when USERPROFILE is absent.
+        assert_eq!(
+            select_home(HostOs::Windows, Some(home.clone()), None),
+            Some(home.clone())
+        );
+        assert_eq!(select_home(HostOs::Windows, None, None), None);
+
+        // Unix platforms prefer HOME and fall back to USERPROFILE.
+        assert_eq!(
+            select_home(HostOs::Linux, Some(home.clone()), Some(userprofile.clone())),
+            Some(home.clone())
+        );
+        assert_eq!(
+            select_home(HostOs::Linux, None, Some(userprofile.clone())),
+            Some(userprofile.clone())
+        );
+        assert_eq!(
+            select_home(HostOs::MacOs, Some(home.clone()), Some(userprofile.clone())),
+            Some(home.clone())
+        );
+        assert_eq!(select_home(HostOs::MacOs, None, None), None);
+    }
+
+    #[test]
+    fn windows_env_fallbacks_and_missing_home_are_handled() {
+        let tmp = TempDir::new("win-env");
+        let appdata = tmp.path().join("roaming");
+        let local = tmp.path().join("local");
+
+        // Missing LOCALAPPDATA falls back to APPDATA for data/saves.
+        let no_local = EnvContext {
+            os: Some(HostOs::Windows),
+            appdata: Some(appdata.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(config_dir_for(&no_local), Some(appdata.join("DOOM")));
+        assert_eq!(data_dir_for(&no_local), Some(appdata.join("DOOM")));
+        assert_eq!(
+            save_dir_for(&no_local),
+            Some(appdata.join("DOOM").join("saves"))
+        );
+
+        // Missing APPDATA removes config dir but LOCALAPPDATA can still store
+        // data and saves.
+        let no_roaming = EnvContext {
+            os: Some(HostOs::Windows),
+            localappdata: Some(local.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(config_dir_for(&no_roaming), None);
+        assert_eq!(native_config_path_for(&no_roaming), None);
+        assert_eq!(config_path_for(None, &no_roaming), None);
+        assert_eq!(data_dir_for(&no_roaming), Some(local.join("DOOM")));
+        assert_eq!(
+            save_dir_for(&no_roaming),
+            Some(local.join("DOOM").join("saves"))
+        );
+
+        // Missing both variables (and no usable home) yields no native dirs.
+        let missing = EnvContext {
+            os: Some(HostOs::Windows),
+            home: Some(tmp.path().join("home")),
+            ..EnvContext::default()
+        };
+        assert_eq!(config_dir_for(&missing), None);
+        assert_eq!(data_dir_for(&missing), None);
+        assert_eq!(save_dir_for(&missing), None);
+        assert_eq!(save_slot_path(2, &missing), PathBuf::from("doomsav2.dsg"));
+        let cwd = tmp.path().join("cwd");
+        let with_cwd = EnvContext {
+            cwd: Some(cwd.clone()),
+            ..missing.clone()
+        };
+        assert_eq!(save_slot_path(2, &with_cwd), cwd.join("doomsav2.dsg"));
+        assert_eq!(
+            resolve_save_write_path(2, &with_cwd),
+            cwd.join("doomsav2.dsg")
+        );
+
+        // Empty path values behave like missing variables.
+        let empty = EnvContext {
+            os: Some(HostOs::Windows),
+            appdata: Some(PathBuf::new()),
+            localappdata: Some(PathBuf::new()),
+            ..EnvContext::default()
+        };
+        assert_eq!(config_dir_for(&empty), None);
+        assert_eq!(data_dir_for(&empty), None);
+        assert_eq!(save_dir_for(&empty), None);
+
+        // Missing HOME on Unix/macOS yields no native dirs.
+        for os in [HostOs::Linux, HostOs::MacOs] {
+            let env = EnvContext {
+                os: Some(os),
+                ..EnvContext::default()
+            };
+            assert_eq!(config_dir_for(&env), None);
+            assert_eq!(data_dir_for(&env), None);
+            assert_eq!(save_dir_for(&env), None);
+            assert_eq!(native_config_path_for(&env), None);
+            assert_eq!(legacy_config_path_for(&env), None);
+            assert_eq!(config_path_for(None, &env), None);
+            assert_eq!(save_slot_path(0, &env), PathBuf::from("doomsav0.dsg"));
+        }
+        let empty_home = EnvContext {
+            os: Some(HostOs::Linux),
+            home: Some(PathBuf::new()),
+            ..EnvContext::default()
+        };
+        assert_eq!(config_dir_for(&empty_home), None);
+        assert_eq!(data_dir_for(&empty_home), None);
+    }
+
+    #[test]
+    fn relative_and_empty_supplied_dirs_are_ignored_or_deduplicated() {
+        let tmp = TempDir::new("env-dirs");
+        let home = tmp.path().join("home");
+        let linux = EnvContext {
+            os: Some(HostOs::Linux),
+            home: Some(home.clone()),
+            xdg_config_home: Some(PathBuf::from("relative/config")),
+            xdg_data_home: Some(PathBuf::from("relative/data")),
+            ..EnvContext::default()
+        };
+        // Relative XDG values are invalid per spec and fall back to $HOME.
+        assert_eq!(
+            config_dir_for(&linux),
+            Some(home.join(".config").join("doom"))
+        );
+        assert_eq!(
+            data_dir_for(&linux),
+            Some(home.join(".local").join("share").join("doom"))
+        );
+
+        // Empty supplied directories are dropped from the WAD search list.
+        let empty = EnvContext {
+            os: Some(HostOs::Linux),
+            doomwaddir: Some(PathBuf::new()),
+            cwd: Some(PathBuf::new()),
+            exe_dir: Some(PathBuf::new()),
+            ..EnvContext::default()
+        };
+        assert!(wad_search_dirs_for(&empty).is_empty());
+
+        // Relative WAD directories are still valid and duplicates collapse.
+        let rel = PathBuf::from("relative/wads");
+        let env = EnvContext {
+            os: Some(HostOs::Linux),
+            doomwaddir: Some(rel.clone()),
+            cwd: Some(PathBuf::from(".")),
+            exe_dir: Some(rel.clone()),
+            ..EnvContext::default()
+        };
+        assert_eq!(
+            wad_search_dirs_for(&env),
+            vec![rel.clone(), PathBuf::from(".")]
+        );
+        assert_eq!(
+            wad_search_dirs_with(Some(Path::new("")), &env),
+            wad_search_dirs_for(&env)
+        );
+        let explicit = PathBuf::from("explicit/relative");
+        assert_eq!(
+            wad_search_dirs_with(Some(&explicit), &env),
+            vec![explicit, rel.clone(), PathBuf::from(".")]
+        );
+        // An explicit directory is always prepended once; later standard
+        // duplicates are dropped.
+        assert_eq!(
+            wad_search_dirs_with(Some(&rel), &env),
+            wad_search_dirs_for(&env)
+        );
+        assert_eq!(
+            wad_search_dirs_with(Some(Path::new(".")), &env),
+            vec![PathBuf::from("."), rel]
+        );
+    }
+
+    #[test]
+    fn c_number_parser_saturates_overflow_boundaries() {
+        assert_eq!(parse_c_int("2147483647"), Some(i32::MAX));
+        assert_eq!(parse_c_int("2147483648"), Some(i32::MAX));
+        assert_eq!(parse_c_int("-2147483648"), Some(i32::MIN));
+        assert_eq!(parse_c_int("-2147483649"), Some(i32::MIN));
+        assert_eq!(
+            parse_c_int("999999999999999999999999999999999999999999"),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            parse_c_int("-999999999999999999999999999999999999999"),
+            Some(i32::MIN)
+        );
+        assert_eq!(parse_c_int("0x7fffffff"), Some(i32::MAX));
+        assert_eq!(parse_c_int("0x80000000"), Some(i32::MAX));
+        assert_eq!(parse_c_int("-0x80000000"), Some(i32::MIN));
+        assert_eq!(parse_c_int("-0x80000001"), Some(i32::MIN));
+        assert_eq!(parse_c_int("017777777777"), Some(i32::MAX));
+        assert_eq!(parse_c_int("020000000000"), Some(i32::MAX));
+        assert_eq!(parse_c_int("-020000000000"), Some(i32::MIN));
+        assert_eq!(parse_c_int("  +42xyz"), Some(42));
+        // Leading zero selects octal, matching %i.
+        assert_eq!(parse_c_int("  +00042xyz"), Some(0o42));
+        assert_eq!(parse_c_int("   "), None);
+        assert_eq!(parse_c_int("+"), None);
+        assert_eq!(parse_c_int("-"), None);
+        assert_eq!(parse_c_int("0x"), None);
+        assert_eq!(parse_c_int("-abc"), None);
+    }
+
+    #[test]
+    fn config_save_is_atomic_and_leaves_no_temp_files() {
+        let tmp = TempDir::new("atomic-config");
+        let dir = tmp.path().join("cfg");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doomrc");
+
+        let first = Config {
+            screenblocks: 10,
+            ..Config::default()
+        };
+        first.save(&path).expect("initial save");
+        assert_eq!(Config::load(&path).unwrap(), first);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("doomrc")]);
+
+        // Overwriting an existing config replaces it cleanly.
+        let second = Config {
+            screenblocks: 8,
+            fullscreen: true,
+            ..Config::default()
+        };
+        second.save(&path).expect("overwrite save");
+        assert_eq!(Config::load(&path).unwrap(), second);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("doomrc")]);
+
+        // A failed rename (destination is a directory) cleans up the temp
+        // file rather than leaving partial output behind.
+        let work = tmp.path().join("work");
+        let target_dir = work.join("targetdir");
+        fs::create_dir_all(&target_dir).unwrap();
+        assert!(Config::default().save(&target_dir).is_err());
+        let names: Vec<_> = fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("targetdir")]);
+        assert!(Config::default().save(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn resolve_save_write_path_prefers_existing_legacy_save() {
+        let tmp = TempDir::new("save-write");
+        let cwd = tmp.path().join("cwd");
+        let xdg_data = tmp.path().join("xdg-data");
+        fs::create_dir_all(&cwd).unwrap();
+        let env = EnvContext {
+            os: Some(HostOs::Linux),
+            home: Some(tmp.path().join("home")),
+            xdg_data_home: Some(xdg_data.clone()),
+            cwd: Some(cwd.clone()),
+            ..EnvContext::default()
+        };
+        let native = xdg_data.join("doom").join("doomsav3.dsg");
+        // No legacy file: both load and write use the native slot path.
+        assert_eq!(resolve_save_write_path(3, &env), native);
+        assert_eq!(resolve_load_save_path(3, &env), native);
+
+        // An existing legacy cwd save wins for writes just like loads.
+        let legacy = cwd.join("doomsav3.dsg");
+        touch(&legacy);
+        assert_eq!(resolve_save_write_path(3, &env), legacy);
+        assert_eq!(resolve_load_save_path(3, &env), legacy);
+        assert_eq!(
+            resolve_save_write_path(4, &env),
+            xdg_data.join("doom").join("doomsav4.dsg")
+        );
+
+        // A directory named like a save is not a legacy save file.
+        let cwd2 = tmp.path().join("cwd2");
+        fs::create_dir_all(cwd2.join("doomsav5.dsg")).unwrap();
+        let env2 = EnvContext {
+            cwd: Some(cwd2),
+            ..env.clone()
+        };
+        assert_eq!(
+            resolve_save_write_path(5, &env2),
+            xdg_data.join("doom").join("doomsav5.dsg")
+        );
+        assert_eq!(
+            resolve_load_save_path(5, &env2),
+            xdg_data.join("doom").join("doomsav5.dsg")
+        );
+
+        // No cwd/home: bare relative filename.
+        let bare = EnvContext::default();
+        assert_eq!(
+            resolve_save_write_path(1, &bare),
+            PathBuf::from("doomsav1.dsg")
+        );
+        assert_eq!(
+            resolve_load_save_path(1, &bare),
+            PathBuf::from("doomsav1.dsg")
+        );
+    }
+
+    #[test]
+    fn save_slot_names_and_mode_parsers_handle_invalid_values() {
+        assert_eq!(save_slot_filename(0), "doomsav0.dsg");
+        assert_eq!(save_slot_filename(1), "doomsav1.dsg");
+        assert_eq!(save_slot_filename(6), "doomsav6.dsg");
+        assert_eq!(save_slot_filename(42), "doomsav42.dsg");
+
+        assert_eq!(FitMode::parse(" Stretch "), Some(FitMode::Stretch));
+        assert_eq!(FitMode::parse("aspect"), Some(FitMode::Fit));
+        assert_eq!(FitMode::parse("2"), Some(FitMode::Integer));
+        for invalid in ["", "fitty", "stretchy", "3", "integer2", "auto"] {
+            assert_eq!(FitMode::parse(invalid), None, "fit={invalid:?}");
+        }
+
+        assert_eq!(
+            AspectMode::parse(" Widescreen "),
+            Some(AspectMode::Widescreen)
+        );
+        assert_eq!(AspectMode::parse("16:10"), Some(AspectMode::Widescreen));
+        assert_eq!(AspectMode::parse("classic"), Some(AspectMode::Pillarbox43));
+        for invalid in ["", "widescreenish", "4:4", "2", "letterbox", "pillar"] {
+            assert_eq!(AspectMode::parse(invalid), None, "aspect={invalid:?}");
+        }
+
+        // Invalid known keys are preserved as unknown extras without changing
+        // the defaults.
+        let parsed = Config::parse("fit bogus\naspect bogus\nscreen_width nope\n");
+        assert_eq!(parsed.fit, Config::default().fit);
+        assert_eq!(parsed.aspect, Config::default().aspect);
+        assert_eq!(parsed.screen_width, Config::default().screen_width);
+        assert_eq!(parsed.extra("fit"), Some("bogus"));
+        assert_eq!(parsed.extra("aspect"), Some("bogus"));
+        assert_eq!(parsed.extra("screen_width"), Some("nope"));
     }
 }

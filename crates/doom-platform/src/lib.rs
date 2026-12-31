@@ -24,9 +24,12 @@ pub use pacing::{FramePacer, FrameStep, MAX_RENDER_FPS, TICRATE};
 pub use paths::{
     AspectMode, Config, EnvContext, IWAD_NAMES, InputBindings, SAVE_SLOTS, find_iwad,
     find_iwad_with, parse_c_int, parse_c_string, resolve_config_path, resolve_load_save_path,
-    save_dir_for, save_slot_filename, save_slot_path, wad_search_dirs_for,
+    resolve_save_write_path, save_dir_for, save_slot_filename, save_slot_path, wad_search_dirs_for,
+    write_file_atomic,
 };
-pub use presenter::{FitMode, Presenter, scale_indexed_to_rgba};
+pub use presenter::{
+    FitMode, Presenter, ScaleRect, compute_scale_rect, scale_indexed_to_rgba, scale_indexed_to_u32,
+};
 pub use window::{
     AppControl, AppHandler, PlatformError, WindowOptions, run_window, run_window_with_options,
 };

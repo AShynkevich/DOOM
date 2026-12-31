@@ -10,7 +10,7 @@
 //! automap key checks keep working).
 
 use winit::event::MouseButton;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
 /// Doom `NUMKEYS` table size (`doomdef.h`).
 pub const NUMKEYS: usize = 256;
@@ -105,7 +105,8 @@ pub fn char_to_key_lowercase(ch: char) -> Option<u8> {
 ///
 /// Mirrors Linux Doom's `i_video.c:xlatekey` table (including mapping both
 /// shift keys to `KEY_RSHIFT`, both control keys to `KEY_RCTRL`, and both alt
-/// keys to `KEY_RALT`). Unsupported keys return `None`.
+/// keys to `KEY_RALT`, plus `XK_KP_Equal`/`XK_KP_Subtract` to
+/// `KEY_EQUALS`/`KEY_MINUS`). Unsupported keys return `None`.
 pub fn map_winit_key(key: &Key) -> Option<u8> {
     match key {
         Key::Named(named) => match named {
@@ -141,6 +142,20 @@ pub fn map_winit_key(key: &Key) -> Option<u8> {
             char_to_key_lowercase(ch)
         }
         Key::Dead(_) | Key::Unidentified(_) => None,
+    }
+}
+
+/// Translate a winit physical key for keypad keys Linux Doom's X11
+/// `xlatekey` table handles explicitly: `XK_KP_Equal` -> `KEY_EQUALS` and
+/// `XK_KP_Subtract` -> `KEY_MINUS`. Winit models those as physical `KeyCode`
+/// variants rather than named logical keys, so the window loop uses this as a
+/// fallback when the logical key is not translated. `XK_KP_Add` is not mapped
+/// in C, so it stays unmapped for parity.
+pub fn map_winit_physical_key(physical: PhysicalKey) -> Option<u8> {
+    match physical {
+        PhysicalKey::Code(KeyCode::NumpadEqual) => Some(KEY_EQUALS),
+        PhysicalKey::Code(KeyCode::NumpadSubtract) => Some(KEY_MINUS),
+        _ => None,
     }
 }
 
@@ -257,6 +272,31 @@ mod tests {
         assert_eq!(map_winit_key(&Key::Character("-".into())), Some(KEY_MINUS));
         assert_eq!(map_winit_key(&Key::Named(NamedKey::F13)), None);
         assert_eq!(map_winit_key(&Key::Named(NamedKey::CapsLock)), None);
+    }
+
+    #[test]
+    fn winit_physical_keypad_equal_and_subtract_match_c_xlatekey() {
+        assert_eq!(
+            map_winit_physical_key(PhysicalKey::Code(KeyCode::NumpadEqual)),
+            Some(KEY_EQUALS)
+        );
+        assert_eq!(
+            map_winit_physical_key(PhysicalKey::Code(KeyCode::NumpadSubtract)),
+            Some(KEY_MINUS)
+        );
+        // C xlatekey does not map XK_KP_Add/keypad enter to Doom keys.
+        assert_eq!(
+            map_winit_physical_key(PhysicalKey::Code(KeyCode::NumpadAdd)),
+            None
+        );
+        assert_eq!(
+            map_winit_physical_key(PhysicalKey::Code(KeyCode::NumpadEnter)),
+            None
+        );
+        assert_eq!(
+            map_winit_physical_key(PhysicalKey::Code(KeyCode::Equal)),
+            None
+        );
     }
 
     #[test]
