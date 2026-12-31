@@ -657,6 +657,32 @@ impl WipeState {
         );
     }
 
+    /// Begin a wipe using a precomputed `wipe_initMelt` column table (the
+    /// caller already consumed the exact `M_Random` sequence).
+    pub fn start_with_y(&mut self, prev: &Framebuffer, target: &Framebuffer, y_full: &[i32]) {
+        self.start_buffers_with_y(
+            prev.width.min(target.width),
+            prev.height.min(target.height),
+            &prev.pixels,
+            &target.pixels,
+            y_full,
+        );
+    }
+
+    pub fn start_buffers_with_y(
+        &mut self,
+        width: usize,
+        height: usize,
+        prev: &[u8],
+        target: &[u8],
+        y_full: &[i32],
+    ) {
+        let mut iter = y_full.iter().copied();
+        self.start_prepare(width, height, prev, target, &mut || {
+            iter.next().unwrap_or(0)
+        });
+    }
+
     /// Begin a wipe from raw pixel buffers with the deterministic private LCG.
     pub fn start_buffers(&mut self, width: usize, height: usize, prev: &[u8], target: &[u8]) {
         let mut seed = 0x1234_5678u32;
@@ -3941,6 +3967,7 @@ pub struct UiState {
     title_demo_pending: bool,
     level_exit_handled: bool,
     wipe_pending: bool,
+    pending_wipe_y: Option<Vec<i32>>,
     last_drawn_screen: Option<GameScreen>,
     last_frame: Option<Framebuffer>,
     current_level_name: Option<String>,
@@ -4023,6 +4050,7 @@ impl UiState {
             title_demo_pending: false,
             level_exit_handled: false,
             wipe_pending: false,
+            pending_wipe_y: None,
             last_drawn_screen: None,
             last_frame: None,
             current_level_name: None,
@@ -4123,6 +4151,31 @@ impl UiState {
             && !self.wipe.is_active()
             && self.last_drawn_screen.is_some()
             && (self.last_drawn_screen != Some(self.screen) || self.wipe_pending)
+    }
+
+    /// Consume the exact C `wipe_initMelt` `M_Random` sequence into a pending
+    /// column table for the next internal logical wipe start.  Idempotent
+    /// until a wipe consumes/clears it, so repeated renders before the draw
+    /// transition do not advance RNG more than C.
+    pub fn prepare_wipe_rng(&mut self, rng: &mut doom_core::rng::RandomState) {
+        if self.pending_wipe_y.is_some() {
+            return;
+        }
+        let mut y = vec![0i32; SCREENWIDTH];
+        if !y.is_empty() {
+            y[0] = -(rng.m_random() % 16);
+            for i in 1..SCREENWIDTH {
+                let r = (rng.m_random() % 3) - 1;
+                let mut v = y[i - 1] + r;
+                if v > 0 {
+                    v = 0;
+                } else if v == -16 {
+                    v = -15;
+                }
+                y[i] = v;
+            }
+        }
+        self.pending_wipe_y = Some(y);
     }
 
     /// Start the target-resolution melt wipe (`draw` reported a transition).
@@ -5950,6 +6003,7 @@ impl UiState {
     pub fn start_wipe(&mut self, prev: &Framebuffer, target: &Framebuffer) {
         self.wipe.start(prev, target);
         self.wipe_pending = false;
+        self.pending_wipe_y = None;
     }
 
     pub fn wipe_active(&self) -> bool {
@@ -6278,12 +6332,18 @@ impl UiState {
         if transitioned && !first_draw && self.wipe_enabled && !self.wipe.is_active() {
             if self.wipe_external {
                 wipe_started = true;
+                self.pending_wipe_y = None;
             } else if let Some(prev) = self.last_frame.clone() {
-                self.wipe.start(&prev, fb);
+                if let Some(y) = self.pending_wipe_y.take() {
+                    self.wipe.start_with_y(&prev, fb, &y);
+                } else {
+                    self.wipe.start(&prev, fb);
+                }
             }
             self.wipe_pending = false;
         } else if first_draw || !self.wipe_enabled {
             self.wipe_pending = false;
+            self.pending_wipe_y = None;
         }
 
         if !self.wipe_external {

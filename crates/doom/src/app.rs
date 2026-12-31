@@ -28,7 +28,7 @@ use doom_engine::ui::{
     GameScreen, MenuState, NUM_SAVE_SLOTS, QUICK_SAVE_SLOT, UiAction, UiKey, UiState,
     draw_automap_view_with_pose,
 };
-use doom_platform::input::{KEY_PAUSE, PlatformEvent};
+use doom_platform::input::{KEY_PAUSE, KEY_RALT, KEY_RSHIFT, PlatformEvent};
 #[cfg(test)]
 use doom_platform::input::{KEY_RIGHTARROW, KEY_UPARROW};
 use doom_platform::{
@@ -438,6 +438,7 @@ impl DoomSession {
     pub fn on_input_focus_lost(&mut self) {
         self.keys_down.fill(false);
         self.ui.clear_held_input();
+        self.ui.chat_clear_modifiers();
         self.mouse_buttons.fill(false);
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
@@ -1075,6 +1076,7 @@ impl DoomSession {
     fn clear_gameplay_input(&mut self) {
         self.keys_down.fill(false);
         self.ui.clear_held_input();
+        self.ui.chat_clear_modifiers();
         self.mouse_buttons.fill(false);
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
@@ -1133,6 +1135,7 @@ impl DoomSession {
         for (code, down) in pending {
             if !down {
                 self.keys_down[usize::from(code)] = false;
+                self.ui.chat_key_up(code);
                 self.ui.handle_key_release(UiKey::from_doom_key(code));
                 continue;
             }
@@ -1157,6 +1160,22 @@ impl DoomSession {
                 continue;
             }
             let key = UiKey::from_doom_key(code);
+            if self.ui.screen == GameScreen::Level && !self.ui.menu_is_open() {
+                let shift = self.keys_down[usize::from(KEY_RSHIFT)];
+                let alt = self.keys_down[usize::from(KEY_RALT)];
+                let was_chat_open = self.ui.chat_open();
+                if self.ui.chat_key_down(&mut self.state, code, shift, alt) {
+                    // Chat consumed the key: do not set gameplay bindings or
+                    // let `-`/`=`/T/g/i/b/r act on the game/menu.
+                    continue;
+                }
+                if was_chat_open && !self.ui.chat_open() && code == doom_platform::input::KEY_ESCAPE
+                {
+                    continue;
+                }
+                // Escape closing chat is handled above; other non-eaten keys
+                // continue to menus/gameplay (function keys, etc.).
+            }
             let mut consumed = self.ui_would_consume_key(code);
             if self.net.is_some()
                 && self.state.level.is_some()
@@ -1706,12 +1725,13 @@ impl DoomSession {
 
         forward = forward.clamp(-self.max_plmove, self.max_plmove);
         side = side.clamp(-self.max_plmove, self.max_plmove);
+        let chat_char = self.ui.chat_dequeue_char();
         TicCmd {
             forward_move: forward as i8,
             side_move: side as i8,
             angle_turn: angle_turn as i16,
             consistancy: 0,
-            chat_char: 0,
+            chat_char,
             buttons,
         }
     }
@@ -1796,6 +1816,9 @@ impl DoomSession {
 
         if !high_res {
             // Exact classic path: draw UI straight onto the 320x200 buffer.
+            if self.ui.will_start_wipe() {
+                self.ui.prepare_wipe_rng(&mut self.state.rng);
+            }
             let _ = self.ui.draw_app(
                 &mut self.renderer.screen,
                 &self.state,
@@ -1831,11 +1854,12 @@ impl DoomSession {
 
         if wipe_started && high_res {
             let prev = prev_frame_pixels.as_deref().unwrap_or(&self.frame.pixels);
-            self.ui.start_external_wipe(
+            self.ui.start_external_wipe_with_rng(
                 self.target.width,
                 self.target.height,
                 prev,
                 &self.frame.pixels,
+                &mut self.state.rng,
             );
             self.ui.wipe.blit_to(&mut self.frame);
         } else if high_res && self.ui.wipe_active() {
@@ -2504,6 +2528,11 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         .state
         .sound
         .set_num_channels(settings.snd_channels.clamp(1, 8) as usize);
+    for i in 0..10usize {
+        if let Some(value) = config.extra_string(&format!("chatmacro{i}")) {
+            session.ui.set_chat_macro(i, value);
+        }
+    }
     if let Some(raw) = loadgame {
         let env = doom_platform::EnvContext::from_process();
         let trimmed = raw.trim();
@@ -3951,6 +3980,128 @@ mod tests {
                 .count();
             assert!(center_nonzero > 100, "intermission content missing");
         }
+    }
+
+    #[test]
+    fn melt_wipe_consumes_exact_c_m_random_across_targets() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        for target in [
+            RenderTarget::classic(),
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+            RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
+            RenderTarget::new(1920, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(2560, 1080, AspectPolicy::Widescreen),
+        ] {
+            let mut session = map_session(&wads, mode, "E1M1", target, 11);
+            session.tick_tics(2);
+            session.render_frame();
+            assert!(!session.ui.wipe_active());
+            // Force a screen transition with a pending wipe and render once.
+            session.ui.set_gamestate(GameScreen::Level);
+            assert!(session.ui.will_start_wipe());
+            let before = session.state.rng.rnd_index();
+            session.render_frame();
+            let expected = (before as u16 + 320) % 256;
+            assert_eq!(
+                session.state.rng.rnd_index(),
+                expected as u8,
+                "wipe must consume exactly 320 M_Random draws at {}x{}",
+                target.width,
+                target.height
+            );
+            assert!(
+                session.ui.wipe_active(),
+                "wipe did not start at {}x{}",
+                target.width,
+                target.height
+            );
+            // Redraws while active must not consume more RNG.
+            let mid = session.state.rng.rnd_index();
+            session.render_frame();
+            assert_eq!(session.state.rng.rnd_index(), mid);
+        }
+    }
+
+    #[test]
+    fn loopback_two_player_chat_roundtrip_and_display() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let p1 = free_udp_port();
+        let p2 = free_udp_port();
+        if p1 == p2 {
+            return;
+        }
+        let ports = [p1, p2];
+        let make_settings = |player: usize, port: u16| SessionSettings {
+            target: RenderTarget::classic(),
+            screenblocks: 11,
+            start_map: Some("E1M1".into()),
+            net: Some(net_options(player, &ports, port, 0, Some(1))),
+            ..SessionSettings::default()
+        };
+        let rx1 = spawn_net_session(wads.clone(), mode, make_settings(0, p1));
+        let rx2 = spawn_net_session(wads.clone(), mode, make_settings(1, p2));
+        let mut s1 = recv_net_session(rx1).expect("player 1 session");
+        let mut s2 = recv_net_session(rx2).expect("player 2 session");
+        for guard in 0..500 {
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            if s1.state.gametic >= 2 && s1.state.gametic == s2.state.gametic {
+                break;
+            }
+        }
+        assert_eq!(s1.state.gametic, s2.state.gametic);
+        // Player 1 opens broadcast chat, types "hi", and sends with Enter.
+        for code in [b't', b'h', b'i', 13] {
+            s1.on_platform_event(PlatformEvent::KeyDown(code));
+        }
+        s1.tick_tics(1);
+        s2.tick_tics(1);
+        assert!(!s1.ui.chat_open());
+        assert_eq!(s1.ui.chat_lastmessage().to_ascii_uppercase(), "HI");
+        let mut guard = 0usize;
+        let mut heard_tink = false;
+        while guard < 500 {
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            for command in s2.state.sound.take_commands() {
+                if let doom_engine::sound::SoundCommand::Start { sfx_id, .. } = command
+                    && sfx_id == doom_core::sounds::SFX_TINK
+                {
+                    heard_tink = true;
+                }
+            }
+            if s2
+                .ui
+                .current_message()
+                .is_some_and(|msg| msg.contains("Green: HI"))
+            {
+                break;
+            }
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            guard += 1;
+        }
+        assert!(guard < 500, "chat message did not arrive");
+        assert_eq!(s2.ui.current_message(), Some("Green: HI"));
+        assert!(
+            heard_tink,
+            "chat display did not play sfx_tink on registered WAD"
+        );
+        assert!(!s2.ui.chat_open());
     }
 
     fn free_udp_port() -> u16 {
