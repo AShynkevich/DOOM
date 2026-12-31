@@ -6,6 +6,7 @@
 //! networking live in `doom-platform`/`doom`.
 
 pub mod attack;
+pub mod c_dsg;
 pub mod chat;
 pub mod demo;
 pub mod enemy;

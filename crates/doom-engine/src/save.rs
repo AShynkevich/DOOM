@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Versioned Rust-native savegames and deterministic state trace hashing.
-//! (Legacy C `.dsg` raw-struct saves are intentionally not supported.)
+//! Legacy C `.dsg` raw-struct saves are imported through [`crate::c_dsg`].
 //!
 //! `RDOOMSV2` adds save-menu metadata (description, skill, episode, map,
 //! leveltime), a CRC32 trailer, sound state, level starts, line flags/tags
-//! and the global `valid_count`; `RDOOMSV1` saves remain loadable.
+//! and the global `valid_count`; `RDOOMSV1` saves remain loadable. New V2
+//! saves append a `FASTHIST` trailer carrying the repeated-`G_InitNew`
+//! fast/Nightmare table history (`G_InitNew`'s state-speed mutations), while
+//! legacy V2 payloads without the trailer still load with fresh defaults.
 
-use doom_core::fixed::Fixed;
-use doom_core::info::{NUMMOBJTYPES, NUMSPRITES, NUMSTATES};
+use doom_core::fixed::{FRACUNIT, Fixed};
+use doom_core::info::{NUMMOBJTYPES, NUMSPRITES, NUMSTATES, S_SARG_PAIN2, S_SARG_RUN1, STATES};
 use doom_core::map::MapThing;
 use doom_core::sounds::NUMMUSIC;
 use doom_core::wad::WadDirectory;
@@ -25,6 +28,12 @@ use crate::spec::{Button, CeilingMove, FloorMove, LightThinker, Plat, VerticalDo
 
 const MAGIC_V1: &[u8; 8] = b"RDOOMSV1";
 const MAGIC_V2: &[u8; 8] = b"RDOOMSV2";
+const V2_FAST_TRAILER: &[u8; 8] = b"FASTHIST";
+const SARG_TIC_STATES: usize = S_SARG_PAIN2 - S_SARG_RUN1 + 1;
+const MAX_SARG_TICS: i32 = 1_000_000;
+/// Inert pointer-like markers (`sector_t::specialdata` / `line_t::specialdata`)
+/// are never dereferenced by the Rust simulation; cap them at a 24-bit token.
+const MAX_SPECIAL_DATA: usize = 0x00ff_ffff;
 const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 const MAX_STRING_BYTES: usize = 4096;
@@ -171,7 +180,12 @@ impl<'a> Reader<'a> {
         }
     }
     fn opt_usize(&mut self) -> Result<Option<usize>, String> {
-        self.opt_index()
+        match self.opt_index()? {
+            Some(v) if v > MAX_SPECIAL_DATA => Err(format!(
+                "special_data value {v} exceeds limit {MAX_SPECIAL_DATA} in save"
+            )),
+            other => Ok(other),
+        }
     }
     fn count(&mut self, max: usize, what: &str) -> Result<usize, String> {
         let n = self.u32()? as usize;
@@ -779,16 +793,61 @@ impl GameState {
         for &status in &self.plat_old_status {
             w.i32(status);
         }
+        self.write_v2_fast_history(w);
+    }
+
+    fn write_v2_fast_history(&self, w: &mut Writer) {
+        w.0.extend_from_slice(V2_FAST_TRAILER);
+        let sarg = self.sarg_state_tics_slice();
+        w.u32(sarg.len() as u32);
+        for &tics in sarg {
+            w.i32(tics);
+        }
+        for speed in self.shot_speeds_array() {
+            w.fixed(speed);
+        }
+        w.u8(skill_byte(self.init_new_skill_value()));
+        w.bool(self.fast_init_pending_value());
     }
 
     /// Restore a save produced by [`GameState::save_to_bytes`] (V1 or V2)
-    /// using the same IWAD/resources.
+    /// using the same IWAD/resources. Legacy C `.dsg` saves are intentionally
+    /// rejected here; use [`GameState::load_save_with_mode`] to dispatch both
+    /// formats (or [`crate::c_dsg::import_c_dsg`] directly).
     pub fn load_save(
         wad: &WadDirectory,
         resources: Resources,
         data: &[u8],
     ) -> Result<GameState, GameError> {
         Self::load_save_inner(wad, resources, data).map_err(GameError::Invalid)
+    }
+
+    /// Load a save, dispatching `RDOOMSV1`/`RDOOMSV2` and legacy C
+    /// `.dsg` files.
+    ///
+    /// For Rust saves the extra parameters are ignored (the payload stores
+    /// its own mode, console player and gametic). For C `.dsg` files the
+    /// format has no mode/console-player/gametic fields, so `game_mode`,
+    /// `console_player` and `gametic` are supplied by the caller; see
+    /// [`crate::c_dsg::import_c_dsg`] for the complete list of state the C
+    /// format does not store.
+    pub fn load_save_with_mode(
+        wad: &WadDirectory,
+        resources: Resources,
+        data: &[u8],
+        game_mode: GameMode,
+        console_player: usize,
+        gametic: i32,
+    ) -> Result<GameState, GameError> {
+        if data.len() >= 8 && (&data[..8] == MAGIC_V1 || &data[..8] == MAGIC_V2) {
+            Self::load_save(wad, resources, data)
+        } else if crate::c_dsg::is_c_dsg(data) {
+            crate::c_dsg::import_c_dsg(wad, resources, game_mode, console_player, gametic, data)
+        } else {
+            Err(GameError::Invalid(
+                "not a RDOOMSV1/RDOOMSV2/C .dsg save".into(),
+            ))
+        }
     }
 
     #[allow(clippy::field_reassign_with_default, clippy::needless_range_loop)]
@@ -1167,6 +1226,9 @@ fn read_core_payload(
         let flags = r.u32()?;
         let health = r.i32()?;
         let movedir = r.i32()?;
+        if !(0..=8).contains(&movedir) {
+            return Err(format!("invalid mobj movedir {movedir} in save"));
+        }
         let movecount = r.i32()?;
         let target = r.opt_mobj_checked(mobj_count, "mobj target")?;
         let reactiontime = r.i32()?;
@@ -1177,6 +1239,9 @@ fn read_core_payload(
             None => None,
         };
         let lastlook = r.i32()?;
+        if !(0..=3).contains(&lastlook) {
+            return Err(format!("invalid mobj lastlook {lastlook} in save"));
+        }
         let spawnpoint = r.map_thing()?;
         let tracer = r.opt_mobj_checked(mobj_count, "mobj tracer")?;
         let removed = r.bool()?;
@@ -1737,6 +1802,56 @@ fn read_v2_extras(r: &mut Reader<'_>, state: &mut GameState) -> Result<(), Strin
     // (e.g. S_StopMusic while paused); start_level resets the logical mixer
     // channels first as S_Start would on level load.
     state.sound.mus_paused = mus_paused;
+    read_v2_fast_history(r, state)?;
+    Ok(())
+}
+
+fn read_v2_fast_history(r: &mut Reader<'_>, state: &mut GameState) -> Result<(), String> {
+    // Payloads written before the trailer was introduced end exactly here;
+    // keep the fresh GameState defaults for those saves.
+    if r.remaining() == 0 {
+        return Ok(());
+    }
+    let marker = r.take(V2_FAST_TRAILER.len())?;
+    if marker != V2_FAST_TRAILER {
+        return Err("invalid RDOOMSV2 trailer marker".into());
+    }
+    let count = r.u32()? as usize;
+    if count != SARG_TIC_STATES {
+        return Err(format!(
+            "invalid fast-history state count {count} in save (expected {SARG_TIC_STATES})"
+        ));
+    }
+    let expected_len = state.sarg_state_tics_slice().len();
+    if count != expected_len {
+        return Err("fast-history state count does not match engine".into());
+    }
+    let mut sarg = vec![0i32; count];
+    for (i, slot) in sarg.iter_mut().enumerate() {
+        let tics = r.i32()?;
+        let base = STATES[S_SARG_RUN1 + i].tics;
+        let max = MAX_SARG_TICS.min(base.max(0));
+        if !(0..=max).contains(&tics) {
+            return Err(format!(
+                "invalid fast-history state tics {tics} at index {i} in save"
+            ));
+        }
+        *slot = tics;
+    }
+    let mut shot_speeds = [0; 3];
+    for slot in &mut shot_speeds {
+        *slot = r.fixed()?;
+    }
+    if shot_speeds != [20 * FRACUNIT; 3]
+        && shot_speeds != [15 * FRACUNIT, 10 * FRACUNIT, 10 * FRACUNIT]
+    {
+        return Err(format!(
+            "invalid fast-history shot speeds {shot_speeds:?} in save"
+        ));
+    }
+    let init_new_skill = skill_from_byte(r.u8()?)?;
+    let fast_init_pending = r.bool()?;
+    state.set_fast_history(&sarg, shot_speeds, init_new_skill, fast_init_pending);
     Ok(())
 }
 
@@ -1750,8 +1865,9 @@ pub fn save_to_bytes_with_description(
 }
 
 /// Parse save-menu metadata without needing the IWAD/resources. Supports
-/// `RDOOMSV2` (description + metadata, CRC verified) and falls back to the
-/// empty description for `RDOOMSV1`.
+/// `RDOOMSV2` (description + metadata, CRC verified), `RDOOMSV1` (empty
+/// description fallback) and legacy C `.dsg` headers (24-byte description,
+/// skill/episode/map/playeringame/leveltime; see [`crate::c_dsg`]).
 pub fn load_save_meta(data: &[u8]) -> Result<SaveMeta, GameError> {
     load_save_meta_inner(data).map_err(GameError::Invalid)
 }
@@ -1765,6 +1881,9 @@ fn load_save_meta_inner(data: &[u8]) -> Result<SaveMeta, String> {
             "save length {} exceeds limit {MAX_SAVE_BYTES}",
             data.len()
         ));
+    }
+    if crate::c_dsg::is_c_dsg(data) {
+        return crate::c_dsg::c_dsg_meta(data).map_err(|err| err.to_string());
     }
     match &data[..8] {
         magic if magic == MAGIC_V2 => {
@@ -1996,6 +2115,37 @@ mod tests {
                 Err(other) => panic!("unexpected load error kind: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn v2_fast_history_trailer_roundtrips_exact_fields() {
+        let Some(wad) = load_wad() else { return };
+        let Some(mut state) = dirty_state(&wad) else {
+            return;
+        };
+        let base = state.sarg_state_tics_slice().to_vec();
+        let sarg: Vec<i32> = base
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i % 2 == 0 { t / 2 } else { t })
+            .collect();
+        let shots = [20 * FRACUNIT; 3];
+        state.set_fast_history(&sarg, shots, Skill::Nightmare, true);
+        let bytes = state
+            .save_to_bytes_with_description("fast history")
+            .unwrap();
+        let loaded = GameState::load_save(&wad, Resources::load(&wad).unwrap(), &bytes).unwrap();
+        assert_eq!(loaded.sarg_state_tics_slice(), sarg.as_slice());
+        assert_eq!(loaded.shot_speeds_array(), shots);
+        assert_eq!(loaded.init_new_skill_value(), Skill::Nightmare);
+        assert!(loaded.fast_init_pending_value());
+        assert_eq!(
+            bytes,
+            loaded
+                .save_to_bytes_with_description("fast history")
+                .unwrap(),
+            "V2 fast-history trailer changed on canonical rewrite"
+        );
     }
 
     #[test]

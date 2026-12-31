@@ -676,6 +676,40 @@ impl GameState {
             || (self.skill != Skill::Nightmare && self.init_new_skill == Skill::Nightmare)
     }
 
+    /// Persistent `G_InitNew` fast/Nightmare table history (used by the V2
+    /// save format so repeated fast loads survive save/load).
+    pub fn sarg_state_tics_slice(&self) -> &[i32] {
+        &self.sarg_state_tics
+    }
+
+    pub fn shot_speeds_array(&self) -> [Fixed; 3] {
+        self.shot_speeds
+    }
+
+    pub fn init_new_skill_value(&self) -> Skill {
+        self.init_new_skill
+    }
+
+    pub fn fast_init_pending_value(&self) -> bool {
+        self.fast_init_pending
+    }
+
+    /// Restore the fast/Nightmare table history from a save. Callers validate
+    /// the values and slice length against `sarg_state_tics_slice()`.
+    pub(crate) fn set_fast_history(
+        &mut self,
+        sarg_state_tics: &[i32],
+        shot_speeds: [Fixed; 3],
+        init_new_skill: Skill,
+        fast_init_pending: bool,
+    ) {
+        assert_eq!(sarg_state_tics.len(), SARG_TIC_STATES);
+        self.sarg_state_tics.copy_from_slice(sarg_state_tics);
+        self.shot_speeds = shot_speeds;
+        self.init_new_skill = init_new_skill;
+        self.fast_init_pending = fast_init_pending;
+    }
+
     /// Effective state tics (`states[]` with fast/nightmare overrides).
     pub fn state_tics(&self, state: StateId) -> i32 {
         if (S_SARG_RUN1..=S_SARG_PAIN2).contains(&state) {
