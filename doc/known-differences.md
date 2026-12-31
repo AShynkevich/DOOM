@@ -184,7 +184,13 @@ These are **not** missing and are covered by tests/parity checks:
   `-width`/`-height`, `-aspect`, `-fit`, `-maxfps`, `-interpolate`,
   and the `--...` headless commands do not exist in the C original. `F11`
   stays gamma and `F12` stays spy mode (C parity). Mouse capture is relative
-  and may behave differently across compositors/Wayland.
+  and may behave differently across compositors/Wayland. On macOS, active
+  gameplay temporarily applies AppKit presentation options to suppress
+  process switching/Mission Control/Spaces (`Cmd+Tab`,
+  `Ctrl+Left`/`Ctrl+Right`, `Ctrl+Up`/`Ctrl+Down`), Spotlight, App Exposé,
+  and `Cmd+H`; menu/pause,
+  `Alt+M`, or focus loss restores normal shortcuts (Force Quit/logout remain
+  available).
 - **Legacy flags are parsed as no-ops.** `-statcopy` (C raw pointer argument)
   and its value, `-cdrom` (C Windows path hack; it does not change save
   paths), `-nodraw`, `-noblit`, `-devparm`, `-debugfile`, `-shdev`, `-regdev`,

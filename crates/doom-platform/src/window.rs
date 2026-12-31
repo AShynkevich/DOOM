@@ -21,6 +21,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button, map_winit_physical_key};
 use crate::pacing::MAX_RENDER_FPS;
 use crate::presenter::Presenter;
+use crate::shortcut_guard::ShortcutGuard;
 
 /// Error returned by the native window/presenter layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +147,9 @@ pub struct AppControl {
     window: Option<Arc<Window>>,
     exit_requested: bool,
     mouse_captured: bool,
+    input_visible: bool,
     rate: RateLimitModel,
+    shortcut_guard: ShortcutGuard,
 }
 
 impl AppControl {
@@ -155,7 +158,9 @@ impl AppControl {
             window: Some(window),
             exit_requested: false,
             mouse_captured: false,
+            input_visible: true,
             rate: RateLimitModel::new(requested_max_fps, monitor_millihertz),
+            shortcut_guard: ShortcutGuard::new(),
         }
     }
 
@@ -197,6 +202,7 @@ impl AppControl {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let _ = self.refresh_monitor_rate();
+        self.sync_shortcut_guard();
     }
 
     /// Switch between windowed and borderless fullscreen.
@@ -209,6 +215,7 @@ impl AppControl {
             });
         }
         let _ = self.refresh_monitor_rate();
+        self.sync_shortcut_guard();
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -243,7 +250,7 @@ impl AppControl {
         self.mouse_captured
     }
 
-    fn apply_mouse_capture(&self) {
+    fn apply_mouse_capture(&mut self) {
         let Some(window) = &self.window else {
             return;
         };
@@ -256,13 +263,31 @@ impl AppControl {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
         }
+        self.sync_shortcut_guard();
     }
 
-    fn release_cursor(&self) {
+    fn release_cursor(&mut self) {
         if let Some(window) = &self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
         }
+        // Focus loss, occlusion, minimization, suspend, and exit must always
+        // release the OS shortcut guard so the user can switch windows.
+        self.shortcut_guard.set_active(false);
+    }
+
+    /// Update whether the window is focused, unoccluded, and unminimized;
+    /// only then may gameplay input own the OS shortcut guard.
+    fn set_input_visible(&mut self, visible: bool) {
+        self.input_visible = visible;
+        self.sync_shortcut_guard();
+    }
+
+    /// Keep OS shortcut suppression active only while gameplay owns the
+    /// focused, visible, mouse-captured window.
+    fn sync_shortcut_guard(&mut self) {
+        self.shortcut_guard
+            .set_active(self.mouse_captured && self.input_visible);
     }
 
     /// Redraw/pacing cap used by the built-in timed redraw scheduler (`0`
@@ -525,7 +550,9 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                 if let Some(active) = self.active.as_mut() {
                     lost = active.focused && !focused;
                     active.focused = focused;
-                    if focused {
+                    let visible = focused && !active.occluded && !active.minimized;
+                    active.control.set_input_visible(visible);
+                    if focused && visible {
                         active.control.apply_mouse_capture();
                     } else {
                         active.control.release_cursor();
@@ -542,10 +569,12 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                 if let Some(active) = self.active.as_mut() {
                     lost = occluded && !active.occluded;
                     active.occluded = occluded;
-                    if occluded {
-                        active.control.release_cursor();
-                    } else {
+                    let visible = active.focused && !occluded && !active.minimized;
+                    active.control.set_input_visible(visible);
+                    if visible {
                         active.control.apply_mouse_capture();
+                    } else {
+                        active.control.release_cursor();
                     }
                 }
                 if lost {
@@ -578,12 +607,22 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                     if zero_sized {
                         if !active.minimized {
                             active.minimized = true;
+                            active.control.set_input_visible(false);
                             active.control.release_cursor();
                             lost = true;
                         }
-                    } else if active.minimized {
-                        active.minimized = false;
-                        active.control.apply_mouse_capture();
+                    } else {
+                        if active.minimized {
+                            active.minimized = false;
+                        }
+                        let visible = active.focused && !active.occluded;
+                        active.control.set_input_visible(visible);
+                        if visible {
+                            active.control.apply_mouse_capture();
+                        }
+                        // Fullscreen transitions can rewrite AppKit's
+                        // presentation options; re-assert the gameplay guard.
+                        active.control.sync_shortcut_guard();
                     }
                 }
                 if lost {
@@ -685,7 +724,8 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(active) = self.active.as_ref() {
+        if let Some(active) = self.active.as_mut() {
+            active.control.set_input_visible(false);
             active.control.release_cursor();
         }
     }

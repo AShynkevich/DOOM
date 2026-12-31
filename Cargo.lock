@@ -470,6 +470,8 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "naga",
+ "objc2-app-kit",
+ "objc2-foundation 0.2.2",
  "pollster",
  "softbuffer",
  "wgpu",

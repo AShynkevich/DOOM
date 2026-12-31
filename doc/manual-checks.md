@@ -87,6 +87,7 @@ Run: `doom -nosound -iwad testdata/wads/DOOM.WAD` (title/demo loop) and
 | 3.8 | `Alt+Enter` toggles borderless fullscreen and windowed at runtime; `-fullscreen` starts fullscreen; `-windowed` forces windowed; state persists in config after clean quit | [ ] | [ ] |
 | 3.9 | `Alt+M` toggles mouse capture with on-screen message; `-nocapture` starts with capture off and gameplay still accepts movement/fire; opening menus/pause releases the cursor | [ ] | [ ] |
 | 3.10 | No vsync expectation documented: look for tearing at uncapped/high frame rates; note compositor behavior in the result | [ ] | [ ] |
+| 3.11 | macOS gameplay shortcut guard: while actively playing (mouse captured/focused, windowed or fullscreen), `Ctrl+Left`/`Ctrl+Right`, `Ctrl+Up`/`Ctrl+Down`, `Cmd+Tab`, Spotlight, and `Cmd+H` do not leave or hide the game (no Mission Control/App Exposé/Spaces switch); opening `Esc`/pause, `Alt+M`, or losing focus immediately restores them and the Dock; Force Quit remains available; other OSes unaffected | [ ] | [ ] |
 
 ## 4. Audio
 

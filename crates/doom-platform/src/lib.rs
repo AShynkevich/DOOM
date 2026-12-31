@@ -15,6 +15,7 @@ pub mod net;
 pub mod pacing;
 pub mod paths;
 pub mod presenter;
+mod shortcut_guard;
 pub mod window;
 
 pub use audio::{

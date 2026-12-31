@@ -354,6 +354,15 @@ Function keys and modern shortcuts:
 | `Alt+Enter` | Toggle windowed / borderless fullscreen |
 | `Alt+M` | Toggle relative mouse capture (also `-nocapture` at startup) |
 
+On macOS, while gameplay owns the focused, mouse-captured window (including
+fullscreen), the port temporarily applies AppKit presentation options that
+suppress `Cmd+Tab`, Mission Control/Spaces (`Ctrl+Left`/`Ctrl+Right`),
+Mission Control (`Ctrl+Up`), App Exposé (`Ctrl+Down`), Spotlight, and
+`Cmd+H`; the Dock auto-hides in windowed play.
+Opening the menu or pause, releasing mouse capture (`Alt+M`), or losing focus
+restores normal macOS shortcuts immediately. Force Quit and logout/restart
+remain available.
+
 While the automap is open: `F` toggles follow mode (when off, arrow keys pan),
 `G` toggles grid, `0` toggles big-map zoom, `M` places a mark, `C` clears
 marks, `-`/`=` zoom, and typing `IDDT` cycles line/thing reveal. In follow mode
