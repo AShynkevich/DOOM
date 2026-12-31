@@ -343,6 +343,11 @@ pub struct Renderer {
     view_pitch: i32,
     /// Screen-space vertical shear in pixels applied for `view_pitch`.
     pitch_shift: i32,
+    /// Interpolate trig tables between fine-angle entries for targets above
+    /// the 320x200 C reference. The legacy 8192-step tables are fine at 320
+    /// pixels but quantize rotation to ~1.5 screen pixels at 3840 wide, which
+    /// makes floors/walls visibly ripple while turning.
+    precise_trig: bool,
     pub projection: Fixed,
     pub pspritescale: Fixed,
     pub pspritescale_v: Fixed,
@@ -403,6 +408,12 @@ pub struct Renderer {
     planeheight: Fixed,
     basexscale: Fixed,
     baseyscale: Fixed,
+    /// High-resolution plane step numerator directions: cos(viewangle-ANG90)
+    /// and -sin(viewangle-ANG90), kept at Q16.16 and divided by projection
+    /// only after multiplying by distance to avoid catastrophic basexscale
+    /// quantization at 10x projections.
+    base_x_dir: Fixed,
+    base_y_dir: Fixed,
     render_valid_count: i32,
     sectors_seen: HashMap<usize, i32>,
     vissprites: Vec<VisSprite>,
@@ -450,8 +461,56 @@ fn abs_i32(v: i32) -> i32 {
     v.wrapping_abs()
 }
 
+const FINE_ANGLE_MASK: u32 = (1 << ANGLETOFINESHIFT) - 1;
+
+/// Sine lookup with optional linear interpolation between fine-angle table
+/// entries. With `precise == false` it is bit-identical to the original C
+/// `finesine[angle >> ANGLETOFINESHIFT]` lookup used by the 320x200 parity
+/// path.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+fn sine_bam(angle: u32, precise: bool) -> Fixed {
+    let index = ((angle >> ANGLETOFINESHIFT) as usize) & (FINEANGLES - 1);
+    let base = FINESINE[index];
+    if !precise {
+        return base;
+    }
+    let frac = i64::from(angle & FINE_ANGLE_MASK);
+    if frac == 0 {
+        return base;
+    }
+    let next = FINESINE[(index + 1) & (FINEANGLES - 1)];
+    (i64::from(base) + (((i64::from(next) - i64::from(base)) * frac) >> ANGLETOFINESHIFT)) as Fixed
+}
+
+#[inline]
+fn cosine_bam(angle: u32, precise: bool) -> Fixed {
+    sine_bam(angle.wrapping_add(ANG90), precise)
+}
+
+/// Tangent lookup with optional linear interpolation between fine-angle
+/// entries; preserves the original clamp at the last half-circle slot.
+#[inline]
+fn tangent_bam(angle: u32, precise: bool) -> Fixed {
+    let last = FINETANGENT.len() - 1;
+    let raw_index = angle >> ANGLETOFINESHIFT;
+    if raw_index >= last as u32 {
+        return FINETANGENT[last];
+    }
+    let index = raw_index as usize;
+    let base = FINETANGENT[index];
+    if !precise {
+        return base;
+    }
+    let frac = i64::from(angle & FINE_ANGLE_MASK);
+    if frac == 0 {
+        return base;
+    }
+    let next = FINETANGENT[index + 1];
+    (i64::from(base) + (((i64::from(next) - i64::from(base)) * frac) >> ANGLETOFINESHIFT)) as Fixed
+}
+
+#[cfg(test)]
+#[inline]
 fn fixed_scale_from_angle(
     visangle: u32,
     viewangle: u32,
@@ -461,10 +520,34 @@ fn fixed_scale_from_angle(
     detailshift: i32,
     render_scale: Fixed,
 ) -> Fixed {
+    fixed_scale_from_angle_precise(
+        visangle,
+        viewangle,
+        normalangle,
+        rw_distance,
+        projection,
+        detailshift,
+        render_scale,
+        false,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fixed_scale_from_angle_precise(
+    visangle: u32,
+    viewangle: u32,
+    normalangle: u32,
+    rw_distance: Fixed,
+    projection: Fixed,
+    detailshift: i32,
+    render_scale: Fixed,
+    precise_trig: bool,
+) -> Fixed {
     let anglea = ANG90.wrapping_add(visangle.wrapping_sub(viewangle));
     let angleb = ANG90.wrapping_add(visangle.wrapping_sub(normalangle));
-    let sinea = FINESINE[(anglea >> ANGLETOFINESHIFT) as usize];
-    let sineb = FINESINE[(angleb >> ANGLETOFINESHIFT) as usize];
+    let sinea = sine_bam(anglea, precise_trig);
+    let sineb = sine_bam(angleb, precise_trig);
     let num = fixed_mul(projection, sineb).wrapping_shl(detailshift as u32);
     let den = fixed_mul(rw_distance, sinea);
     // C clamps wall scale to 256..64*FRACUNIT at the 320-wide reference
@@ -921,6 +1004,7 @@ impl Renderer {
             vertical_focal: 0,
             view_pitch: 0,
             pitch_shift: 0,
+            precise_trig: false,
             projection: 0,
             pspritescale: 0,
             pspritescale_v: 0,
@@ -979,6 +1063,8 @@ impl Renderer {
             planeheight: 0,
             basexscale: 0,
             baseyscale: 0,
+            base_x_dir: 0,
+            base_y_dir: 0,
             render_valid_count: 0,
             sectors_seen: HashMap::new(),
             vissprites: Vec::new(),
@@ -1080,6 +1166,7 @@ impl Renderer {
 
         let tw = self.target_width as i32;
         let th = self.target_height as i32;
+        self.precise_trig = !(tw == SCREENWIDTH as i32 && th == SCREENHEIGHT as i32);
         // Only the two classic low-res presets use the original 320x200
         // pixel grid. Wider 1.6-ratio targets (e.g. 1280x800, 1440x900) are
         // genuine 16:10 widescreen modes with horizontal FOV extension.
@@ -1751,6 +1838,27 @@ impl Renderer {
         self.view_pitch
     }
 
+    /// Per-screen-pixel flat texture step for a plane at `distance`.
+    /// High-res targets keep the projection division after multiplying by
+    /// distance: forming a Q16.16 basexscale first leaves only ~5 effective
+    /// bits at 3840-wide projection, making the whole floor jump every couple
+    /// of degrees while turning. Classic 320x200 keeps the exact C rounding.
+    fn plane_steps(&self, distance: Fixed) -> (Fixed, Fixed) {
+        if self.precise_trig {
+            let projection = i64::from(self.projection.max(1));
+            let step = |dir: Fixed| -> Fixed {
+                let num = i64::from(distance) * i64::from(dir);
+                (num / projection).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as Fixed
+            };
+            (step(self.base_x_dir), step(self.base_y_dir))
+        } else {
+            (
+                fixed_mul(distance, self.basexscale),
+                fixed_mul(distance, self.baseyscale),
+            )
+        }
+    }
+
     fn recompute_pitch_shift(&mut self) {
         let slope = pitch_to_slope(self.view_pitch);
         let shift = if slope == 0 {
@@ -1777,16 +1885,26 @@ impl Renderer {
             self.viewy = pose.y;
             self.viewangle = pose.angle;
             self.viewz = pose.z;
-            self.viewsin = fine_sine((self.viewangle >> ANGLETOFINESHIFT) as usize);
-            self.viewcos = fine_cosine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+            if self.precise_trig {
+                self.viewsin = sine_bam(self.viewangle, true);
+                self.viewcos = cosine_bam(self.viewangle, true);
+            } else {
+                self.viewsin = fine_sine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+                self.viewcos = fine_cosine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+            }
         } else if let Some(mo_id) = player.mo {
             let mo = &state.mobjs[mo_id.index()];
             self.viewx = mo.x;
             self.viewy = mo.y;
             self.viewangle = mo.angle;
             self.viewz = player.view_z;
-            self.viewsin = fine_sine((self.viewangle >> ANGLETOFINESHIFT) as usize);
-            self.viewcos = fine_cosine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+            if self.precise_trig {
+                self.viewsin = sine_bam(self.viewangle, true);
+                self.viewcos = cosine_bam(self.viewangle, true);
+            } else {
+                self.viewsin = fine_sine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+                self.viewcos = fine_cosine((self.viewangle >> ANGLETOFINESHIFT) as usize);
+            }
         } else {
             self.viewx = 0;
             self.viewy = 0;
@@ -1821,9 +1939,19 @@ impl Renderer {
         self.floorplane = None;
         self.ceilingplane = None;
         self.cachedheight.fill(0);
-        let angle = (self.viewangle.wrapping_sub(ANG90) >> ANGLETOFINESHIFT) as usize;
-        self.basexscale = fixed_div(fine_cosine(angle), self.projection.max(1));
-        self.baseyscale = -fixed_div(fine_sine(angle), self.projection.max(1));
+        let angle_bam = self.viewangle.wrapping_sub(ANG90);
+        if self.precise_trig {
+            self.base_x_dir = cosine_bam(angle_bam, true);
+            self.base_y_dir = -sine_bam(angle_bam, true);
+        } else {
+            let angle = (angle_bam >> ANGLETOFINESHIFT) as usize;
+            let cosine = fine_cosine(angle);
+            let sine = fine_sine(angle);
+            self.base_x_dir = cosine;
+            self.base_y_dir = -sine;
+            self.basexscale = fixed_div(cosine, self.projection.max(1));
+            self.baseyscale = -fixed_div(sine, self.projection.max(1));
+        }
     }
 
     fn clear_sprites(&mut self) {
@@ -2344,7 +2472,7 @@ impl Renderer {
         let x2 = stop;
         self.rw_x = x1;
         self.rw_stopx = x2 + 1;
-        let rw_scale = fixed_scale_from_angle(
+        let rw_scale = fixed_scale_from_angle_precise(
             self.viewangle
                 .wrapping_add(self.xtoviewangle[start as usize]),
             self.viewangle,
@@ -2353,6 +2481,7 @@ impl Renderer {
             self.projection,
             self.detailshift,
             self.scale_x,
+            self.precise_trig,
         );
         self.rw_scale = rw_scale;
         let mut ds = DrawSeg {
@@ -2370,7 +2499,7 @@ impl Renderer {
             masked_texture_col: None,
         };
         if stop > start {
-            ds.scale2 = fixed_scale_from_angle(
+            ds.scale2 = fixed_scale_from_angle_precise(
                 self.viewangle
                     .wrapping_add(self.xtoviewangle[stop as usize]),
                 self.viewangle,
@@ -2379,6 +2508,7 @@ impl Renderer {
                 self.projection,
                 self.detailshift,
                 self.scale_x,
+                self.precise_trig,
             );
             ds.scalestep = (ds.scale2 - rw_scale) / (stop - start);
             self.rw_scalestep = ds.scalestep;
@@ -2651,11 +2781,10 @@ impl Renderer {
             let mut iscale = 0i32;
             let mut cmap_idx = 0usize;
             if self.segtextured {
-                let angle = (self
+                let angle = self
                     .rw_centerangle
-                    .wrapping_add(self.xtoviewangle[x as usize])
-                    >> ANGLETOFINESHIFT) as usize;
-                let tangent = FINETANGENT[angle.min(FINETANGENT.len() - 1)];
+                    .wrapping_add(self.xtoviewangle[x as usize]);
+                let tangent = tangent_bam(angle, self.precise_trig);
                 let tc = self
                     .rw_offset
                     .wrapping_sub(fixed_mul(tangent, self.rw_distance))
@@ -2984,8 +3113,7 @@ impl Renderer {
             let distance = fixed_mul(self.planeheight, yslope);
             self.cachedheight[yu] = self.planeheight;
             self.cacheddistance[yu] = distance;
-            let xs = fixed_mul(distance, self.basexscale);
-            let ys = fixed_mul(distance, self.baseyscale);
+            let (xs, ys) = self.plane_steps(distance);
             self.cachedxstep[yu] = xs;
             self.cachedystep[yu] = ys;
             (distance, xs, ys)
@@ -2997,15 +3125,18 @@ impl Renderer {
             )
         };
         let length = fixed_mul(distance, self.distscale[x1 as usize]);
-        let angle = ((self.viewangle.wrapping_add(self.xtoviewangle[x1 as usize]))
-            >> ANGLETOFINESHIFT) as usize;
-        let xfrac = self
-            .viewx
-            .wrapping_add(fixed_mul(fine_cosine(angle), length));
+        let angle_bam = self.viewangle.wrapping_add(self.xtoviewangle[x1 as usize]);
+        let (cos, sin) = if self.precise_trig {
+            (cosine_bam(angle_bam, true), sine_bam(angle_bam, true))
+        } else {
+            let angle = (angle_bam >> ANGLETOFINESHIFT) as usize;
+            (fine_cosine(angle), fine_sine(angle))
+        };
+        let xfrac = self.viewx.wrapping_add(fixed_mul(cos, length));
         let yfrac = self
             .viewy
             .wrapping_neg()
-            .wrapping_sub(fixed_mul(fine_sine(angle), length));
+            .wrapping_sub(fixed_mul(sin, length));
         let cmap_idx = if let Some(fc) = self.fixedcolormap {
             fc
         } else {
@@ -3213,6 +3344,22 @@ impl Renderer {
         clip_top: &ClipValues,
         clip_bottom: &ClipValues,
     ) {
+        let centery = self.centery;
+        let centeryfrac = self.centeryfrac;
+        self.draw_vis_sprite_at(vis, clip_top, clip_bottom, centery, centeryfrac);
+    }
+
+    /// Draw a sprite using an explicit vertical view center. World sprites use
+    /// the pitched center; first-person weapon sprites pass the unpitched base
+    /// center so mouselook pitches the world without lifting/dropping the gun.
+    fn draw_vis_sprite_at(
+        &mut self,
+        vis: &VisSprite,
+        clip_top: &ClipValues,
+        clip_bottom: &ClipValues,
+        centery: i32,
+        centeryfrac: Fixed,
+    ) {
         let lump = vis.patch;
         if lump >= self.sprite_patches.len() {
             return;
@@ -3222,9 +3369,7 @@ impl Renderer {
             return;
         };
         let spryscale = vis.vscale;
-        let sprtopscreen = self
-            .centeryfrac
-            .wrapping_sub(fixed_mul(vis.texturemid, spryscale));
+        let sprtopscreen = centeryfrac.wrapping_sub(fixed_mul(vis.texturemid, spryscale));
         let iscale = vis.viscale;
         let mut frac = vis.startfrac;
         let translation_idx = ((vis.mobjflags & MF_TRANSLATION) >> MF_TRANSSHIFT) as usize;
@@ -3250,7 +3395,7 @@ impl Renderer {
                     &mut self.screen,
                     self.viewwindowx,
                     self.viewwindowy,
-                    self.centery,
+                    centery,
                     self.viewheight,
                     self.viewwidth,
                     x,
@@ -3562,7 +3707,11 @@ impl Renderer {
             }
             let clip_top = ClipValues::Data(cliptop.clone());
             let clip_bottom = ClipValues::Data(clipbot.clone());
-            self.draw_vis_sprite(&vis, &clip_top, &clip_bottom);
+            // Player weapon sprites are screen-space overlays: keep them
+            // anchored to the unpitched center when mouselook shifts the world.
+            let centery = self.base_centery;
+            let centeryfrac = self.base_centeryfrac;
+            self.draw_vis_sprite_at(&vis, &clip_top, &clip_bottom, centery, centeryfrac);
             let _ = (&mut cliptop, &mut clipbot);
         }
     }
@@ -3804,6 +3953,80 @@ mod tests {
         assert_eq!(renderer.visplanes.len(), MAXVISPLANES);
         // Clear (non-overlapping) region still reuses the plane when full.
         assert_eq!(renderer.check_plane(0, 200, 210), Some(0));
+    }
+
+    #[test]
+    fn precise_trig_interpolates_subfine_angles() {
+        for angle in [
+            0u32,
+            ANG45,
+            ANG90,
+            ((0x1ABCusize) << ANGLETOFINESHIFT) as u32,
+        ] {
+            assert_eq!(
+                sine_bam(angle, true),
+                FINESINE[(angle >> ANGLETOFINESHIFT) as usize & (FINEANGLES - 1)]
+            );
+            assert_eq!(
+                cosine_bam(angle, true),
+                FINESINE
+                    [((angle.wrapping_add(ANG90) >> ANGLETOFINESHIFT) as usize) & (FINEANGLES - 1)]
+            );
+        }
+        let arbitrary = 0x8765_4321u32;
+        let index = ((arbitrary >> ANGLETOFINESHIFT) as usize) & (FINEANGLES - 1);
+        let a = FINESINE[index];
+        let b = FINESINE[(index + 1) & (FINEANGLES - 1)];
+        let value = sine_bam(arbitrary, true);
+        assert!(value >= a.min(b) && value <= a.max(b));
+        assert_ne!(value, sine_bam(arbitrary, false));
+        let mid = ANG45.wrapping_add(1 << 18);
+        assert_ne!(sine_bam(mid, true), sine_bam(mid, false));
+        let tangent_mid = (1024usize << ANGLETOFINESHIFT) as u32 + (1 << 18);
+        assert_ne!(
+            tangent_bam(tangent_mid, true),
+            tangent_bam(tangent_mid, false)
+        );
+    }
+
+    #[test]
+    fn high_res_floor_rotation_uses_subfine_trig_while_classic_stays_exact() {
+        let resources = minimal_resources();
+        let view = ViewSettings {
+            screenblocks: 11,
+            detail: 0,
+        };
+        let mut classic = Renderer::new_with_target(&resources, view, RenderTarget::classic());
+        let mut high = Renderer::new_with_target(
+            &resources,
+            view,
+            RenderTarget::new(3840, 2400, AspectPolicy::Widescreen),
+        );
+        assert!(!classic.precise_trig);
+        assert!(high.precise_trig);
+        let base = ANG45;
+        let delta = 1 << 18; // half of one legacy fine-angle step
+        let distance = 100 * FRACUNIT;
+        classic.viewangle = base;
+        classic.clear_planes();
+        let classic0 = classic.plane_steps(distance);
+        classic.viewangle = base.wrapping_add(delta);
+        classic.clear_planes();
+        let classic1 = classic.plane_steps(distance);
+        assert_eq!(
+            classic0, classic1,
+            "classic 320x200 floor mapping must keep C fine-angle quantization"
+        );
+        high.viewangle = base;
+        high.clear_planes();
+        let high0 = high.plane_steps(distance);
+        high.viewangle = base.wrapping_add(delta);
+        high.clear_planes();
+        let high1 = high.plane_steps(distance);
+        assert_ne!(
+            high0, high1,
+            "high-res floor steps must interpolate below the 8192-step table"
+        );
     }
 
     #[test]

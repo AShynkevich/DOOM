@@ -155,9 +155,11 @@ These are **not** missing and are covered by tests/parity checks:
   merges the current monitor's physical resolution (`MonitorHandle::size`)
   into the resolution cycle for exact native fullscreen output, the initial
   window is clamped proportionally to 90% of the monitor's logical bounds,
-  and the added Options/Video/Controls labels are composed at runtime from
-  original `M_*` menu patches (caps + small caps, 1 px outline, `STTNUM`
-  digits) with the status bar hidden behind those extended pages.
+  the added `VIDEO`/`CONTROLS` rows on the first-tier Options page are
+  composed at runtime from original `M_*` menu patches (caps + small caps,
+  1 px outline, `STTNUM` digits) with the status bar hidden behind that
+  extended page; second-tier Video/Controls/Remap/Sound pages and their
+  hints use the original red STCFN font and stay above the status bar.
 - **`-2`/`-3`/`-4` semantics differ.** C used these to size the X11 window
   while rendering internally at 320×200; the port maps them to true internal
   render resolutions 640×400 / 960×600 / 1280×800. 320×200 remains the
@@ -176,6 +178,11 @@ These are **not** missing and are covered by tests/parity checks:
   generated while a key is held. Continuous gameplay actions use held key
   state, but text entry (save descriptions, chat) and menu key-repeat do not
   auto-repeat.
+- **Modern control presets/remapping are additions.** Options → Controls
+  offers an optional `WASD` layout and an in-game keyboard remapping editor
+  (`REMAP CONTROLS`) that reuses the original `key_*` config fields; the
+  default remains the exact C arrow-key layout. Menu/HUD keys (`Esc`, `Enter`,
+  `Tab`, `Backspace`, `-`/`=`, `Pause`, `F1`–`F12`) cannot be rebound.
 - **No joystick/gamepad support.** Legacy `joyb_*`/`use_joystick` keys in an
   existing `.doomrc` are preserved as unknown config entries but have no
   effect.

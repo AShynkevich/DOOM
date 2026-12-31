@@ -167,13 +167,22 @@ Volumes) remain in place, and the port adds:
   Aspect (Widescreen / Classic 4:3 pillarbox), Fit (Fit / Integer / Stretch),
   Fullscreen, Max FPS (30–240 or Uncapped), Interpolation, Gamma, Renderer
   (Software / GPU), and Filter (Nearest / Sharp / CRT / Scanlines / Green /
-  Amber). Change values with `Left`/`Right` (or `Enter`). The added
-  Options/Video/Controls pages reuse the original Doom `M_*` menu lettering
-  (13 px capitals + 10 px small capitals with STTNUM digits) and hide the
-  status bar behind their extended rows so the text stays readable on all
-  displays.
+  Amber). Change values with `Left`/`Right` (or `Enter`). The two added
+  rows on the first-tier Options page (`VIDEO`, `CONTROLS`) reuse the
+  original Doom `M_*` menu lettering (13 px capitals + 10 px small capitals
+  with STTNUM digits); the second-tier Video/Controls/Remap/Sound pages and
+  their hints use the original red STCFN font, keeping all rows above the
+  normal status-bar backdrop.
 - **CONTROLS** — Mouse Sensitivity, Mouse Capture (same toggle as `Alt+M`),
-  Mouselook (off by default), Invert Y, and Look Sensitivity.
+  Mouselook (off by default; toggle with `Enter` or `Left`/`Right`), Invert Y,
+  Look Sensitivity, Control Layout (Arrows / WASD / Custom), and Remap
+  Controls. The WASD preset maps `W`/`S` to forward/backward, `A`/`D` to
+  strafe left/right, and keeps the arrow keys turning; selecting it is
+  persisted through the normal `key_*` config entries. Remap Controls opens
+  the 10 gameplay actions (move, turn, strafe, fire, use, strafe modifier,
+  run); select an action, press the new key (conflicts swap bindings), or
+  `Esc` to cancel. Menu/HUD keys (`Esc`, `Enter`, `Tab`, `Backspace`,
+  `-`/`=`, `Pause`, `F1`–`F12`) are reserved and cannot be bound.
 - **SOUND** (`F4` or Options → Sound) — SFX Volume, Music Volume, and Sound
   Channels (1–8 logical channels).
 

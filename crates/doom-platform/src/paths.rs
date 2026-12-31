@@ -648,6 +648,28 @@ impl InputBindings {
             use_mouse: true,
         }
     }
+
+    /// Modern WASD movement layout: W/S move forward/back, A/D strafe
+    /// left/right, arrows still turn; fire/use/run/strafe-modifier retain the
+    /// C defaults, as do the mouse bindings.
+    pub const fn wasd() -> Self {
+        Self {
+            key_right: KEY_RIGHTARROW,
+            key_left: KEY_LEFTARROW,
+            key_up: b'w',
+            key_down: b's',
+            key_strafeleft: b'a',
+            key_straferight: b'd',
+            key_fire: KEY_RCTRL,
+            key_use: b' ',
+            key_strafe: KEY_RALT,
+            key_speed: KEY_RSHIFT,
+            mouseb_fire: 0,
+            mouseb_strafe: 1,
+            mouseb_forward: 2,
+            use_mouse: true,
+        }
+    }
 }
 
 /// `.doomrc`-compatible key/value configuration.
@@ -1368,6 +1390,16 @@ mod tests {
         assert_eq!(defaults.usegamma, 0);
         assert_eq!(defaults.snd_channels, 3);
         assert_eq!(defaults.bindings(), InputBindings::c_default());
+        let wasd = InputBindings::wasd();
+        assert_eq!(wasd.key_up, b'w');
+        assert_eq!(wasd.key_down, b's');
+        assert_eq!(wasd.key_strafeleft, b'a');
+        assert_eq!(wasd.key_straferight, b'd');
+        assert_eq!(wasd.key_left, KEY_LEFTARROW);
+        assert_eq!(wasd.key_right, KEY_RIGHTARROW);
+        assert_eq!(wasd.key_fire, KEY_RCTRL);
+        assert_eq!(wasd.key_use, b' ');
+        assert_eq!(wasd.key_speed, KEY_RSHIFT);
 
         let mut changed = Config::default();
         let bindings = InputBindings {

@@ -7,6 +7,7 @@ members = [
     "crates/doom-platform",
     "tools/package",
 ]
+exclude = ["vendor/block"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,3 +27,9 @@ all = "warn"
 # still enabled).
 [profile.dev]
 opt-level = 2
+
+# Vendored patch for block 0.1.6 (pulled in by wgpu's Metal backend):
+# replace its uninhabited extern static type, a future Rust hard error
+# (rust-lang/rust#74840). No API or ABI change; drop once upstream fixes it.
+[patch.crates-io]
+block = { path = "vendor/block" }

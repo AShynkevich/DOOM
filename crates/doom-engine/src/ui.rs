@@ -111,6 +111,7 @@ pub enum MenuState {
     Sound,
     Video,
     Controls,
+    KeyBindings,
     ReadThis,
     ReadThis2,
     Load,
@@ -183,6 +184,8 @@ pub enum UiAction {
     SetMouselook(bool),
     SetMouselookInvert(bool),
     SetMouselookSensitivity(i32),
+    /// Complete keyboard binding table after a rebind or layout preset.
+    SetKeyBindings([u8; KEY_BINDING_COUNT]),
     SetDisplayPlayer(usize),
     /// Automap IDDT cheat level changed (0 = normal, 1 = all lines,
     /// 2 = all lines + things).
@@ -266,6 +269,36 @@ impl UiKey {
             0xd8 => UiKey::F12,
             c => UiKey::Char(c),
         }
+    }
+
+    /// Inverse of [`UiKey::from_doom_key`] for key-binding capture.
+    pub fn to_doom_key(self) -> Option<u8> {
+        let code = match self {
+            UiKey::Up => 0xad,
+            UiKey::Down => 0xaf,
+            UiKey::Left => 0xac,
+            UiKey::Right => 0xae,
+            UiKey::Escape => 0x1b,
+            UiKey::Enter => 13,
+            UiKey::Backspace => 127,
+            UiKey::Tab => 9,
+            UiKey::Minus => 0x2d,
+            UiKey::Equals => 0x3d,
+            UiKey::F1 => 0xbb,
+            UiKey::F2 => 0xbc,
+            UiKey::F3 => 0xbd,
+            UiKey::F4 => 0xbe,
+            UiKey::F5 => 0xbf,
+            UiKey::F6 => 0xc0,
+            UiKey::F7 => 0xc1,
+            UiKey::F8 => 0xc2,
+            UiKey::F9 => 0xc3,
+            UiKey::F10 => 0xc4,
+            UiKey::F11 => 0xd7,
+            UiKey::F12 => 0xd8,
+            UiKey::Char(c) => c,
+        };
+        Some(code)
     }
 }
 
@@ -821,6 +854,7 @@ impl MenuFont {
         primary.get(&key).or_else(|| fallback.get(&key))
     }
 
+    #[cfg(test)]
     fn text_width(&self, text: &str) -> i32 {
         let mut width = 0;
         let mut word_start = true;
@@ -4253,7 +4287,7 @@ const VIDEO_ITEMS: [MenuItem; 9] = [
     },
 ];
 
-const CONTROLS_ITEMS: [MenuItem; 5] = [
+const CONTROLS_ITEMS: [MenuItem; 7] = [
     MenuItem {
         status: 2,
         name: "",
@@ -4279,7 +4313,182 @@ const CONTROLS_ITEMS: [MenuItem; 5] = [
         name: "",
         alpha: b's',
     },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'y',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'r',
+    },
 ];
+
+/// Second-tier port menus use the original red STCFN font, laid out on the
+/// standard 12 px Doom text line grid.
+const CUSTOM_ROW_Y: i32 = 26;
+const CUSTOM_ROW_STEP: i32 = UI_LINE_HEIGHT;
+
+const KEY_BINDING_ITEMS: [MenuItem; KEY_BINDING_COUNT] = [MenuItem {
+    status: 2,
+    name: "",
+    alpha: 0,
+}; KEY_BINDING_COUNT];
+
+/// Count of keyboard actions exposed in the Controls → Remap Controls menu.
+pub const KEY_BINDING_COUNT: usize = 10;
+
+/// Keyboard actions editable from the in-game Controls menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBindingAction {
+    MoveForward,
+    MoveBackward,
+    TurnLeft,
+    TurnRight,
+    StrafeLeft,
+    StrafeRight,
+    Fire,
+    Use,
+    StrafeModifier,
+    Run,
+}
+
+impl KeyBindingAction {
+    pub const ALL: [Self; KEY_BINDING_COUNT] = [
+        Self::MoveForward,
+        Self::MoveBackward,
+        Self::TurnLeft,
+        Self::TurnRight,
+        Self::StrafeLeft,
+        Self::StrafeRight,
+        Self::Fire,
+        Self::Use,
+        Self::StrafeModifier,
+        Self::Run,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MoveForward => "MOVE FORWARD",
+            Self::MoveBackward => "MOVE REAR",
+            Self::TurnLeft => "TURN LEFT",
+            Self::TurnRight => "TURN RIGHT",
+            Self::StrafeLeft => "STRAFE LEFT",
+            Self::StrafeRight => "STRAFE RIGHT",
+            Self::Fire => "FIRE",
+            Self::Use => "USE",
+            Self::StrafeModifier => "STRAFE MOD",
+            Self::Run => "RUN",
+        }
+    }
+}
+
+/// Exact C `m_misc.c` keyboard defaults in [`KeyBindingAction::ALL`] order.
+pub const C_DEFAULT_KEY_BINDINGS: [u8; KEY_BINDING_COUNT] = [
+    0xad, // UP arrow -> move forward
+    0xaf, // DOWN arrow -> move backward
+    0xac, // LEFT arrow -> turn left
+    0xae, // RIGHT arrow -> turn right
+    b',', // strafe left
+    b'.', // strafe right
+    0x9d, // right Ctrl -> fire
+    b' ', // space -> use
+    0xb8, // right Alt -> strafe modifier
+    0xb6, // right Shift -> run
+];
+
+/// Modern WASD layout: arrows still turn, W/S move, A/D strafe.
+pub const WASD_KEY_BINDINGS: [u8; KEY_BINDING_COUNT] = [
+    b'w', // move forward
+    b's', // move backward
+    0xac, // LEFT arrow -> turn left
+    0xae, // RIGHT arrow -> turn right
+    b'a', // strafe left
+    b'd', // strafe right
+    0x9d, // right Ctrl -> fire
+    b' ', // space -> use
+    0xb8, // right Alt -> strafe modifier
+    0xb6, // right Shift -> run
+];
+
+/// Keyboard layout presets shown in Controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLayout {
+    Arrows,
+    Wasd,
+    Custom,
+}
+
+impl KeyLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Arrows => "ARROWS",
+            Self::Wasd => "WASD",
+            Self::Custom => "CUSTOM",
+        }
+    }
+
+    pub const fn bindings(self) -> Option<[u8; KEY_BINDING_COUNT]> {
+        match self {
+            Self::Arrows => Some(C_DEFAULT_KEY_BINDINGS),
+            Self::Wasd => Some(WASD_KEY_BINDINGS),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// Keys reserved by menus/HUD cannot be captured as gameplay bindings.
+pub fn key_binding_allowed(code: u8) -> bool {
+    !matches!(
+        code,
+        0x1b | 13 | 127 | 9 | 0x2d | 0x3d | 0xff | 0xbb..=0xc4 | 0xd7 | 0xd8
+    )
+}
+
+/// Human-readable menu label for a Doom key code.
+pub fn key_name(code: u8) -> String {
+    match code {
+        0xae => "RIGHT".to_string(),
+        0xac => "LEFT".to_string(),
+        0xad => "UP".to_string(),
+        0xaf => "DOWN".to_string(),
+        0x1b => "ESC".to_string(),
+        13 => "ENTER".to_string(),
+        9 => "TAB".to_string(),
+        127 => "DEL".to_string(),
+        0xff => "PAUSE".to_string(),
+        0x2d => "MINUS".to_string(),
+        0x3d => "EQUALS".to_string(),
+        0x20 => "SPACE".to_string(),
+        0xb6 => "SHIFT".to_string(),
+        0x9d => "CTRL".to_string(),
+        0xb8 => "ALT".to_string(),
+        0xbb..=0xc4 => format!("F{}", code - 0xba),
+        0xd7 => "F11".to_string(),
+        0xd8 => "F12".to_string(),
+        b',' => "COMMA".to_string(),
+        b'.' => "PERIOD".to_string(),
+        b'/' => "SLASH".to_string(),
+        b'\\' => "REVERSE".to_string(),
+        b';' => "SEMICOLON".to_string(),
+        b'\'' => "APOSTROPHE".to_string(),
+        b'[' => "OPEN".to_string(),
+        b']' => "CLOSE".to_string(),
+        b'`' => "GRAVE".to_string(),
+        c if c.is_ascii_alphabetic() => (c.to_ascii_uppercase() as char).to_string(),
+        c if c.is_ascii_digit() => (c as char).to_string(),
+        other => format!("0X{other:02X}"),
+    }
+}
 
 /// Display names for the M8 presentation filters (`FilterMode::index` order).
 pub const FILTER_NAMES: [&str; 6] = ["NEAREST", "SHARP", "CRT", "SCANLINES", "GREEN", "AMBER"];
@@ -4382,10 +4591,11 @@ fn menu_index(menu: MenuState) -> usize {
         MenuState::Sound => 5,
         MenuState::Video => 6,
         MenuState::Controls => 7,
-        MenuState::ReadThis => 8,
-        MenuState::ReadThis2 => 9,
-        MenuState::Load => 10,
-        MenuState::Save => 11,
+        MenuState::KeyBindings => 8,
+        MenuState::ReadThis => 9,
+        MenuState::ReadThis2 => 10,
+        MenuState::Load => 11,
+        MenuState::Save => 12,
     }
 }
 
@@ -4424,6 +4634,9 @@ pub struct UiState {
     pub mouselook: bool,
     pub mouselook_invert: bool,
     pub mouselook_sensitivity: i32,
+    /// Keyboard gameplay bindings in [`KeyBindingAction::ALL`] order.
+    pub key_bindings: [u8; KEY_BINDING_COUNT],
+    key_capture: Option<KeyBindingAction>,
     pub automap_active: bool,
     pub automap_view: AutomapView,
     automap_mapped: Vec<bool>,
@@ -4473,7 +4686,7 @@ pub struct UiState {
     dialog: Option<UiDialog>,
     pending_action: UiAction,
     pending_sounds: Vec<SfxId>,
-    last_on: [usize; 12],
+    last_on: [usize; 13],
     save_string_enter: bool,
     save_slot: usize,
     save_edit_buffer: String,
@@ -4504,7 +4717,7 @@ impl Default for UiState {
 
 impl UiState {
     pub fn new() -> Self {
-        let mut last_on = [0usize; 12];
+        let mut last_on = [0usize; 13];
         last_on[menu_index(MenuState::Skill)] = 2; // hurt me plenty
         Self {
             screen: GameScreen::Title,
@@ -4533,6 +4746,8 @@ impl UiState {
             mouselook: false,
             mouselook_invert: false,
             mouselook_sensitivity: 5,
+            key_bindings: C_DEFAULT_KEY_BINDINGS,
+            key_capture: None,
             automap_active: false,
             automap_view: AutomapView::default(),
             automap_mapped: Vec::new(),
@@ -4984,7 +5199,95 @@ impl UiState {
                 if self.mouselook_invert { "ON" } else { "OFF" }.to_string(),
             ),
             ("LOOK SENSITIVITY", self.mouselook_sensitivity.to_string()),
+            ("CONTROL LAYOUT", self.key_layout().label().to_string()),
+            ("REMAP CONTROLS", "ENTER".to_string()),
         ]
+    }
+
+    /// Current keyboard preset derived from the binding table.
+    pub fn key_layout(&self) -> KeyLayout {
+        if self.key_bindings == C_DEFAULT_KEY_BINDINGS {
+            KeyLayout::Arrows
+        } else if self.key_bindings == WASD_KEY_BINDINGS {
+            KeyLayout::Wasd
+        } else {
+            KeyLayout::Custom
+        }
+    }
+
+    pub fn set_key_bindings(&mut self, keys: [u8; KEY_BINDING_COUNT]) {
+        self.key_bindings = keys;
+    }
+
+    pub fn key_capture_action(&self) -> Option<KeyBindingAction> {
+        self.key_capture
+    }
+
+    pub fn key_binding_rows(&self) -> Vec<(&'static str, String)> {
+        KeyBindingAction::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, action)| {
+                let value = if self.key_capture == Some(*action) {
+                    "PRESS INPUT".to_string()
+                } else {
+                    key_name(self.key_bindings[i])
+                };
+                (action.label(), value)
+            })
+            .collect()
+    }
+
+    fn bind_key(&mut self, action: KeyBindingAction, key: u8) -> bool {
+        let index = action.index();
+        if self.key_bindings[index] == key {
+            return false;
+        }
+        let old = self.key_bindings[index];
+        for (i, slot) in self.key_bindings.iter_mut().enumerate() {
+            if i != index && *slot == key {
+                *slot = old;
+            }
+        }
+        self.key_bindings[index] = key;
+        true
+    }
+
+    fn set_key_layout(&mut self, layout: KeyLayout) -> UiAction {
+        let Some(keys) = layout.bindings() else {
+            return UiAction::None;
+        };
+        if self.key_bindings == keys {
+            return UiAction::None;
+        }
+        self.key_bindings = keys;
+        UiAction::SetKeyBindings(keys)
+    }
+
+    fn handle_key_capture(&mut self, key: UiKey) -> UiAction {
+        let Some(action) = self.key_capture else {
+            return UiAction::None;
+        };
+        if matches!(key, UiKey::Escape | UiKey::Backspace) {
+            self.key_capture = None;
+            self.queue_sound(SFX_SWTCHX);
+            return UiAction::None;
+        }
+        let Some(code) = key.to_doom_key() else {
+            return UiAction::None;
+        };
+        if !key_binding_allowed(code) {
+            self.queue_sound(SFX_OOF);
+            return UiAction::None;
+        }
+        let changed = self.bind_key(action, code);
+        self.key_capture = None;
+        if changed {
+            self.queue_sound(SFX_PISTOL);
+            UiAction::SetKeyBindings(self.key_bindings)
+        } else {
+            UiAction::None
+        }
     }
 
     pub fn show_message(&mut self, text: &str) {
@@ -5233,6 +5536,7 @@ impl UiState {
             MenuState::Sound => &SOUND_ITEMS,
             MenuState::Video => &VIDEO_ITEMS,
             MenuState::Controls => &CONTROLS_ITEMS,
+            MenuState::KeyBindings => &KEY_BINDING_ITEMS,
             MenuState::ReadThis | MenuState::ReadThis2 => &READ_ITEMS,
             MenuState::Load | MenuState::Save => &LOAD_SAVE_ITEMS,
             MenuState::None | MenuState::Message => &[],
@@ -5251,7 +5555,7 @@ impl UiState {
             MenuState::Episode | MenuState::Skill => (48, 63),
             MenuState::Options => (60, 37),
             MenuState::Sound => (80, 64),
-            MenuState::Video | MenuState::Controls => (32, 30),
+            MenuState::Video | MenuState::Controls | MenuState::KeyBindings => (32, CUSTOM_ROW_Y),
             MenuState::ReadThis => (280, 185),
             MenuState::ReadThis2 => (330, 175),
             MenuState::Load | MenuState::Save => (80, 54),
@@ -5261,6 +5565,9 @@ impl UiState {
 
     fn setup_menu(&mut self, menu: MenuState) {
         self.menu = menu;
+        if menu != MenuState::KeyBindings {
+            self.key_capture = None;
+        }
         if menu == MenuState::Message {
             return;
         }
@@ -5542,6 +5849,7 @@ impl UiState {
         self.menu = MenuState::None;
         self.dialog = None;
         self.save_string_enter = false;
+        self.key_capture = None;
     }
 
     fn open_dialog(&mut self, text: &str, action: DialogAction, needs_input: bool) {
@@ -5711,6 +6019,11 @@ impl UiState {
                     self.mouselook_sensitivity = (self.mouselook_sensitivity + delta).clamp(0, 9);
                     UiAction::SetMouselookSensitivity(self.mouselook_sensitivity)
                 }
+                5 => self.set_key_layout(if choice == 0 {
+                    KeyLayout::Arrows
+                } else {
+                    KeyLayout::Wasd
+                }),
                 _ => UiAction::None,
             },
             _ => UiAction::None,
@@ -5957,9 +6270,19 @@ impl UiState {
                 _ => UiAction::None,
             },
             MenuState::Controls => match item {
-                0 | 1 => self.adjust_item(1),
+                0..=5 => self.adjust_item(1),
+                6 => {
+                    self.setup_menu(MenuState::KeyBindings);
+                    UiAction::None
+                }
                 _ => UiAction::None,
             },
+            MenuState::KeyBindings => {
+                if let Some(action) = KeyBindingAction::from_index(item) {
+                    self.key_capture = Some(action);
+                }
+                UiAction::None
+            }
             MenuState::ReadThis => {
                 self.setup_menu(MenuState::ReadThis2);
                 UiAction::None
@@ -6017,6 +6340,9 @@ impl UiState {
     /// Feed a UI key event.  Returns an action for the game loop when a menu
     /// selection/options change needs to be applied.
     pub fn handle_key(&mut self, key: KeyInput) -> UiAction {
+        if self.key_capture.is_some() {
+            return self.handle_key_capture(key);
+        }
         if self.save_string_enter {
             return self.handle_save_text_key(key);
         }
@@ -6284,6 +6610,7 @@ impl UiState {
                     MenuState::Sound | MenuState::Video | MenuState::Controls => {
                         Some(MenuState::Options)
                     }
+                    MenuState::KeyBindings => Some(MenuState::Controls),
                     MenuState::ReadThis => Some(MenuState::Main),
                     MenuState::ReadThis2 => Some(MenuState::ReadThis),
                     MenuState::Load | MenuState::Save => Some(MenuState::Main),
@@ -6893,10 +7220,12 @@ impl UiState {
         } else {
             Vec::new()
         };
-        if matches!(
-            menu,
-            MenuState::Options | MenuState::Sound | MenuState::Video | MenuState::Controls
-        ) {
+        let key_binding_rows = if menu == MenuState::KeyBindings {
+            self.key_binding_rows()
+        } else {
+            Vec::new()
+        };
+        if menu == MenuState::Options {
             self.ensure_menu_font(resources);
         }
         // Menu-specific title graphics / helper widgets.
@@ -6947,34 +7276,60 @@ impl UiState {
                     8,
                     (self.snd_channels - 1).clamp(0, 7),
                 );
-                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
-                menu_font.draw(fb, 80, 64 + 16 * 4, "SOUND CHANNELS");
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                font.draw_text(fb, 80, 64 + 16 * 4, "SOUND CHANNELS");
             }
             MenuState::Video => {
-                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
-                let title = "VIDEO SETTINGS";
-                let w = menu_font.text_width(title);
-                menu_font.draw(fb, (320 - w) / 2, 10, title);
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                font.draw_text_centered(fb, 160, 10, "VIDEO SETTINGS", None);
                 for (i, (label, value)) in video_rows.iter().enumerate() {
-                    let ry = 30 + 16 * i as i32;
-                    menu_font.draw(fb, 32, ry, label);
-                    let vw = menu_font.text_width(value);
-                    menu_font.draw(fb, 300 - vw, ry, value);
+                    let ry = CUSTOM_ROW_Y + CUSTOM_ROW_STEP * i as i32;
+                    font.draw_text(fb, 32, ry, label);
+                    let vw = font.text_width(value);
+                    font.draw_text(fb, 300 - vw, ry, value);
                 }
-                menu_font.draw(fb, 32, 176, "LEFT RIGHT CHANGE");
+                font.draw_text(fb, 32, 148, "LEFT RIGHT CHANGE");
             }
             MenuState::Controls => {
-                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
-                let title = "CONTROLS";
-                let w = menu_font.text_width(title);
-                menu_font.draw(fb, (320 - w) / 2, 10, title);
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                font.draw_text_centered(fb, 160, 10, "CONTROLS", None);
                 for (i, (label, value)) in control_rows.iter().enumerate() {
-                    let ry = 30 + 16 * i as i32;
-                    menu_font.draw(fb, 32, ry, label);
-                    let vw = menu_font.text_width(value);
-                    menu_font.draw(fb, 300 - vw, ry, value);
+                    let ry = CUSTOM_ROW_Y + CUSTOM_ROW_STEP * i as i32;
+                    font.draw_text(fb, 32, ry, label);
+                    let vw = font.text_width(value);
+                    font.draw_text(fb, 300 - vw, ry, value);
                 }
-                menu_font.draw(fb, 32, 176, "LEFT RIGHT CHANGE");
+                font.draw_text(fb, 32, 128, "LEFT RIGHT CHANGE");
+                font.draw_text(fb, 32, 142, "ENTER SELECT");
+            }
+            MenuState::KeyBindings => {
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                let title = if self.key_capture.is_some() {
+                    "PRESS NEW INPUT"
+                } else {
+                    "REMAP CONTROLS"
+                };
+                font.draw_text_centered(fb, 160, 8, title, None);
+                for (i, (label, value)) in key_binding_rows.iter().enumerate() {
+                    let ry = CUSTOM_ROW_Y + CUSTOM_ROW_STEP * i as i32;
+                    font.draw_text(fb, 32, ry, label);
+                    let vw = font.text_width(value);
+                    font.draw_text(fb, 300 - vw, ry, value);
+                }
+                let hint = if self.key_capture.is_some() {
+                    "ESC CANCEL"
+                } else {
+                    "ENTER CHANGE  ESC"
+                };
+                font.draw_text(fb, 32, 156, hint);
             }
             MenuState::ReadThis => {
                 self.draw_read_this(fb, resources, false);
@@ -7036,12 +7391,20 @@ impl UiState {
         } else {
             "M_SKULL2"
         };
+        let row_step = if matches!(
+            menu,
+            MenuState::Video | MenuState::Controls | MenuState::KeyBindings
+        ) {
+            CUSTOM_ROW_STEP
+        } else {
+            LINEHEIGHT
+        };
         self.patches.draw(
             fb,
             resources,
             skull,
             x + SKULLXOFF,
-            y - 5 + LINEHEIGHT * self.item_on as i32,
+            y - 5 + row_step * self.item_on as i32,
         );
     }
 
@@ -7127,14 +7490,10 @@ impl UiState {
                         .get_or_insert_with(|| UiFont::from_resources(resources));
                     font.draw_hu_text_line(fb, HU_INPUTX, HU_INPUTY, &bytes, true);
                 }
-                // The port's extended Options/Video/Controls pages use rows
-                // down to the bottom of the 320x200 screen; hide the status
-                // bar while they are open so the lettering stays legible
-                // (vanilla menus keep their original HUD backdrop).
-                let hide_sbar = matches!(
-                    self.menu,
-                    MenuState::Options | MenuState::Video | MenuState::Controls
-                );
+                // Only the first-tier Options page reaches into the status-bar
+                // area (its two extra rows); second-tier pages use the compact
+                // STCFN layout above y=168 and keep the normal HUD backdrop.
+                let hide_sbar = self.menu == MenuState::Options;
                 if !hide_sbar && (self.screenblocks != 11 || self.automap_active) {
                     draw_status_bar_with(fb, state, resources, &mut self.patches, 0, SBAR_Y);
                 }
@@ -10215,6 +10574,7 @@ mod tests {
             MenuState::Sound,
             MenuState::Video,
             MenuState::Controls,
+            MenuState::KeyBindings,
         ] {
             ui.setup_menu(menu);
             let mut fb = Framebuffer::new(320, 200);
@@ -10222,6 +10582,23 @@ mod tests {
             assert!(
                 fb.pixels.iter().any(|&p| p != 0),
                 "{menu:?} drew a blank frame"
+            );
+        }
+        // Second-tier labels/hints use the compact red STCFN font and must
+        // fit inside the 320 px logical screen.
+        let ui_font = UiFont::from_resources(&state.resources);
+        for hint in [
+            "LEFT RIGHT CHANGE",
+            "ENTER SELECT",
+            "ENTER CHANGE  ESC",
+            "ESC CANCEL",
+            "PRESS NEW INPUT",
+            "REMAP CONTROLS",
+        ] {
+            let width = ui_font.text_width(hint);
+            assert!(
+                32 + width <= 316,
+                "hint {hint:?} overflows: 32 + {width} > 316"
             );
         }
         let _ = &mut state;
@@ -10357,7 +10734,7 @@ mod tests {
             ui.handle_key(UiKey::Right);
         }
         assert_eq!(ui.mouselook_sensitivity, 9);
-        assert_eq!(ui.control_setting_rows().len(), 5);
+        assert_eq!(ui.control_setting_rows().len(), 7);
         // Menu letter shortcuts reach the new rows too.
         ui.handle_key(UiKey::Char(b'L'));
         assert_eq!(ui.item_on, 2);
@@ -10365,5 +10742,91 @@ mod tests {
         assert_eq!(ui.item_on, 3);
         ui.handle_key(UiKey::Char(b'S'));
         assert_eq!(ui.item_on, 4);
+        // Enter also toggles mouselook/invert and selects the layout row.
+        ui.setup_menu(MenuState::Controls);
+        ui.item_on = 2;
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::SetMouselook(false));
+        assert!(!ui.mouselook);
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::SetMouselook(true));
+        assert!(ui.mouselook);
+        ui.item_on = 3;
+        assert_eq!(
+            ui.handle_key(UiKey::Enter),
+            UiAction::SetMouselookInvert(false)
+        );
+        assert!(!ui.mouselook_invert);
+    }
+
+    #[test]
+    fn controls_key_layout_presets_and_remap_capture() {
+        let mut ui = UiState::new();
+        assert_eq!(ui.key_layout(), KeyLayout::Arrows);
+        assert_eq!(
+            C_DEFAULT_KEY_BINDINGS,
+            [0xad, 0xaf, 0xac, 0xae, b',', b'.', 0x9d, b' ', 0xb8, 0xb6]
+        );
+
+        // Controls row 5 switches presets with Left/Right.
+        ui.setup_menu(MenuState::Controls);
+        ui.item_on = 5;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetKeyBindings(WASD_KEY_BINDINGS)
+        );
+        assert_eq!(ui.key_layout(), KeyLayout::Wasd);
+        assert_eq!(ui.control_setting_rows()[5].1, "WASD");
+        assert_eq!(
+            ui.handle_key(UiKey::Left),
+            UiAction::SetKeyBindings(C_DEFAULT_KEY_BINDINGS)
+        );
+        assert_eq!(ui.key_layout(), KeyLayout::Arrows);
+
+        // Row 6 opens the remap list; Enter starts capture.
+        ui.item_on = 6;
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::None);
+        assert_eq!(ui.menu, MenuState::KeyBindings);
+        assert_eq!(ui.item_on, 0);
+        ui.item_on = KeyBindingAction::MoveForward.index();
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::None);
+        assert_eq!(ui.key_capture_action(), Some(KeyBindingAction::MoveForward));
+        assert_eq!(ui.key_binding_rows()[0].1, "PRESS INPUT");
+        // Reserved menu keys are rejected while capture stays active.
+        assert_eq!(ui.handle_key(UiKey::F1), UiAction::None);
+        assert_eq!(ui.key_capture_action(), Some(KeyBindingAction::MoveForward));
+        // Escape cancels capture without closing the menu.
+        assert_eq!(ui.handle_key(UiKey::Escape), UiAction::None);
+        assert_eq!(ui.key_capture_action(), None);
+        assert_eq!(ui.menu, MenuState::KeyBindings);
+        // Accept a printable key.
+        ui.handle_key(UiKey::Enter);
+        let action = ui.handle_key(UiKey::Char(b'w'));
+        let mut expected = C_DEFAULT_KEY_BINDINGS;
+        expected[KeyBindingAction::MoveForward.index()] = b'w';
+        assert_eq!(action, UiAction::SetKeyBindings(expected));
+        assert_eq!(ui.key_bindings[KeyBindingAction::MoveForward.index()], b'w');
+        assert_eq!(ui.key_layout(), KeyLayout::Custom);
+
+        // Rebinding to an already used key swaps the previous binding.
+        ui.item_on = KeyBindingAction::MoveBackward.index();
+        ui.handle_key(UiKey::Enter);
+        let action = ui.handle_key(UiKey::Char(b'w'));
+        expected[KeyBindingAction::MoveBackward.index()] = b'w';
+        expected[KeyBindingAction::MoveForward.index()] = 0xaf;
+        assert_eq!(action, UiAction::SetKeyBindings(expected));
+        assert_eq!(ui.key_bindings[KeyBindingAction::MoveForward.index()], 0xaf);
+        assert_eq!(
+            ui.key_bindings[KeyBindingAction::MoveBackward.index()],
+            b'w'
+        );
+
+        // Backspace leaves the remap list for Controls.
+        assert_eq!(ui.handle_key(UiKey::Backspace), UiAction::None);
+        assert_eq!(ui.menu, MenuState::Controls);
+        // Key names cover modifiers and punctuation.
+        assert_eq!(key_name(0x9d), "CTRL");
+        assert_eq!(key_name(0xb6), "SHIFT");
+        assert_eq!(key_name(b' '), "SPACE");
+        assert_eq!(key_name(b','), "COMMA");
+        assert_eq!(key_name(b'w'), "W");
     }
 }

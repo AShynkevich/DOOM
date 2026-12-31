@@ -25,8 +25,8 @@ use doom_engine::render::{
 use doom_engine::resources::Resources;
 use doom_engine::save::load_save_meta;
 use doom_engine::ui::{
-    GameScreen, MenuState, NUM_SAVE_SLOTS, QUICK_SAVE_SLOT, UiAction, UiKey, UiState,
-    draw_automap_view_with_pose,
+    GameScreen, KEY_BINDING_COUNT, KeyBindingAction, MenuState, NUM_SAVE_SLOTS, QUICK_SAVE_SLOT,
+    UiAction, UiKey, UiState, draw_automap_view_with_pose,
 };
 use doom_platform::input::{KEY_PAUSE, KEY_RALT, KEY_RSHIFT, PlatformEvent};
 #[cfg(test)]
@@ -276,6 +276,34 @@ fn fit_from_index(index: i32) -> FitMode {
     }
 }
 
+fn key_bindings_to_ui(bindings: &InputBindings) -> [u8; KEY_BINDING_COUNT] {
+    let mut keys = [0u8; KEY_BINDING_COUNT];
+    keys[KeyBindingAction::MoveForward.index()] = bindings.key_up;
+    keys[KeyBindingAction::MoveBackward.index()] = bindings.key_down;
+    keys[KeyBindingAction::TurnLeft.index()] = bindings.key_left;
+    keys[KeyBindingAction::TurnRight.index()] = bindings.key_right;
+    keys[KeyBindingAction::StrafeLeft.index()] = bindings.key_strafeleft;
+    keys[KeyBindingAction::StrafeRight.index()] = bindings.key_straferight;
+    keys[KeyBindingAction::Fire.index()] = bindings.key_fire;
+    keys[KeyBindingAction::Use.index()] = bindings.key_use;
+    keys[KeyBindingAction::StrafeModifier.index()] = bindings.key_strafe;
+    keys[KeyBindingAction::Run.index()] = bindings.key_speed;
+    keys
+}
+
+fn apply_ui_key_bindings(bindings: &mut InputBindings, keys: [u8; KEY_BINDING_COUNT]) {
+    bindings.key_up = keys[KeyBindingAction::MoveForward.index()];
+    bindings.key_down = keys[KeyBindingAction::MoveBackward.index()];
+    bindings.key_left = keys[KeyBindingAction::TurnLeft.index()];
+    bindings.key_right = keys[KeyBindingAction::TurnRight.index()];
+    bindings.key_strafeleft = keys[KeyBindingAction::StrafeLeft.index()];
+    bindings.key_straferight = keys[KeyBindingAction::StrafeRight.index()];
+    bindings.key_fire = keys[KeyBindingAction::Fire.index()];
+    bindings.key_use = keys[KeyBindingAction::Use.index()];
+    bindings.key_strafe = keys[KeyBindingAction::StrafeModifier.index()];
+    bindings.key_speed = keys[KeyBindingAction::Run.index()];
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SessionFlags {
     pub nomonsters: bool,
@@ -348,6 +376,7 @@ impl DoomSession {
         ui.mouselook = settings.mouselook;
         ui.mouselook_invert = settings.mouselook_invert;
         ui.mouselook_sensitivity = settings.mouselook_sensitivity.clamp(0, 9);
+        ui.set_key_bindings(key_bindings_to_ui(&settings.bindings));
         ui.wipe_enabled = settings.wipe;
         ui.set_game_mode(base_game_mode);
         ui.skill = settings.skill;
@@ -524,6 +553,11 @@ impl DoomSession {
     /// by demo playback/recording or netplay (which need vanilla parity).
     pub fn mouselook_active(&self) -> bool {
         self.mouselook && self.demo.is_none() && self.recorder.is_none() && self.net.is_none()
+    }
+
+    /// Current keyboard/mouse binding table.
+    pub fn bindings(&self) -> &InputBindings {
+        &self.bindings
     }
 
     fn mouselook_input_allowed(&self) -> bool {
@@ -1520,6 +1554,10 @@ impl DoomSession {
                 let sensitivity = sensitivity.clamp(0, 9);
                 self.ui.mouselook_sensitivity = sensitivity;
                 self.mouselook_sensitivity = sensitivity;
+            }
+            UiAction::SetKeyBindings(keys) => {
+                self.ui.set_key_bindings(keys);
+                apply_ui_key_bindings(&mut self.bindings, keys);
             }
             UiAction::SetDisplayPlayer(_) | UiAction::AutomapCheat(_) => {}
         }
@@ -2576,7 +2614,7 @@ impl DoomApp {
             max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
             turbo_scale: crate::cli::DEFAULT_TURBO_SCALE,
             usegamma: cfg.usegamma.clamp(0, 4),
-            key_bindings: cfg.bindings(),
+            key_bindings: self.session.bindings().clone(),
             mouseb_fire: cfg.mouseb_fire,
             mouseb_strafe: cfg.mouseb_strafe,
             mouseb_forward: cfg.mouseb_forward,
@@ -3747,6 +3785,54 @@ mod tests {
     }
 
     #[test]
+    fn wasd_layout_moves_and_strafes_via_keyboard() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        let Some(map) = first_map(&wads) else {
+            return;
+        };
+        let mut session = DoomSession::new(
+            wads,
+            mode,
+            SessionSettings {
+                start_map: Some(map),
+                bindings: InputBindings::wasd(),
+                ..SessionSettings::default()
+            },
+        )
+        .expect("session");
+        assert_eq!(session.ui.key_bindings, doom_engine::ui::WASD_KEY_BINDINGS);
+        assert_eq!(session.ui.key_layout(), doom_engine::ui::KeyLayout::Wasd);
+        // Drive the bindings directly as the input edge loop does after the
+        // level screen consumes movement keys.
+        session.keys_down[usize::from(b'w')] = true;
+        let cmd = session.build_ticcmd();
+        assert_eq!(cmd.forward_move, 25);
+        session.keys_down.fill(false);
+        session.keys_down[usize::from(b's')] = true;
+        assert_eq!(session.build_ticcmd().forward_move, -25);
+        session.keys_down.fill(false);
+        session.keys_down[usize::from(b'a')] = true;
+        assert!(session.build_ticcmd().side_move < 0);
+        session.keys_down.fill(false);
+        session.keys_down[usize::from(b'd')] = true;
+        assert!(session.build_ticcmd().side_move > 0);
+        session.keys_down.fill(false);
+        session.keys_down[usize::from(KEY_RIGHTARROW)] = true;
+        assert_ne!(session.build_ticcmd().angle_turn, 0);
+        session.keys_down.fill(false);
+
+        // The UI layout action updates the live session binding table too.
+        session.apply_ui_action(UiAction::SetKeyBindings(
+            doom_engine::ui::C_DEFAULT_KEY_BINDINGS,
+        ));
+        assert_eq!(session.bindings().key_up, KEY_UPARROW);
+        assert_eq!(session.bindings().key_strafeleft, b',');
+        assert_eq!(session.ui.key_layout(), doom_engine::ui::KeyLayout::Arrows);
+    }
+
+    #[test]
     fn custom_bindings_turbo_and_gamma_work() {
         let Some((wads, mode)) = load_test_wad() else {
             return;
@@ -4555,7 +4641,17 @@ mod tests {
             .apply_ui_action(UiAction::SetMouselookInvert(true));
         app.session
             .apply_ui_action(UiAction::SetMouselookSensitivity(7));
+        app.session
+            .apply_ui_action(UiAction::SetKeyBindings(doom_engine::ui::WASD_KEY_BINDINGS));
         app.sync_app_settings(None);
+        assert_eq!(app.session.bindings().key_up, b'w');
+        assert_eq!(app.session.bindings().key_down, b's');
+        assert_eq!(app.session.bindings().key_strafeleft, b'a');
+        assert_eq!(app.session.bindings().key_straferight, b'd');
+        assert_eq!(
+            app.session.ui.key_layout(),
+            doom_engine::ui::KeyLayout::Wasd
+        );
         assert_eq!(app.fit, FitMode::Stretch);
         assert_eq!(app.pacer.max_fps(), 75);
         assert!(!app.interpolate);
@@ -4582,6 +4678,11 @@ mod tests {
         assert!(app.session.mouselook);
         assert!(app.session.mouselook_invert);
         assert_eq!(app.session.mouselook_sensitivity, 7);
+        assert_eq!(saved.bindings(), app.session.bindings().clone());
+        assert_eq!(saved.key_up, b'w');
+        assert_eq!(saved.key_down, b's');
+        assert_eq!(saved.key_strafeleft, b'a');
+        assert_eq!(saved.key_straferight, b'd');
 
         // Switching back to the classic parity target stays deterministic.
         app.session.apply_ui_action(UiAction::SetResolution {
