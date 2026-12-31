@@ -52,7 +52,11 @@ const BT_USE: u8 = 2;
 const BT_CHANGE: u8 = 4;
 const BT_WEAPONSHIFT: u8 = 3;
 const BT_SPECIAL: u8 = 128;
+const BTS_SPECIALMASK: u8 = 3;
 const BTS_PAUSE: u8 = 1;
+const BTS_SAVEGAME: u8 = 2;
+const BTS_SAVEMASK: u8 = 4 + 8 + 16;
+const BTS_SAVESHIFT: u8 = 2;
 
 const LOGICAL_WIDTH: usize = 320;
 const LOGICAL_HEIGHT: usize = 200;
@@ -208,6 +212,9 @@ pub struct DoomSession {
     pub pending_error: Option<String>,
     net: Option<NetRuntime>,
     net_send_pause: bool,
+    net_send_save: Option<u32>,
+    savedescription: Option<String>,
+    pending_save: Option<(u32, String)>,
     recorder: Option<DemoRecorder>,
     record_name: Option<String>,
     max_demo_bytes: usize,
@@ -343,6 +350,9 @@ impl DoomSession {
             pending_error: None,
             net: net_runtime,
             net_send_pause: false,
+            net_send_save: None,
+            savedescription: None,
+            pending_save: None,
             recorder: None,
             record_name: None,
             max_demo_bytes: settings.max_demo_bytes,
@@ -461,6 +471,24 @@ impl DoomSession {
             .unwrap_or_else(doom_platform::EnvContext::from_process)
     }
 
+    /// C `G_DoSaveGame`: write the previously requested save and clear the
+    /// pending description (runs at the next tic boundary in netgames, and at
+    /// the end of the triggering tic in single-player).
+    fn execute_pending_save(&mut self) {
+        let Some((slot, description)) = self.pending_save.take() else {
+            return;
+        };
+        self.savedescription = None;
+        if let Err(err) = self.save_game_to_slot(slot as usize, &description) {
+            eprintln!("DOOM: {err}");
+            return;
+        }
+        let cp = self.state.console_player.min(MAXPLAYERS - 1);
+        if self.state.player_in_game[cp] {
+            self.state.players[cp].message = Some("game saved.".to_string());
+        }
+    }
+
     pub fn refresh_save_slots(&mut self) {
         let env = self.save_slot_env();
         let mut slots: [Option<String>; NUM_SAVE_SLOTS] = std::array::from_fn(|_| None);
@@ -490,7 +518,9 @@ impl DoomSession {
             .save_to_bytes_with_description(description)
             .map_err(|e| format!("save failed: {e}"))?;
         let env = self.save_slot_env();
-        let path = doom_platform::save_slot_path(slot as u32, &env);
+        // Match load resolution: if a legacy cwd save exists, update that
+        // file instead of silently writing to a different native path.
+        let path = doom_platform::resolve_load_save_path(slot as u32, &env);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -593,8 +623,10 @@ impl DoomSession {
         };
         let filename = format!("{name}.lmp");
         let data = recorder.finish();
-        let _ = std::fs::write(&filename, &data);
-        self.pending_error = Some(format!("Demo {filename} recorded"));
+        self.pending_error = Some(match std::fs::write(&filename, &data) {
+            Ok(()) => format!("Demo {filename} recorded"),
+            Err(err) => format!("failed to write demo {filename}: {err}"),
+        });
         self.quit_requested = true;
     }
 
@@ -718,6 +750,11 @@ impl DoomSession {
             self.net_send_pause = false;
             cmd.buttons = BT_SPECIAL | BTS_PAUSE;
         }
+        if let Some(slot) = self.net_send_save.take() {
+            // G_BuildTiccmd: sendsave overrides pause and carries the 3-bit
+            // save slot in the special-button payload.
+            cmd.buttons = BT_SPECIAL | BTS_SAVEGAME | (((slot as u8) & 7) << BTS_SAVESHIFT);
+        }
         let result = if let Some(net) = self.net.as_mut() {
             net.game.stamp_local_consistency(&mut cmd);
             net.game.add_local_cmd(cmd)
@@ -753,6 +790,7 @@ impl DoomSession {
         if self.net.is_none() {
             return;
         }
+        self.execute_pending_save();
         if self.state.level.is_some()
             && let Err(err) = self.state.reborn_net_players()
         {
@@ -788,22 +826,42 @@ impl DoomSession {
             self.fail_net(err);
             return;
         }
-        let mut pause_toggle = false;
+        // G_Ticker special-button scan: active players in index order. A
+        // second pause button in the same tic toggles again like C (`paused
+        // ^= 1` per player); the last save button supplies the slot.
         for i in 0..MAXPLAYERS {
             if !active[i] {
                 continue;
             }
             let buttons = commands[i].buttons;
-            if buttons & BT_SPECIAL != 0 && buttons & 3 == BTS_PAUSE {
-                pause_toggle = true;
+            if buttons & BT_SPECIAL == 0 {
+                continue;
             }
-        }
-        if pause_toggle {
-            self.state.paused = !self.state.paused;
-            if self.state.paused {
-                self.state.sound.pause_music();
-            } else {
-                self.state.sound.resume_music();
+            match buttons & BTS_SPECIALMASK {
+                BTS_PAUSE => {
+                    self.state.paused = !self.state.paused;
+                    if self.state.paused {
+                        self.state.sound.pause_music();
+                    } else {
+                        self.state.sound.resume_music();
+                    }
+                }
+                BTS_SAVEGAME => {
+                    if self
+                        .savedescription
+                        .as_deref()
+                        .is_none_or(|desc| desc.is_empty())
+                    {
+                        self.savedescription = Some("NET GAME".to_string());
+                    }
+                    let slot = u32::from((buttons & BTS_SAVEMASK) >> BTS_SAVESHIFT);
+                    let description = self
+                        .savedescription
+                        .clone()
+                        .unwrap_or_else(|| "NET GAME".to_string());
+                    self.pending_save = Some((slot, description));
+                }
+                _ => {}
             }
         }
         let pan_before = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
@@ -952,6 +1010,9 @@ impl DoomSession {
         self.sync_sound_volumes();
         for sfx in self.ui.take_sounds() {
             self.state.start_sound(None, sfx);
+        }
+        if self.net.is_none() {
+            self.execute_pending_save();
         }
         self.ui
             .set_automap_mapped(self.renderer.mapped_lines.clone());
@@ -1218,8 +1279,15 @@ impl DoomSession {
                 }
             }
             UiAction::SaveGame { slot, description } => {
-                if let Err(err) = self.save_game_to_slot(slot, &description) {
-                    eprintln!("DOOM: {err}");
+                if slot > QUICK_SAVE_SLOT {
+                    eprintln!("DOOM: invalid save slot {slot}");
+                } else if self.net.is_some() {
+                    // C G_SaveGame: queue sendsave; the next local ticcmd
+                    // broadcasts BTS_SAVEGAME so every peer saves locally.
+                    self.net_send_save = Some(slot as u32);
+                    self.savedescription = Some(description);
+                } else {
+                    self.pending_save = Some((slot as u32, description));
                 }
             }
             UiAction::LoadGame { slot } => {
@@ -1372,6 +1440,9 @@ impl DoomSession {
         self.record_name = None;
         self.quit_requested = false;
         self.pending_error = None;
+        self.pending_save = None;
+        self.net_send_save = None;
+        self.savedescription = None;
         self.clear_gameplay_input();
         self.state.paused = false;
         self.ui.set_game_mode(self.state.game_mode);
@@ -2378,6 +2449,7 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
 
     // Load `.doomrc` (if present) before resolving settings.
     let config_path = doom_platform::resolve_config_path(cli.config.as_deref());
+    let mut config_unreadable = false;
     let config = match &config_path {
         Some(path) => match Config::load_or_default(path) {
             Ok(cfg) => cfg,
@@ -2386,10 +2458,16 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
                     "DOOM: failed to read config {}: {err}; using defaults",
                     path.display()
                 );
+                config_unreadable = true;
                 Config::default()
             }
         },
         None => Config::default(),
+    };
+    let config_save_path = if config_unreadable {
+        None
+    } else {
+        config_path.clone()
     };
 
     let wad_path = crate::resolve_iwad_path(cli.wad.as_deref())?;
@@ -2428,18 +2506,21 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         .set_num_channels(settings.snd_channels.clamp(1, 8) as usize);
     if let Some(raw) = loadgame {
         let env = doom_platform::EnvContext::from_process();
-        let path = if std::path::Path::new(&raw).is_file()
-            || raw.contains(std::path::MAIN_SEPARATOR)
-            || raw.ends_with(".dsg")
+        let trimmed = raw.trim();
+        let path = if std::path::Path::new(trimmed).is_file()
+            || trimmed.contains(std::path::MAIN_SEPARATOR)
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.to_ascii_lowercase().ends_with(".dsg")
         {
-            PathBuf::from(&raw)
+            PathBuf::from(trimmed)
         } else {
-            let slot = raw
-                .trim()
-                .chars()
-                .next()
-                .and_then(|c| c.to_digit(10))
-                .ok_or_else(|| format!("invalid -loadgame slot '{raw}'"))?;
+            let slot: u32 = trimmed
+                .parse()
+                .map_err(|_| format!("invalid -loadgame slot '{raw}'"))?;
+            if slot > QUICK_SAVE_SLOT as u32 {
+                return Err(format!("invalid -loadgame slot '{raw}'"));
+            }
             doom_platform::resolve_load_save_path(slot, &env)
         };
         let data =
@@ -2450,7 +2531,7 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
     let mut app = DoomApp::new(
         session,
         config,
-        config_path,
+        config_save_path,
         settings.fit,
         settings.max_fps,
         settings.interpolate,
@@ -2583,12 +2664,21 @@ mod tests {
         let variations = [
             RenderTarget::classic(),
             RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+            RenderTarget::new(1024, 768, AspectPolicy::Widescreen),
             RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
             RenderTarget::new(1280, 720, AspectPolicy::Pillarbox43),
+            RenderTarget::new(1920, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(1920, 1080, AspectPolicy::Pillarbox43),
+            RenderTarget::new(1440, 900, AspectPolicy::Widescreen),
+            RenderTarget::new(2560, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(800, 1000, AspectPolicy::Widescreen),
+            RenderTarget::new(800, 1000, AspectPolicy::Pillarbox43),
         ];
         let mut hashes = Vec::new();
-        for target in variations {
+        for (index, target) in variations.into_iter().enumerate() {
             let mut session = map_session(&wads, mode, &map, target, 11);
+            session.set_interpolation(true);
+            session.set_interpolation_alpha(if index % 2 == 0 { 0 } else { 500_000 });
             session.on_platform_event(PlatformEvent::KeyDown(KEY_UPARROW));
             session.on_platform_event(PlatformEvent::KeyDown(KEY_RIGHTARROW));
             session.tick_tics(35);
@@ -2598,6 +2688,7 @@ mod tests {
             assert_eq!(session.state.leveltime, 35);
             hashes.push((
                 session.state.trace_hash(),
+                session.state.gameplay_hash(),
                 session.state.rng.prnd_index(),
                 session.state.players[0].mo.is_some(),
             ));
@@ -2713,10 +2804,16 @@ mod tests {
         if wads.check_num_for_name("DEMO1").is_none() {
             return;
         }
-        for target in [
+        let targets = [
             RenderTarget::classic(),
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
             RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
-        ] {
+            RenderTarget::new(1920, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(1280, 720, AspectPolicy::Pillarbox43),
+            RenderTarget::new(2560, 1080, AspectPolicy::Widescreen),
+        ];
+        let mut traces = Vec::new();
+        for (index, target) in targets.into_iter().enumerate() {
             let settings = SessionSettings {
                 target,
                 screenblocks: 11,
@@ -2724,13 +2821,22 @@ mod tests {
                 ..SessionSettings::default()
             };
             let mut session = DoomSession::new(wads.clone(), mode, settings).expect("demo");
+            session.set_interpolation(true);
+            session.set_interpolation_alpha(if index % 2 == 0 { 0 } else { 600_000 });
             session.tick_tics(30);
             session.render_frame();
             assert_eq!(session.state.leveltime, 30);
             assert!(session.demo.is_some());
             let nonzero = session.frame.pixels.iter().filter(|&&p| p != 0).count();
             assert!(nonzero > session.frame.pixels.len() / 10);
+            traces.push((
+                session.state.trace_hash(),
+                session.state.gameplay_hash(),
+                session.state.rng.rnd_index(),
+                session.state.rng.prnd_index(),
+            ));
         }
+        assert!(traces.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     #[test]
@@ -3731,6 +3837,122 @@ mod tests {
         assert_ne!(p0, pmid, "automap pan did not interpolate between tics");
         assert_eq!(session.state.trace_hash(), trace);
     }
+    #[test]
+    fn high_res_cutover_hud_anchoring_border_and_bars_matrix() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let targets = [
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+            RenderTarget::new(1024, 768, AspectPolicy::Widescreen),
+            RenderTarget::new(1280, 720, AspectPolicy::Widescreen),
+            RenderTarget::new(1280, 720, AspectPolicy::Pillarbox43),
+            RenderTarget::new(1920, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(1920, 1080, AspectPolicy::Pillarbox43),
+            RenderTarget::new(1440, 900, AspectPolicy::Widescreen),
+            RenderTarget::new(2560, 1080, AspectPolicy::Widescreen),
+            RenderTarget::new(800, 1000, AspectPolicy::Widescreen),
+            RenderTarget::new(800, 1000, AspectPolicy::Pillarbox43),
+        ];
+        for target in targets {
+            let w = target.width;
+            let h = target.height;
+            let mut session = map_session(&wads, mode, "E1M1", target, 9);
+            session.tick_tics(2);
+            session.render_frame();
+            assert_eq!((session.frame.width, session.frame.height), (w, h));
+            let (cx, cy, cw, ch) = layout_rect(&session.renderer);
+            assert!(cx + cw <= w && cy + ch <= h);
+            // The status bar is anchored to the bottom of the 4:3 content
+            // rectangle: logical y=168..199 maps to that band.
+            let bar_top = cy + (168 * ch) / 200;
+            let bar_area = cw * (h - bar_top).max(1);
+            let bar_nonzero = (bar_top..h)
+                .flat_map(|y| (cx..cx + cw).map(move |x| y * w + x))
+                .filter(|&i| session.frame.pixels[i] != 0)
+                .count();
+            assert!(
+                bar_nonzero * 4 > bar_area,
+                "status bar missing at {}x{:?} (cx={cx} cy={cy} cw={cw} ch={ch}): {bar_nonzero}/{bar_area}",
+                w,
+                target.aspect
+            );
+            // Top-left border uses the tiled flat around the screenblocks 9
+            // view rather than bare black.
+            let bw = (cw / 8).max(1);
+            let bh = (ch / 12).max(1);
+            let border_nonzero = (cy..cy + bh)
+                .flat_map(|y| (cx..cx + bw).map(move |x| y * w + x))
+                .filter(|&i| session.frame.pixels[i] != 0)
+                .count();
+            assert!(
+                border_nonzero > (bw * bh) / 4,
+                "view border flat missing at {w}x{h} {:?}",
+                target.aspect
+            );
+            // Pillarbox/letterbox regions outside the 4:3 content rect stay
+            // black (palette index 0) when the aspect policy pillarboxes.
+            if target.aspect == AspectPolicy::Pillarbox43 {
+                let outside_nonzero = (0..h)
+                    .flat_map(|y| {
+                        let row = y * w;
+                        (0..w)
+                            .filter(move |x| *x < cx || *x >= cx + cw)
+                            .map(move |x| row + x)
+                    })
+                    .filter(|&i| session.frame.pixels[i] != 0)
+                    .count();
+                assert_eq!(outside_nonzero, 0, "pillarbox bars not black at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_res_intermission_bars_are_black_on_both_sides() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        for aspect in [AspectPolicy::Widescreen, AspectPolicy::Pillarbox43] {
+            let mut session = map_session(
+                &wads,
+                mode,
+                "E1M1",
+                RenderTarget::new(1280, 720, aspect),
+                11,
+            );
+            session.state.level_completed = true;
+            session.tick_tics(1);
+            assert_eq!(session.ui.screen, GameScreen::Intermission);
+            session.render_frame();
+            for _ in 0..300 {
+                if !session.ui.wipe_active() {
+                    break;
+                }
+                session.tick_tics(1);
+                session.render_frame();
+            }
+            assert!(!session.ui.wipe_active());
+            let left_nonzero = (0..720)
+                .filter(|&y| session.frame.pixels[y * 1280] != 0)
+                .count();
+            let right_nonzero = (0..720)
+                .filter(|&y| session.frame.pixels[y * 1280 + 1279] != 0)
+                .count();
+            assert_eq!(left_nonzero, 0, "left intermission bar not black");
+            assert_eq!(right_nonzero, 0, "right intermission bar not black");
+            let center_nonzero = (0..720)
+                .filter(|&y| session.frame.pixels[y * 1280 + 640] != 0)
+                .count();
+            assert!(center_nonzero > 100, "intermission content missing");
+        }
+    }
+
     fn free_udp_port() -> u16 {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral");
         socket.local_addr().expect("local addr").port()

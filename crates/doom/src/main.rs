@@ -58,6 +58,9 @@ fn run() -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "--render-demo-frame") {
         return render_cmd::run_render_demo_frame(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "--render-bench") {
+        return render_cmd::run_render_bench(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "--spawn-preview") {
         return spawn_preview(
             args.get(1).map(String::as_str).unwrap_or("E1M1"),
@@ -125,7 +128,7 @@ fn run() -> Result<(), String> {
         return match command {
             "status" => {
                 println!(
-                    "Rust DOOM port: playable interactive renderer (M3); see doc/rust-port-plan.md."
+                    "Rust DOOM port: playable Doom 1.10 parity port (M7); see README.md and doc/rust-port-plan.md."
                 );
                 Ok(())
             }
@@ -177,22 +180,16 @@ pub(crate) fn resolve_iwad_path(explicit: Option<&Path>) -> Result<PathBuf, Stri
         }
         return Err(format!("IWAD not found: {}", path.display()));
     }
-    let env = doom_platform::EnvContext::from_process();
-    if let Some(found) = doom_platform::find_iwad_with(None, &env) {
-        return Ok(found);
-    }
     find_iwad().ok_or_else(|| {
         "no WAD found; pass -iwad <path>, set DOOMWADDIR, or place an IWAD in testdata/wads/"
             .to_string()
     })
 }
 
-fn resolve_wad(wad_arg: Option<&String>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_wad(wad_arg: Option<&String>) -> Result<PathBuf, String> {
     match wad_arg {
         Some(path) => Ok(PathBuf::from(path)),
-        None => find_iwad().ok_or_else(|| {
-            "no WAD found; pass a path or set DOOMWADDIR (expected testdata/wads/)".to_string()
-        }),
+        None => resolve_iwad_path(None),
     }
 }
 
@@ -540,6 +537,8 @@ pub(crate) fn print_usage() {
          \x20             [-screenblocks 3-11] [-playdemo <name>] [-timedemo <name>]\n\
          \x20             [-loadgame <slot>] [-record <name> [-maxdemo N]] [-turbo [scale]]\n\
          \x20             [-config <path>] [-maxfps N] [-nointerpolate] [-nocapture] [-nosound]\n\
+         \x20             [-detail 0-2] [-show_messages] [-mouse_sensitivity N]\n\
+         \x20             [-sfx_volume N] [-music_volume N] [-windowed]\n\
          \x20             [-net <player 1-4> <host>...] [-port N] [-dup 1-9] [-extratic]\n\
          \x20             [-deathmatch|-altdeath] [-timer N] [-avg]\n\
          \x20      doom --wad-info [<wad>] | --validate-maps [<wad>]\n\
@@ -552,9 +551,12 @@ pub(crate) fn print_usage() {
          \x20      doom --render-frame <map> [--ui] [--width W --height H --aspect widescreen|pillarbox]\n\
          \x20           [--screenblocks N] [--wad <wad>] [--out <out.bmp>]\n\
          \x20      doom --render-demo-frame <DEMO1|file.lmp> [--tic N] [same render options]\n\
+         \x20      doom --render-bench [<map>|largest] [--ui] [--frames N] [--warmup N]\n\
+         \x20           [--width W --height H | --preset NAME] [--aspect ...] [--wad <wad>]\n\
          \n\
          Without arguments, opens the native window and searches for an IWAD in\n\
-         DOOMWADDIR, the current directory, the per-OS data dir, or testdata/wads/."
+         DOOMWADDIR, the current directory, the executable directory, the per-OS\n\
+         data directory, or testdata/wads/."
     );
     println!();
 }
@@ -615,21 +617,17 @@ fn is_map_label(name: &LumpName) -> bool {
     }
 }
 
-/// Find an IWAD using a deterministic search order similar to modern Doom
-/// ports: DOOMWADDIR, cwd, executable dir, then repo `testdata/wads/`.
+/// Find an IWAD using the platform search order (`DOOMWADDIR`, cwd,
+/// executable dir, per-OS data dir) plus the repo's `testdata/wads/`
+/// development fallback.
 pub(crate) fn find_iwad() -> Option<PathBuf> {
+    let env = doom_platform::EnvContext::from_process();
+    if let Some(found) = doom_platform::find_iwad_with(None, &env) {
+        return Some(found);
+    }
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(dir) = env::var("DOOMWADDIR") {
-        dirs.push(PathBuf::from(dir));
-    }
     if let Ok(cwd) = env::current_dir() {
-        dirs.push(cwd.clone());
         dirs.push(cwd.join("testdata").join("wads"));
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
     }
     if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -637,43 +635,10 @@ pub(crate) fn find_iwad() -> Option<PathBuf> {
     {
         dirs.push(workspace.join("testdata").join("wads"));
     }
-
-    const PRIORITY: [&str; 7] = [
-        "doom2f.wad",
-        "doom2.wad",
-        "plutonia.wad",
-        "tnt.wad",
-        "doomu.wad",
-        "doom.wad",
-        "doom1.wad",
-    ];
-
     for dir in dirs {
-        if let Some(found) = find_iwad_in_dir(&dir, &PRIORITY) {
+        if let Some(found) = doom_platform::paths::find_iwad_in_dir(&dir) {
             return Some(found);
         }
     }
     None
-}
-
-fn find_iwad_in_dir(dir: &Path, priority: &[&str]) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut wads: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("wad"))
-        })
-        .collect();
-    wads.sort();
-    for wanted in priority {
-        if let Some(path) = wads.iter().find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(wanted))
-        }) {
-            return Some(path.clone());
-        }
-    }
-    wads.into_iter().next()
 }

@@ -20,7 +20,7 @@ use crate::game::{
 };
 use crate::ids::*;
 use crate::resources::Resources;
-use crate::sound::{MAX_VOLUME, MIX_CHANNELS, map_number_from_name, music_for_level};
+use crate::sound::{MAX_VOLUME, MIX_CHANNELS, SoundOrigin, map_number_from_name, music_for_level};
 use crate::spec::{Button, CeilingMove, FloorMove, LightThinker, Plat, VerticalDoor};
 
 const MAGIC_V1: &[u8; 8] = b"RDOOMSV1";
@@ -674,10 +674,18 @@ impl GameState {
         }
         w.u32(self.buttons.len() as u32);
         for b in &self.buttons {
+            w.u32(b.slot as u32);
             w.u32(b.line.0 as u32);
             w.u8(b.where_);
             w.u32(b.btexture as u32);
             w.i32(b.timer);
+            match b.sound_org {
+                Some(SoundOrigin::Sector(id)) => {
+                    w.bool(true);
+                    w.u32(id.0 as u32);
+                }
+                _ => w.bool(false),
+            }
         }
         for s in &level.sectors {
             w.fixed(s.floor_height);
@@ -1406,6 +1414,13 @@ fn read_core_payload(
     let button_count = r.count(MAX_SPECIALS, "button")?;
     state.buttons = Vec::with_capacity(vec_capacity(button_count));
     for _ in 0..button_count {
+        let slot = r.u32()? as usize;
+        if slot >= crate::game::MAXBUTTONS {
+            return Err(format!("invalid button slot {slot} in save"));
+        }
+        if state.buttons.iter().any(|b: &Button| b.slot == slot) {
+            return Err(format!("duplicate button slot {slot} in save"));
+        }
         let line = LineId(r.u32()? as usize);
         if line.index() >= line_count {
             return Err(format!("invalid button line {} in save", line.index()));
@@ -1422,11 +1437,25 @@ fn read_core_payload(
         if timer < 0 {
             return Err(format!("invalid button timer {timer} in save"));
         }
+        let sound_org = if r.bool()? {
+            let sector = SectorId(r.u32()? as usize);
+            if sector.index() >= sector_count {
+                return Err(format!(
+                    "invalid button sound sector {} in save",
+                    sector.index()
+                ));
+            }
+            Some(SoundOrigin::Sector(sector))
+        } else {
+            None
+        };
         state.buttons.push(Button {
+            slot,
             line,
             where_,
             btexture,
             timer,
+            sound_org,
         });
     }
 

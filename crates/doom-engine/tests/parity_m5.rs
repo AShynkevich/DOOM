@@ -1777,3 +1777,141 @@ fn respawn_specials_spawns_ifog_and_item() {
             .any(|m| m.mobj_type == thing_type && !m.removed)
     );
 }
+
+#[test]
+fn switch_sound_slot_zero_origins_slot_reuse_and_expiry_quirk() {
+    use doom_engine::sound::SoundOrigin;
+
+    let Some(wad) = load_wad() else { return };
+    let Some(mut state) = make_state(&wad, GameMode::Retail, Skill::Medium) else {
+        return;
+    };
+    let sw1 = state
+        .resources
+        .check_texture_num_for_name("SW1BRCOM")
+        .expect("SW1BRCOM");
+    let two_sided: Vec<usize> = state
+        .level
+        .as_ref()
+        .unwrap()
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            l.flags & ML_TWOSIDED != 0 && l.front_sector.is_some() && l.side_num[0] >= 0
+        })
+        .map(|(i, _)| i)
+        .take(3)
+        .collect();
+    assert!(two_sided.len() >= 3, "need three two-sided lines");
+    for &line_idx in &two_sided {
+        let side_idx = state.level.as_ref().unwrap().lines[line_idx].side_num[0] as usize;
+        let side = &mut state.level.as_mut().unwrap().sides[side_idx];
+        side.top_texture = sw1;
+        side.mid_texture = 0;
+        side.bottom_texture = 0;
+        let line = &mut state.level.as_mut().unwrap().lines[line_idx];
+        line.special = 0;
+    }
+    let line0 = LineId(two_sided[0]);
+    let line1 = LineId(two_sided[1]);
+    let line2 = LineId(two_sided[2]);
+    let front0 = state.level.as_ref().unwrap().lines[line0.index()]
+        .front_sector
+        .expect("front sector");
+    state.buttons.clear();
+    let _ = state.sound.take_commands();
+    let player = player_mo(&state);
+
+    // First switch press: slot 0 is not allocated yet, so C plays with a NULL
+    // origin (always audible, consumes one M_Random) then stores the line's
+    // front sector as slot 0 soundorg.
+    let rnd_before = state.rng.rnd_index();
+    state.change_switch_texture(line0, true);
+    assert_eq!(state.rng.rnd_index(), (rnd_before as u16 + 1) as u8);
+    let cmds = state.sound.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(state.buttons.len(), 1);
+    assert_eq!(state.buttons[0].slot, 0);
+    assert_eq!(
+        state.buttons[0].sound_org,
+        Some(SoundOrigin::Sector(front0))
+    );
+    assert_eq!(state.buttons[0].timer, 35);
+
+    // While slot 0 is active, a change on a different line still plays from
+    // slot 0's stored origin (line0 front sector), not the new line's sector.
+    let side1 = state.level.as_ref().unwrap().lines[line1.index()].side_num[0] as usize;
+    state.level.as_mut().unwrap().sides[side1].top_texture = sw1;
+    let sector0 = &state.level.as_ref().unwrap().sectors[front0.index()];
+    {
+        let mo = &mut state.mobjs[player.index()];
+        mo.x = sector0.sound_org.x;
+        mo.y = sector0.sound_org.y;
+    }
+    let rnd_before = state.rng.rnd_index();
+    state.change_switch_texture(line1, false);
+    assert_eq!(state.rng.rnd_index(), (rnd_before as u16 + 1) as u8);
+    assert_eq!(state.sound.take_commands().len(), 1);
+    // use_again=false did not allocate line1; slot 0 remains line0.
+    assert_eq!(state.buttons.len(), 1);
+    assert_eq!(state.buttons[0].line, line0);
+
+    // Expiry uses &buttonlist[i].soundorg reinterpreted as a mobj: for slot 0
+    // with slot 1 inactive (zeroed btexture/btimer) the source point is ~(0,0).
+    // With the player far away it is clipped (no sound, no M_Random draw).
+    {
+        let mo = &mut state.mobjs[player.index()];
+        mo.x = 5000 * FRACUNIT;
+        mo.y = 0;
+    }
+    state.buttons[0].timer = 1;
+    let _ = state.sound.take_commands();
+    let rnd_before = state.rng.rnd_index();
+    state.update_specials();
+    assert!(state.buttons.is_empty());
+    assert_eq!(state.rng.rnd_index(), rnd_before);
+    assert!(state.sound.take_commands().is_empty());
+
+    // Near (0,0), the same expiry origin is audible and consumes M_Random.
+    {
+        let mo = &mut state.mobjs[player.index()];
+        mo.x = 0;
+        mo.y = 0;
+    }
+    state.change_switch_texture(line0, true);
+    let _ = state.sound.take_commands();
+    state.buttons[0].timer = 1;
+    let rnd_before = state.rng.rnd_index();
+    state.update_specials();
+    assert_eq!(state.rng.rnd_index(), (rnd_before as u16 + 1) as u8);
+    assert_eq!(state.sound.take_commands().len(), 1);
+    assert!(state.buttons.is_empty());
+
+    // Slot allocation picks the lowest free slot: occupy 0 and 1, expire 1,
+    // and the next button reuses slot 1 instead of taking slot 2.
+    for &line_idx in &two_sided {
+        let side_idx = state.level.as_ref().unwrap().lines[line_idx].side_num[0] as usize;
+        state.level.as_mut().unwrap().sides[side_idx].top_texture = sw1;
+        state.level.as_mut().unwrap().lines[line_idx].special = 0;
+    }
+    state.change_switch_texture(line0, true);
+    state.change_switch_texture(line1, true);
+    assert_eq!(state.buttons.len(), 2);
+    let mut slots: Vec<usize> = state.buttons.iter().map(|b| b.slot).collect();
+    slots.sort();
+    assert_eq!(slots, vec![0, 1]);
+    // Expire slot 1 only.
+    for b in &mut state.buttons {
+        if b.slot == 1 {
+            b.timer = 1;
+        }
+    }
+    state.update_specials();
+    assert_eq!(state.buttons.len(), 1);
+    assert_eq!(state.buttons[0].slot, 0);
+    state.change_switch_texture(line2, true);
+    let mut slots: Vec<usize> = state.buttons.iter().map(|b| b.slot).collect();
+    slots.sort();
+    assert_eq!(slots, vec![0, 1]);
+}

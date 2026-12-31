@@ -93,6 +93,10 @@ impl std::error::Error for SoundError {}
 pub enum SoundOrigin {
     Mobj(MobjId),
     Sector(SectorId),
+    /// C `buttonlist[i].soundorg` pointer quirks in `p_spec.c`:
+    /// expiry plays with `&buttonlist[i].soundorg` reinterpreted as a mobj,
+    /// reading the next slot's `btexture`/`btimer` as x/y.
+    ButtonExpiry(usize),
 }
 
 /// Listener position/angle needed by `S_AdjustSoundParams`.
@@ -901,6 +905,24 @@ impl crate::game::GameState {
                     x: sector.sound_org.x,
                     y: sector.sound_org.y,
                 })
+            }
+            SoundOrigin::ButtonExpiry(slot) => {
+                // 32-bit i386 button_t layout: pointer to soundorg field plus
+                // mobj_t x/y offsets (12/16) aliases next slot's btexture and
+                // btimer. Inactive next slot reads zeroed memory; slot 15
+                // reads adjacent BSS (model as zero).
+                if let Some(next) = self
+                    .buttons
+                    .iter()
+                    .find(|button| button.slot == slot.saturating_add(1))
+                {
+                    Some(SoundPoint {
+                        x: next.btexture as Fixed,
+                        y: next.timer,
+                    })
+                } else {
+                    Some(SoundPoint { x: 0, y: 0 })
+                }
             }
         }
     }

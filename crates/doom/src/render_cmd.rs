@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use doom_core::wad::WadDirectory;
 use doom_engine::demo::{demo_lump_or_file, parse_demo_header};
@@ -14,7 +15,7 @@ use doom_engine::render::{AspectPolicy, RenderTarget, Renderer, ViewSettings};
 use doom_engine::resources::Resources;
 
 use crate::cli::{clamp_dimensions, parse_screen_preset};
-use crate::{find_iwad, map_labels};
+use crate::map_labels;
 
 #[derive(Debug, Clone)]
 pub struct FrameOptions {
@@ -28,6 +29,10 @@ pub struct FrameOptions {
     pub wad: Option<PathBuf>,
     /// Composite the full M3 session UI/HUD/menu frame instead of world only.
     pub ui: bool,
+    /// Benchmark iteration count (`--render-bench`).
+    pub frames: u32,
+    /// Benchmark warmup iterations (`--render-bench`).
+    pub warmup: u32,
 }
 
 impl Default for FrameOptions {
@@ -42,6 +47,8 @@ impl Default for FrameOptions {
             out: None,
             wad: None,
             ui: false,
+            frames: 60,
+            warmup: 5,
         }
     }
 }
@@ -119,6 +126,19 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String>
                 }
                 "out" | "output" => opts.out = Some(PathBuf::from(take_value()?)),
                 "wad" | "iwad" => opts.wad = Some(PathBuf::from(take_value()?)),
+                "frames" => {
+                    opts.frames = take_value()?
+                        .parse()
+                        .map_err(|_| "--frames expects a positive integer".to_string())?;
+                    if opts.frames == 0 {
+                        return Err("--frames must be at least 1".into());
+                    }
+                }
+                "warmup" => {
+                    opts.warmup = take_value()?
+                        .parse()
+                        .map_err(|_| "--warmup expects a non-negative integer".to_string())?;
+                }
                 other => return Err(format!("unknown option --{other}")),
             }
         } else if let Some(rest) = arg.strip_prefix("-res=") {
@@ -159,7 +179,7 @@ fn resolve_wad(explicit: Option<&PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path.clone());
     }
-    find_iwad().ok_or_else(|| {
+    crate::resolve_iwad_path(None).map_err(|_| {
         "no WAD found; pass --wad <path> or set DOOMWADDIR (expected testdata/wads/)".into()
     })
 }
@@ -351,6 +371,127 @@ pub fn run_render_demo_frame(args: &[String]) -> Result<(), String> {
         opts.height
     );
     write_frame(&renderer, &state.resources, &name, opts.out)
+}
+
+/// Benchmark software-renderer frame timings without touching golden hashes.
+///
+/// `--render-bench [<map>|largest] [--ui] [--frames N] [--warmup N] [render options]`
+pub fn run_render_bench(args: &[String]) -> Result<(), String> {
+    let (positional, opts) = parse_options(args)?;
+    let wad_path = resolve_wad(opts.wad.as_ref())?;
+    let wads = load_wads(&wad_path)?;
+    let maps = map_labels(&wads);
+    if maps.is_empty() {
+        return Err("no maps found in WAD".into());
+    }
+    let map_name = match positional.first().map(String::as_str) {
+        None | Some("largest") => {
+            let mut best = (maps[0].clone(), 0usize);
+            for name in &maps {
+                let count = wads.load_map(name).map(|m| m.line_defs.len()).unwrap_or(0);
+                if count > best.1 {
+                    best = (name.clone(), count);
+                }
+            }
+            best.0
+        }
+        Some(name) => name.to_string(),
+    };
+    if !maps.iter().any(|m| m == &map_name) {
+        return Err(format!(
+            "map {map_name} not found (available: {})",
+            maps.join(" ")
+        ));
+    }
+    let game_mode = crate::cli::detect_game_mode(Some(&wad_path), &wads);
+    let target = RenderTarget::new(opts.width, opts.height, opts.aspect);
+    let warmup = opts.warmup;
+    let frames = opts.frames;
+
+    let mut samples_ns: Vec<u64> = Vec::with_capacity(frames as usize);
+    let hash_label: String;
+    let hash_value: u64;
+    if opts.ui {
+        let settings = crate::app::SessionSettings {
+            target,
+            skill: Skill::Medium,
+            screenblocks: opts.screenblocks,
+            detail: opts.detail,
+            start_map: Some(map_name.clone()),
+            ..Default::default()
+        };
+        let mut session = crate::app::DoomSession::new(wads, game_mode, settings)?;
+        for _ in 0..warmup {
+            session.render_frame();
+        }
+        for _ in 0..frames {
+            let start = Instant::now();
+            session.render_frame();
+            samples_ns.push(start.elapsed().as_nanos() as u64);
+        }
+        hash_label = "frame_hash".to_string();
+        hash_value = session
+            .frame
+            .region_hash(0, 0, session.frame.width, session.frame.height);
+    } else {
+        let resources =
+            Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
+        let mut state = GameState::new(resources, game_mode, Skill::Medium);
+        state
+            .load_level(&wads, &map_name)
+            .map_err(|e| format!("failed to load {map_name}: {e}"))?;
+        let mut renderer = Renderer::new_with_target(
+            &state.resources,
+            ViewSettings {
+                screenblocks: opts.screenblocks,
+                detail: opts.detail,
+            },
+            target,
+        );
+        for _ in 0..warmup {
+            renderer.render_player_view(&state, 0);
+        }
+        for _ in 0..frames {
+            let start = Instant::now();
+            renderer.render_player_view(&state, 0);
+            samples_ns.push(start.elapsed().as_nanos() as u64);
+        }
+        hash_label = "frame_hash".to_string();
+        hash_value =
+            renderer
+                .screen
+                .region_hash(0, 0, renderer.screen.width, renderer.screen.height);
+    }
+    samples_ns.sort_unstable();
+    let min = *samples_ns.first().unwrap_or(&0) as f64 / 1_000_000.0;
+    let max = *samples_ns.last().unwrap_or(&0) as f64 / 1_000_000.0;
+    let median = samples_ns.get(samples_ns.len() / 2).copied().unwrap_or(0) as f64 / 1_000_000.0;
+    let p95_idx = ((samples_ns.len() * 95) / 100)
+        .saturating_sub(1)
+        .min(samples_ns.len().saturating_sub(1));
+    let p95 = samples_ns.get(p95_idx).copied().unwrap_or(0) as f64 / 1_000_000.0;
+    let mean = samples_ns.iter().map(|&v| v as f64).sum::<f64>()
+        / (samples_ns.len().max(1) as f64)
+        / 1_000_000.0;
+    let fps = if median > 0.0 {
+        1000.0 / median
+    } else {
+        f64::INFINITY
+    };
+    println!(
+        "render-bench map={map_name} mode={} {}x{} aspect={:?} screenblocks={} detail={} frames={frames} warmup={warmup}",
+        if opts.ui { "ui" } else { "world" },
+        opts.width,
+        opts.height,
+        opts.aspect,
+        opts.screenblocks,
+        opts.detail
+    );
+    println!(
+        "  min={min:.3} ms median={median:.3} ms p95={p95:.3} ms max={max:.3} ms mean={mean:.3} ms median_fps={fps:.1}"
+    );
+    println!("  {hash_label}=0x{hash_value:016x}");
+    Ok(())
 }
 
 #[cfg(test)]

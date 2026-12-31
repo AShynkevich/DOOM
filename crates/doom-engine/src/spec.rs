@@ -146,10 +146,12 @@ pub struct LightThinker {
 
 #[derive(Debug, Clone)]
 pub struct Button {
+    pub slot: usize,
     pub line: LineId,
     pub where_: u8,
     pub btexture: usize,
     pub timer: i32,
+    pub sound_org: Option<SoundOrigin>,
 }
 
 const SWITCHES: &[(&str, &str, i32)] = &[
@@ -1807,17 +1809,35 @@ impl GameState {
     }
 
     fn start_button(&mut self, line_id: LineId, where_: u8, btexture: usize) {
-        if self.buttons.iter().any(|b| b.line == line_id) {
+        if self
+            .buttons
+            .iter()
+            .any(|b| b.line == line_id && b.timer > 0)
+        {
             return;
         }
-        if self.buttons.len() >= MAXBUTTONS {
+        let Some(slot) = (0..MAXBUTTONS).find(|slot| {
+            !self
+                .buttons
+                .iter()
+                .any(|button| button.slot == *slot && button.timer > 0)
+        }) else {
+            // C calls I_Error("P_StartButton: no button slots left!");
+            // the panic-free engine keeps the switch texture changed.
             return;
-        }
+        };
+        let front_sector = self
+            .level
+            .as_ref()
+            .and_then(|level| level.lines.get(line_id.index()))
+            .and_then(|line| line.front_sector);
         self.buttons.push(Button {
+            slot,
             line: line_id,
             where_,
             btexture,
             timer: 35,
+            sound_org: front_sector.map(SoundOrigin::Sector),
         });
     }
 
@@ -1825,20 +1845,28 @@ impl GameState {
         if !use_again {
             self.level.as_mut().unwrap().lines[line_id.index()].special = 0;
         }
-        let (side_idx, line_special, front_sector) = {
+        let (side_idx, line_special) = {
             let level = self.level.as_ref().unwrap();
             let line = &level.lines[line_id.index()];
             let side_idx = match usize::try_from(line.side_num[0]) {
                 Ok(i) if i < level.sides.len() => i,
                 _ => return,
             };
-            (side_idx, line.special, line.front_sector)
+            (side_idx, line.special)
         };
         let sound = if line_special == 11 {
             SFX_SWTCHX
         } else {
             SFX_SWTCHN
         };
+        // C passes `buttonlist->soundorg` (slot 0), which is NULL until the
+        // first button press has been started and otherwise stays the first
+        // button's sector origin.
+        let switch_origin = self
+            .buttons
+            .iter()
+            .find(|b| b.slot == 0 && b.timer > 0)
+            .and_then(|b| b.sound_org);
         let (top, mid, bot) = {
             let s = &self.level.as_ref().unwrap().sides[side_idx];
             (s.top_texture, s.mid_texture, s.bottom_texture)
@@ -1863,28 +1891,31 @@ impl GameState {
             entries.push((id2, id1));
         }
         for (src, dst) in entries {
-            if top == src {
-                self.level.as_mut().unwrap().sides[side_idx].top_texture = dst;
-                if use_again {
-                    self.start_button(line_id, 0, src);
-                }
-                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
-                return;
+            let where_ = if top == src {
+                Some(0u8)
             } else if mid == src {
-                self.level.as_mut().unwrap().sides[side_idx].mid_texture = dst;
-                if use_again {
-                    self.start_button(line_id, 1, src);
-                }
-                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
-                return;
+                Some(1u8)
             } else if bot == src {
-                self.level.as_mut().unwrap().sides[side_idx].bottom_texture = dst;
-                if use_again {
-                    self.start_button(line_id, 2, src);
-                }
-                self.start_sound(front_sector.map(SoundOrigin::Sector), sound);
-                return;
+                Some(2u8)
+            } else {
+                None
+            };
+            let Some(where_) = where_ else {
+                continue;
+            };
+            // Exact C order: sound with slot-0 origin first, then texture
+            // update, then P_StartButton allocation.
+            self.start_sound(switch_origin, sound);
+            let side = &mut self.level.as_mut().unwrap().sides[side_idx];
+            match where_ {
+                0 => side.top_texture = dst,
+                1 => side.mid_texture = dst,
+                _ => side.bottom_texture = dst,
             }
+            if use_again {
+                self.start_button(line_id, where_, src);
+            }
+            return;
         }
     }
 
@@ -2646,21 +2677,24 @@ impl GameState {
                 side.texture_offset = side.texture_offset.wrapping_add(FRACUNIT);
             }
         }
-        let mut i = 0;
-        while i < self.buttons.len() {
-            if self.buttons[i].timer <= 0 {
-                self.buttons.remove(i);
+        for slot in 0..MAXBUTTONS {
+            let Some(i) = self
+                .buttons
+                .iter()
+                .position(|b| b.slot == slot && b.timer > 0)
+            else {
                 continue;
-            }
+            };
             self.buttons[i].timer -= 1;
             if self.buttons[i].timer == 0 {
                 let line_id = self.buttons[i].line;
                 let where_ = self.buttons[i].where_;
                 let btexture = self.buttons[i].btexture;
-                let (side_idx, front_sector) = {
-                    let line = &self.level.as_ref().unwrap().lines[line_id.index()];
-                    (usize::try_from(line.side_num[0]).ok(), line.front_sector)
-                };
+                let side_idx = self
+                    .level
+                    .as_ref()
+                    .and_then(|level| level.lines.get(line_id.index()))
+                    .and_then(|line| usize::try_from(line.side_num[0]).ok());
                 if let Some(side_idx) = side_idx {
                     let level = self.level.as_mut().unwrap();
                     if side_idx < level.sides.len() {
@@ -2670,13 +2704,11 @@ impl GameState {
                             1 => side.mid_texture = btexture,
                             _ => side.bottom_texture = btexture,
                         }
-                        self.start_sound(front_sector.map(SoundOrigin::Sector), SFX_SWTCHN);
                     }
                 }
+                self.start_sound(Some(SoundOrigin::ButtonExpiry(slot)), SFX_SWTCHN);
                 self.buttons.remove(i);
-                continue;
             }
-            i += 1;
         }
     }
 

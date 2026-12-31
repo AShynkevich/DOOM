@@ -1719,4 +1719,94 @@ mod tests {
         assert!(validate_modified_game(GameMode::Retail, &empty, true).is_ok());
         assert!(validate_modified_game(GameMode::Commercial, &empty, true).is_ok());
     }
+
+    #[test]
+    fn malformed_resolution_aspect_fit_and_config_ranges_are_safe() {
+        assert!(parse_resolution("800").is_err());
+        assert!(parse_resolution("0x600").is_err());
+        assert!(parse_resolution("800x0").is_err());
+        assert!(parse_resolution("-1x600").is_err());
+        assert!(parse_resolution("800x999999999999999999999999").is_err());
+        assert!(parse_aspect("bogus").is_err());
+        assert!(parse_args(&args(&["-aspect", "bogus"])).is_err());
+        assert!(parse_args(&args(&["-fit", "bogus"])).is_err());
+        assert!(parse_args(&args(&["-res", "bad"])).is_err());
+        assert!(parse_args(&args(&["-res", "800x600x"])).is_err());
+
+        let zero = Config {
+            screen_width: 0,
+            screen_height: 0,
+            screenblocks: -5,
+            detaillevel: -9,
+            mouse_sensitivity: -2,
+            sfx_volume: 99,
+            music_volume: -7,
+            max_fps: 100_000,
+            ..Config::default()
+        };
+        let settings = resolve_settings(
+            &parse_args(&args(&[])).unwrap(),
+            &zero,
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!(
+            (settings.width, settings.height),
+            (MIN_RENDER_WIDTH, MIN_RENDER_HEIGHT)
+        );
+        assert_eq!(settings.screenblocks, 3);
+        assert_eq!(settings.detail, 0);
+        assert_eq!(settings.mouse_sensitivity, 0);
+        assert_eq!(settings.sfx_volume, 15);
+        assert_eq!(settings.music_volume, 0);
+        assert_eq!(settings.max_fps, 1000);
+
+        // A lone -width keeps the config/default height.
+        let cfg = Config {
+            screen_width: 320,
+            screen_height: 200,
+            ..Config::default()
+        };
+        let settings = resolve_settings(
+            &parse_args(&args(&["-width", "1024"])).unwrap(),
+            &cfg,
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!((settings.width, settings.height), (1024, 200));
+
+        // -preset followed by -aspect applies both independently.
+        let settings = resolve_settings(
+            &parse_args(&args(&["-preset", "1920x1080", "-aspect", "pillarbox"])).unwrap(),
+            &cfg,
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!((settings.width, settings.height), (1920, 1080));
+        assert_eq!(settings.aspect, AspectPolicy::Pillarbox43);
+        assert_eq!(settings.screen_preset.as_deref(), Some("1920x1080"));
+    }
+
+    #[test]
+    fn response_file_errors_and_depth_limit() {
+        let tmp =
+            std::env::temp_dir().join(format!("doom-cli-response-errors-{}", std::process::id()));
+        let missing = tmp.join("missing.rsp");
+        assert!(expand_response_files(&args(&[&format!("@{}", missing.display())])).is_err());
+
+        let empty = tmp.join("empty.rsp");
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(&empty, "   \n\t  ").unwrap();
+        assert_eq!(
+            expand_response_files(&args(&[&format!("@{}", empty.display())])).unwrap(),
+            Vec::<String>::new()
+        );
+
+        let loop_a = tmp.join("a.rsp");
+        let loop_b = tmp.join("b.rsp");
+        fs::write(&loop_a, format!("@{}", loop_b.display())).unwrap();
+        fs::write(&loop_b, format!("@{}", loop_a.display())).unwrap();
+        assert!(expand_response_files(&args(&[&format!("@{}", loop_a.display())])).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
