@@ -5,7 +5,17 @@
 #   /out           (bind-mounted host tools/oracle/out)
 set -u
 
-WAD="${WAD:-/wads/DOOM.WAD}"
+if [ -z "${WAD:-}" ]; then
+    if [ -f /wads/DOOM.WAD ]; then
+        WAD=/wads/DOOM.WAD
+    else
+        WAD=/wads/doom.wad
+    fi
+fi
+if [ ! -f "$WAD" ]; then
+    echo "oracle: WAD not found: $WAD (expected /wads/DOOM.WAD or /wads/doom.wad; set WAD=...)" >&2
+    exit 2
+fi
 OUT_DIR="${OUT_DIR:-/out}"
 WORK_DIR="${WORK_DIR:-/work}"
 DEMOS=("$@")

@@ -1,22 +1,58 @@
 # Local test assets
 
-Put original DOOM WAD files here for local testing. **Do not commit them.**
+Put original DOOM WAD files here for local testing and the C oracle.
+**Do not commit them.** WADs and demos are copyrighted game data, and
+`.gitignore` excludes `testdata/wads/*.wad`, `testdata/wads/*.WAD`,
+`testdata/demos/*.lmp`, `testdata/generated/`, and root-level `*.lmp` /
+`*.dsg` recordings and saves.
+
+Recommended layout (uppercase filenames match common distribution names):
 
 ```text
 testdata/
   wads/
-    doom1.wad      # required for smoke/golden tests (shareware)
-    doom.wad       # optional (registered)
-    doomu.wad      # optional (Ultimate DOOM / retail)
-    doom2.wad      # optional (DOOM 2)
-    doom2f.wad     # optional (French DOOM 2)
-    plutonia.wad   # optional
-    tnt.wad        # optional
+    DOOM.WAD       # registered — required for oracle + full demo/render goldens
+    DOOM1.WAD      # optional (shareware)
+    DOOMU.WAD      # optional (Ultimate DOOM / retail)
+    DOOM2.WAD      # optional (DOOM 2 / commercial)
+    DOOM2F.WAD     # optional (French DOOM 2)
+    PLUTONIA.WAD   # optional
+    TNT.WAD        # optional
   demos/           # extracted/recorded .lmp files
-  generated/       # scratch output
+  generated/       # scratch output (previews, rendered frames)
 ```
 
-Use the lowercase filenames exactly as shown; the original game probes these
-names in `d_main.c:IdentifyVersion` (case-sensitive on Linux). Set
-`DOOM_TEST_WADS=/path/to/wads` to override the default `testdata/wads/`
-location. See `doc/rust-port-plan.md` for how these assets are used.
+## Asset discovery
+
+- **Cargo tests** scan `testdata/wads/` (or `$DOOM_TEST_WADS`) case-insensitively
+  for files with `.wad`/`.WAD` extension, sort the paths, and use the first
+  one. Uppercase `DOOM.WAD` sorts before lowercase names, so keep registered
+  `DOOM.WAD` there when running the full suite. Tests skip cleanly when the
+  directory has no WAD; `DOOM_TEST_WADS=/path/to/wads` overrides the default
+  location.
+- **Golden fixtures** in `tests/golden/doom_demos.txt` and
+  `tests/golden/render_frames.txt` were captured from registered `DOOM.WAD`
+  (DEMO1–3: E1M5 / E2M2 / E3M5). Registered `DOOM.WAD` is required for the C
+  oracle and for the demo/render golden expectations; other IWADs can have
+  different DEMO lumps/maps. See `tools/oracle/README.md`.
+- **Interactive window**: the original C `IdentifyVersion` probe order is used
+  inside each WAD search directory with lowercase names — `doom2f.wad`,
+  `doom2.wad`, `plutonia.wad`, `tnt.wad`, `doomu.wad`, `doom.wad`,
+  `doom1.wad`. macOS and Windows resolve these case-insensitively; on
+  case-sensitive Linux pass an uppercase `DOOM.WAD` explicitly with
+  `-iwad testdata/wads/DOOM.WAD` (or give it a lowercase `doom.wad`
+  name/symlink).
+- **Headless commands and oracle scripts**: headless commands without an
+  explicit WAD path scan `testdata/wads/` case-insensitively; the oracle
+  wrapper `tools/oracle/oracle.sh` prefers `testdata/wads/DOOM.WAD`, then
+  `testdata/wads/doom.wad`, or takes a host `WAD=/path/to/DOOM.WAD` override.
+  The container copies the selected file to lowercase `doom.wad` because the C
+  oracle probe is lowercase/case-sensitive. Demo `.lmp` files extracted or
+  recorded under `testdata/demos/` are gitignored.
+- **No binaries in git.** `testdata/wads/`, `testdata/demos/`, and
+  `testdata/generated/` are for local assets/scratch output only. Golden
+  fixtures under `tests/golden/` contain only small derived hashes and
+  synthetic PCM (no WAD bytes).
+
+See `doc/rust-port-plan.md` for how these assets are used and `README.md` for
+the full IWAD setup and CLI reference.

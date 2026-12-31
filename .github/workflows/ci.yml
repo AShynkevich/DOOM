@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_wad_oracle:
+        description: "Run the optional Docker C-oracle + WAD tests (requires the DOOM_WAD_URL repository secret)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }} / stable
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev
+
+      - name: Install Rust stable (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (warnings as errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests (WAD-dependent tests skip cleanly without a WAD)
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p doom --locked
+
+      - name: Upload release binary (Linux/macOS)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: doom-${{ runner.os }}-${{ runner.arch }}
+          path: target/release/doom
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release binary (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: doom-${{ runner.os }}-${{ runner.arch }}
+          path: target/release/doom.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  msrv:
+    name: MSRV (Rust 1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  # Optional manual job: runs the Docker C-oracle parity harness and the full
+  # WAD-dependent test suite. No copyrighted WAD is stored in the repository.
+  # To enable it:
+  #   1. Store a private/download URL for your registered DOOM.WAD as the
+  #      DOOM_WAD_URL repository secret (optionally set DOOM_WAD_SHA256 to the
+  #      expected SHA-256 hex digest).
+  #   2. Actions -> CI -> Run workflow, check "run_wad_oracle".
+  # Without DOOM_WAD_URL the job exits cleanly after logging that it skipped.
+  wad-oracle:
+    name: Optional C-oracle + registered WAD tests
+    if: github.event_name == 'workflow_dispatch' && inputs.run_wad_oracle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio build dependencies and curl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev curl
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch registered DOOM.WAD from secret URL (or skip)
+        id: wad
+        env:
+          DOOM_WAD_URL: ${{ secrets.DOOM_WAD_URL }}
+          DOOM_WAD_SHA256: ${{ secrets.DOOM_WAD_SHA256 }}
+        run: |
+          if [ -z "${DOOM_WAD_URL:-}" ]; then
+            echo "DOOM_WAD_URL secret is not configured; skipping WAD/oracle job."
+            echo "have_wad=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p testdata/wads
+          curl -fsSL "$DOOM_WAD_URL" -o testdata/wads/DOOM.WAD
+          if [ -n "${DOOM_WAD_SHA256:-}" ]; then
+            echo "${DOOM_WAD_SHA256}  testdata/wads/DOOM.WAD" | sha256sum -c -
+          fi
+          echo "have_wad=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run C oracle parity and Rust trace comparison
+        if: steps.wad.outputs.have_wad == 'true'
+        run: ./tools/oracle/oracle.sh all
+
+      - name: Run full workspace tests against the registered WAD
+        if: steps.wad.outputs.have_wad == 'true'
+        run: cargo test --workspace --locked
+
+      - name: Remove downloaded WAD
+        if: always()
+        run: rm -f testdata/wads/DOOM.WAD

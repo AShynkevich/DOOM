@@ -1,0 +1,398 @@
+# Rust DOOM — a faithful Linux Doom 1.10 port
+
+This repository contains a from-scratch Rust port of **Linux Doom 1.10** for
+Linux, macOS, and Windows. Gameplay, the 8-bit palette-indexed software
+renderer, demo playback/recording, saves, sound effects, and WAD handling are
+ported to match the original C release tic-for-tic and frame-for-frame. The
+original C sources remain untouched in [`linuxdoom-1.10/`](linuxdoom-1.10/) as
+the reference oracle; `README.TXT` is the original 1997 release note.
+
+The port adds a cross-platform window/audio/network layer (winit, softbuffer,
+cpal, UDP), true high-resolution and widescreen software rendering, 35 Hz
+simulation with presentation up to 120 Hz, and Rust-Rust UDP multiplayer.
+The code is licensed under GPL-2.0-only; see [`LICENSE.TXT`](LICENSE.TXT).
+
+Further reading:
+
+- [`doc/known-differences.md`](doc/known-differences.md) — release known
+  differences and limits versus the C original.
+- [`doc/manual-checks.md`](doc/manual-checks.md) — manual release verification
+  checklist for Linux, macOS, and Windows.
+- [`tools/oracle/README.md`](tools/oracle/README.md) — Docker C-oracle parity
+  harness and trace comparison.
+- [`testdata/README.md`](testdata/README.md) — local WAD/demo asset layout.
+- [`doc/rust-port-plan.md`](doc/rust-port-plan.md) — architecture, milestones,
+  and parity notes.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/doom-core/` | Platform-independent core: Q16.16 fixed point, BAM/trig tables, RNG, WAD/map parsing, generated state/mobj/sound tables |
+| `crates/doom-engine/` | Simulation, renderer, UI, saves/demos, specials/AI, sound mixer, multiplayer protocol/scheduler |
+| `crates/doom-platform/` | Window/input/pacing, softbuffer presenter, cpal audio, UDP transport, per-OS paths/config |
+| `crates/doom/` | The `doom` binary: CLI, app loop, net runtime, headless render/preview commands |
+| `tools/oracle/` | Docker-based C oracle harness, trace comparator, and sound-mixer golden generator |
+| `tools/codegen/` | Generators for the large C-derived Rust tables |
+| `linuxdoom-1.10/` | Original C reference sources (unmodified) |
+| `tests/golden/` | Small deterministic trace/hash and synthetic PCM fixtures |
+| `testdata/` | Local IWAD/demo/generated folders (gitignored game data) |
+
+## Prerequisites
+
+Rust **stable** with edition 2024 support; the minimum supported Rust version
+(MSRV) is **1.88**. Install via [rustup](https://rustup.rs) if needed.
+
+| OS | Build prerequisites | Runtime notes |
+|---|---|---|
+| **Linux** | `pkg-config` and ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora, `alsa-lib` on Arch) plus a C linker (`build-essential`/`gcc`) | ALSA, PipeWire, or PulseAudio for sound. X11 or Wayland client libraries are loaded dynamically by `winit`; no X11/OSS development headers or `sndserver` are required |
+| **macOS** | Xcode Command Line Tools (`xcode-select --install`) | CoreAudio is provided by the OS |
+| **Windows** | Visual Studio Build Tools with the **Desktop development with C++** workload (MSVC compiler and Windows SDK) | WASAPI audio is provided by the OS |
+
+Linux examples:
+
+```sh
+# Debian / Ubuntu
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev
+# Fedora
+sudo dnf install -y gcc pkgconf-pkg-config alsa-lib-devel
+# Arch
+sudo pacman -S --needed base-devel pkgconf alsa-lib
+```
+
+## Build, run, and verify
+
+```sh
+# Release build (binary: target/release/doom, or doom.exe on Windows)
+cargo build --release -p doom --locked
+
+# Run without installing
+cargo run --release -p doom -- --help
+cargo run --release -p doom -- -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 -res 800x600
+```
+
+The workspace dev profile uses `opt-level = 2`, so `cargo run -p doom --` (with
+debug assertions) is also smooth for the software renderer. On Windows the
+built executable is `target\release\doom.exe`.
+
+Verification commands:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# Sound-mixer golden check (synthetic PCM, no WAD needed)
+cargo test -p doom-engine --lib sound::
+
+# C-oracle demo parity (Docker required; registered DOOM.WAD required)
+./tools/oracle/oracle.sh all
+# optional explicit WAD path (uppercase or lowercase filename)
+WAD=/path/to/DOOM.WAD ./tools/oracle/oracle.sh all
+
+# Regenerate the sndserv mixer fixture (writes atomically, prints sha256)
+./tools/oracle/oracle.sh audio-golden
+```
+
+Expected oracle output is `MATCH` for DEMO1–DEMO3 on every compared trace field
+(see `tools/oracle/README.md`). WAD-dependent cargo tests skip cleanly when no
+IWAD is present.
+
+## IWADs and test assets
+
+You must supply your own legally obtained Doom IWAD; no WAD or demo files are
+included or committed.
+
+- Place a registered **`DOOM.WAD`** in `testdata/wads/` for local tests and the
+  C oracle. Optional IWADs (`DOOM1.WAD` shareware, `DOOMU.WAD`, `DOOM2.WAD`,
+  `DOOM2F.WAD`, `PLUTONIA.WAD`, `TNT.WAD`) may sit alongside it.
+- `DOOM_TEST_WADS=/path/to/wads` overrides `testdata/wads/` for cargo tests.
+- `DOOMWADDIR=/path/to/wads` overrides the interactive IWAD search path.
+- `-iwad <file|dir>` selects a specific IWAD file or directory to search before
+  the standard locations (a bare `.wad` argument is also accepted).
+- Per-OS data directories are searched too; see
+  [Platform paths and search order](#platform-paths-and-search-order).
+
+Asset discovery details:
+
+- **Tests** scan `testdata/wads/` (or `$DOOM_TEST_WADS`) case-insensitively for
+  `.wad`/`.WAD` files, sort paths, and use the first one. `DOOM.WAD` sorts first;
+  the demo/render golden fixtures in `tests/golden/` target the registered
+  `DOOM.WAD` DEMO1–DEMO3 (E1M5 / E2M2 / E3M5). Use registered `DOOM.WAD` for
+  the full golden suite; WAD-independent tests still run without it.
+- **Interactive IWAD probing** follows the original C `IdentifyVersion` order
+  using lowercase probe names: `doom2f.wad`, `doom2.wad`, `plutonia.wad`,
+  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad`. macOS and Windows resolve
+  these case-insensitively; on case-sensitive Linux an uppercase `DOOM.WAD`
+  should be passed with `-iwad testdata/wads/DOOM.WAD` (or given a lowercase
+  `doom.wad` name/symlink).
+- **Headless convenience commands** (`--wad-info`, previews, `--render-frame`,
+  etc.) with no WAD argument scan `$DOOMWADDIR`, the current directory,
+  `testdata/wads/` in the current directory, the executable directory, and the
+  repository `testdata/wads/` case-insensitively with the same priority order.
+- **Oracle scripts** require a registered WAD. `tools/oracle/oracle.sh`
+  prefers `testdata/wads/DOOM.WAD` and falls back to lowercase
+  `testdata/wads/doom.wad`; override with `WAD=/path/to/DOOM.WAD`. The wrapper
+  bind-mounts the selected file as `/wads/DOOM.WAD` and the container copies it
+  to lowercase `doom.wad` because the C probe is case-sensitive.
+- **Never commit WADs or demos.** `.gitignore` excludes `testdata/wads/*.wad`,
+  `testdata/wads/*.WAD`, `testdata/demos/*.lmp`, `testdata/generated/`, and
+  root-level `*.lmp` / `*.dsg` recordings and saves.
+
+## Controls
+
+Default bindings follow the original Linux Doom `.doomrc` defaults and can be
+changed in the config file or Options menu.
+
+| Action | Default |
+|---|---|
+| Move forward / back, turn left / right | Arrow keys |
+| Strafe modifier | Right Alt (hold + arrows) |
+| Strafe left / right | `,` / `.` |
+| Run | Right Shift |
+| Fire | Right Ctrl or left mouse button |
+| Use / open | Space |
+| Mouse | Relative X turns; left button fires, middle button strafes, right button moves forward (C defaults) |
+| Pause | `Pause` key (toggles pause; broadcast to peers in a netgame) |
+| Menu | `Esc` opens/closes the main menu; arrows navigate, `Enter` activates, `Backspace`/`Esc` backs out |
+| Screen size | `-` / `=` (in level view) |
+
+Function keys and modern shortcuts:
+
+| Key | Action |
+|---|---|
+| `F1` | Help / Read This |
+| `F2` | Save game menu (6 slots) |
+| `F3` | Load game menu (6 slots) |
+| `F4` | Sound options menu |
+| `F5` | Toggle low-detail rendering |
+| `F6` | QuickSave immediately to the dedicated quick slot (`doomsav6.dsg`) |
+| `F7` | End game (confirm) |
+| `F8` | Toggle on-screen messages |
+| `F9` | QuickLoad immediately from the quick slot |
+| `F10` | Quit confirmation |
+| `F11` | Cycle gamma correction (C parity) |
+| `F12` | Spy mode: cycles the viewed player in multiplayer co-op; single-player shows a message; disabled in deathmatch |
+| `Tab` | Toggle automap in a level |
+| `Alt+Enter` | Toggle windowed / borderless fullscreen |
+| `Alt+M` | Toggle relative mouse capture (also `-nocapture` at startup) |
+
+While the automap is open: `F` toggles follow mode (when off, arrow keys pan),
+`G` toggles grid, `0` toggles big-map zoom, `M` places a mark, `C` clears
+marks, `-`/`=` zoom, and typing `IDDT` cycles line/thing reveal. In follow mode
+the movement keys still drive the player.
+
+Save-description entry accepts uppercase text, spaces, `-`, and `=`; `Enter`
+confirms and `Esc` cancels.
+
+## Command-line reference
+
+Run `doom --help` (or `-?`/`-h`) for the built-in summary. Options are
+case-insensitive, accept one or two leading dashes, and accept `-flag=value`
+form as well as `-flag value`. A bare `.wad` positional argument is treated as
+the IWAD. `@file` response files are expanded recursively before any command
+runs (whitespace-separated tokens, double quotes for paths with spaces, nesting
+depth limit 8).
+
+### Interactive / startup flags
+
+| Flag | Description |
+|---|---|
+| `-iwad <file\|dir>` | Explicit IWAD file or directory to search first |
+| `-file <pwad>...` | Load PWADs after the IWAD (C parity: shareware rejects `-file`; registered IWAD must pass C's 23-lump check; a missing PWAD warns and continues) |
+| `-warp <map>` / `-warp <ep> [map]` | Start map: label (`E1M1`, `MAP07`) or numeric (`-warp 2 3` = E2M3, `-warp 7` = MAP07 on commercial). Clamped like C `G_InitNew` |
+| `-episode <N>` | Start episode 1-based (retail 1–4, registered 1–3, shareware 1); clamped |
+| `-skill <1-5>` | 1 = baby, 2 = easy, 3 = medium, 4 = hard, 5 = nightmare |
+| `-nomonsters` | No monsters (`-nomonsters` C parity) |
+| `-fast` | Fast monsters (C parity) |
+| `-respawn` | Respawning monsters (C parity) |
+| `-turbo [scale]` | Turbo movement percentage; no argument = 200, clamped to 10–400, C `atoi` parsing |
+| `-config <path>` | Use a specific `.doomrc`-format config file |
+| `-loadgame <slot\|path>` | Load a save at startup: a path (existing file, contains a path separator, or ends in `.dsg`) or a slot digit resolved via the save search order |
+| `-record <name>` | Record a demo to `<name>.lmp` in the current directory |
+| `-maxdemo <N>` | Demo recording buffer size in KiB (default 128 KiB = C `0x20000`) |
+| `-playdemo <name>` | Play a demo lump (e.g. `DEMO1`) or `.lmp` file; single-player demos only |
+| `-timedemo <name>` | Run a demo synchronously, bypassing rendering/vsync; prints C-style `Error: timed N gametics in M realtics` and exits 255 |
+| `-res <WxH>` / `-resolution <WxH>` | Internal render resolution |
+| `-width <W>` / `-w <W>`, `-height <H>` | Internal render width/height (clamped 64–3840 × 48–2160) |
+| `-preset <name>` | Named resolution preset (see below) |
+| `-2` / `-3` / `-4` | Legacy C screen multipliers, mapped to internal resolutions 640×400 / 960×600 / 1280×800 |
+| `-aspect <widescreen\|pillarbox>` | Widescreen extends horizontal FOV; pillarbox keeps 4:3 framing (aliases: `wide`/`fov`/`extend`, `4:3`/`43`/`classic`/`pillarbox43`) |
+| `-fit <fit\|integer\|stretch>` | Presentation scaling mode (aliases: `aspect`/`letterbox`, `int`/`pixel`, `fill`) |
+| `-fullscreen` / `-fs` | Start in borderless fullscreen (accepts `=1`/`=0`); `-windowed` forces windowed |
+| `-screenblocks <3-11>` | Status-bar/screen-size blocks (default 9; 11 hides the status bar) |
+| `-detail <0-2>` | Detail level (0 normal, 1/2 low-detail; F5 toggles) |
+| `-maxfps <0-1000>` | Presentation rate cap (default 120, capped by monitor refresh; 0 = uncapped) |
+| `-interpolate[=bool]` / `-nointerpolate` | Enable/disable presentation-only camera and sector-height interpolation (enabled by default) |
+| `-show_messages <bool>` | Show pickup/status messages |
+| `-mouse_sensitivity <0-9>` | Mouse sensitivity (clamped) |
+| `-sfx_volume <0-15>` / `-music_volume <0-15>` | Sound/music volume (clamped; music is a dummy backend as in C) |
+| `-nosound` | Disable audio output (simulation sound/RNG behavior is unchanged) |
+| `-nocapture` | Start with relative mouse capture off |
+
+Resolution presets (`-preset`, case-insensitive; `16:10-` prefix accepted):
+`320x200` (parity baseline), `640x400`, `800x600`, `1024x768`, `1280x720`,
+`1920x1080`, `1280x800`, `1440x900`, plus aliases such as `720p`, `1080p`,
+`16:10`, `wxga`, `wxga+`, `classic`, `svga`, `xga`, `hd`, `fhd`. Unknown
+presets are an error.
+
+### Multiplayer flags
+
+| Flag | Description |
+|---|---|
+| `-net <player 1-4> <host>...` | Start a network game. Player number is 1-based console player; remote hosts (excluding self) are `host` or `host:port`, at least one and at most 4 total nodes |
+| `-port <N>` | Local UDP port (non-zero; default 5029). Also the default port for bare host names |
+| `-dup <1-9>` | Tic duplication factor (clamped 1–9) |
+| `-extratic` | Send an extra tic per packet (C parity) |
+| `-deathmatch` / `-altdeath` | Deathmatch / altdeath (otherwise co-op) |
+| `-timer <minutes>` | Deathmatch level time limit in minutes |
+| `-avg` | Use the classic 20-minute deathmatch timer when `-timer` is absent |
+
+`-net` cannot be combined with `-playdemo`, `-timedemo`, `-loadgame`, or
+`-record`. Player 1 is the setup leader: its skill/map/mode/timer/ticdup
+settings are negotiated during the `RDSU` setup handshake (30 s timeout) and
+applied by all peers. Example for two local windows:
+
+```sh
+cargo run --release -p doom -- -nosound -nocapture -port 5028 -net 1 127.0.0.1:5029 -warp E1M1 -deathmatch -timer 1
+cargo run --release -p doom -- -nosound -nocapture -port 5029 -net 2 127.0.0.1:5028 -warp E1M1 -deathmatch -timer 1
+```
+
+This is a Rust-Rust protocol only (see `doc/known-differences.md`).
+
+### Accepted legacy / no-op flags
+
+`-devparm`, `-nodraw`, `-noblit`, `-debugfile`, `-cdrom`, `-shdev`, `-regdev`,
+`-comdev` are parsed and ignored. `-statcopy [value]` and `-wart [a b]` consume
+their optional/expected arguments and are ignored. Unknown options fail with
+`Error: unknown option -...` and exit code 255.
+
+## Headless commands
+
+These commands never open a window or audio device. Fatal errors print
+`Error: ...` to stderr and exit with code **255** (matching C `I_Error`);
+success exits 0.
+
+| Command | Description |
+|---|---|
+| `--wad-info [<wad>]` | Print WAD source/lump summary and map labels (`status` is a legacy alias that also prints a status line) |
+| `--validate-maps [<wad>]` | Parse and validate every map lump |
+| `--spawn-preview <map> [<wad>]` | Load a map, spawn things, run 35 tics, print summary |
+| `--map-preview <map> [<wad>] [<out.bmp>]` | Write a 1000×1000 top-down BMP (default `testdata/generated/<map>.bmp`) |
+| `--walk-preview <map> [<wad>] [<out.bmp>]` | Simulate forward movement and write a map/trail BMP |
+| `--shoot-preview <map> [<wad>] [<out.bmp>]` | Spawn a target, fire the pistol, write a BMP |
+| `--monster-preview <map> [<wad>] [<out.bmp>]` | Spawn a possessed, simulate 250 tics, write a BMP |
+| `--play-demo <DEMO1\|file.lmp> [<wad>]` | Play a single-player demo and print tic count and final trace hash |
+| `--render-frame <map> [options]` | Render one first-person frame (world only, or `--ui` composited HUD/UI) to BMP |
+| `--render-demo-frame <DEMO1\|file.lmp> [options]` | Render one frame at `--tic N` during demo playback to BMP |
+| `--render-bench <map> [options]` | Headless software-renderer benchmark; prints timing/throughput summary (no window/audio) |
+
+Options for `--render-frame` / `--render-demo-frame`:
+`--wad <wad>` (`--iwad`), `--preset <name>`, `--width W` (`--w`),
+`--height H` (`--h`), `--aspect widescreen|pillarbox`, `--screenblocks N`
+(`--blocks`, 3–11), `--detail 0|1|2`, `--tic N`, `--out <out.bmp>` (`--output`),
+`--ui` (`--hud`; `--render-frame` only). The legacy `-res=WxH`, `-preset=NAME`,
+`-preset NAME`, and `-2`/`-3`/`-4` spellings are also accepted by these two
+commands. Without `--out`, output goes to `testdata/generated/`. Each render
+prints `view_hash` and `frame_hash`.
+
+`--render-bench` options (release M7):
+`--render-bench <map> [--wad <wad>] [--preset <name>] [--width W --height H]
+[--aspect widescreen|pillarbox] [--screenblocks N] [--frames N] [--warmup N]
+[--mode world|ui]`. Use `--frames`/`--warmup` to measure steady-state frame
+time at a chosen resolution and `--mode ui` to include HUD/UI compositing.
+
+Examples:
+
+```sh
+cargo run --release -p doom -- --wad-info testdata/wads/DOOM.WAD
+cargo run --release -p doom -- --play-demo DEMO1 testdata/wads/DOOM.WAD
+cargo run --release -p doom -- --render-frame E1M1 --ui --preset 1280x720 --screenblocks 9 --out testdata/generated/E1M1-hud.bmp
+cargo run --release -p doom -- --render-demo-frame DEMO1 --tic 60 --preset 800x600 --out testdata/generated/demo1-60.bmp
+cargo run --release -p doom -- --render-bench E1M1 --preset 1920x1080 --frames 300 --warmup 30 --mode world
+cargo run --release -p doom -- -timedemo DEMO1 -nodraw   # expect "Error: timed N gametics in M realtics", exit 255
+```
+
+## Configuration, saves, and demos
+
+### Config file
+
+The config uses the original `.doomrc` `key value` text format (tabs or
+spaces, LF or CRLF, `#`/`;` comments, C-style decimal/hex/octal integers).
+CLI flags override config values; on clean quit the resolved settings are
+written back. Unknown keys (for example `chatmacroN`, `sndserver`, `mousedev`)
+are preserved verbatim when the file is rewritten.
+
+Recognized keys: `mouse_sensitivity`, `sfx_volume`, `music_volume`,
+`show_messages`, `key_right`, `key_left`, `key_up`, `key_down`,
+`key_strafeleft`, `key_straferight`, `key_fire`, `key_use`, `key_strafe`,
+`key_speed`, `use_mouse`, `mouseb_fire`, `mouseb_strafe`, `mouseb_forward`,
+`screenblocks`, `detaillevel`, `snd_channels`, `usegamma` (0–4), and the
+port's `screen_width`, `screen_height`, `fullscreen`, `fit`, `aspect`,
+`widen`, `max_fps`, `interpolate`.
+
+Defaults: 320×200, `fit`, `widescreen`, windowed, `max_fps` 120,
+`interpolate` on, `screenblocks` 9, `detaillevel` 0, mouse sensitivity 5,
+SFX/music volume 8, `snd_channels` 3, gamma 0, arrows + C key/mouse bindings.
+
+### Saves
+
+- Six menu slots: `doomsav0.dsg` … `doomsav5.dsg` (F2 Save / F3 Load).
+- Dedicated quick slot 6: `doomsav6.dsg` (F6 QuickSave / F9 QuickLoad; hidden
+  from the normal slot lists). Save from a netgame broadcasts the slot to peers.
+- Native format is `RDOOMSV2` (description, metadata, CRC32, full state);
+  `RDOOMSV1` saves remain loadable. Raw C Linux Doom 1.10 `.dsg` saves are
+  imported read-only (C format quirks/omissions are mirrored; see
+  `doc/known-differences.md`). Loading is validated and non-panicking; bad
+  saves produce `Error:` and exit 255 on startup or show an error in-game.
+- Loading checks the current directory for legacy `doomsavN.dsg` first, then
+  the native save directory. Slot paths and `-loadgame` behavior follow the
+  table below.
+
+### Demo recording/playback
+
+- `-playdemo <DEMO1|file.lmp>` plays a single-player demo lump or `.lmp` file;
+  multi-player/netgame demos are rejected.
+- `-record <name>` writes a version-110 demo (C tic-command quantization and
+  read-back, `-maxdemo` buffer reserve) to `<name>.lmp` in the current
+  directory.
+- `-timedemo <name>` runs synchronously for benchmarking and terminates with
+  C's `Error: timed N gametics in M realtics` message and exit code 255.
+- `-playdemo`/`-record`/`-timedemo` cannot be used with `-net`.
+
+## Platform paths and search order
+
+| Item | Linux | macOS | Windows |
+|---|---|---|---|
+| Config dir | `$XDG_CONFIG_HOME/doom/` (else `~/.config/doom/`); if `~/.doomrc` exists it takes precedence for read/write | `~/Library/Application Support/DOOM/` | `%APPDATA%\DOOM\` |
+| Config file | `doomrc` in config dir, or legacy `~/.doomrc` (or `-config <path>`) | `.../DOOM/doomrc` | `%APPDATA%\DOOM\doomrc` |
+| Data dir (WADs) | `$XDG_DATA_HOME/doom/` (else `~/.local/share/doom/`) | `~/Library/Application Support/DOOM/` | `%LOCALAPPDATA%\DOOM\` (falls back to `%APPDATA%\DOOM\`) |
+| Save dir | data dir (flat `doomsavN.dsg`) | `~/Library/Application Support/DOOM/saves/` | `%LOCALAPPDATA%\DOOM\saves\` |
+| Legacy saves | `$PWD/doomsavN.dsg` (preferred on load if present) | same cwd fallback | same cwd fallback |
+
+Resolution rules:
+
+- **Config**: explicit `-config <path>`, otherwise on Linux an existing
+  `~/.doomrc`, otherwise the native config path. Parent directories are created
+  on save.
+- **Saves on load**: if `$PWD/doomsavN.dsg` exists it wins over the native save
+  path; otherwise the native save directory is used. New saves are written to
+  the native save directory.
+- **IWAD search**: explicit `-iwad <file>` (any filename) or `-iwad <dir>`
+  (searched first); otherwise directories in order `$DOOMWADDIR`, current
+  directory, executable directory, per-OS data directory, probing the C
+  `IdentifyVersion` order `doom2f.wad`, `doom2.wad`, `plutonia.wad`,
+  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad` (case-sensitive lowercase
+  names on Linux; see [IWADs and test assets](#iwads-and-test-assets)).
+- Headless commands without a WAD path additionally check
+  `./testdata/wads/` and the build-time repository `testdata/wads/`
+  case-insensitively.
+
+## Exit codes and errors
+
+- `0`: success (including normal window close/quit).
+- `255`: fatal CLI/engine/save/WAD error, or the expected `-timedemo`
+  completion message. Fatal panics are routed through the same path.
+- All fatal messages start with `Error: ` on stderr.
+- Audio device failure is non-fatal: a warning is printed and the game
+  continues silently.

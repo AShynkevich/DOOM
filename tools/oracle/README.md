@@ -15,7 +15,7 @@ tools/oracle/
   Dockerfile                  Debian bookworm + 32-bit i686 cross toolchain + qemu-user
   build.sh                    copies/patch sources inside image, builds static i386 oracle
   run_demo.sh                 extracts demos from WAD, runs -timedemo -nodraw for each demo
-  oracle.sh                   host-side convenience wrapper (build/run/rust-trace/compare)
+  oracle.sh                   host-side convenience wrapper (build/run/rust-trace/compare/audio-golden)
   extract_demos.py            extracts DEMO1..DEMO3 raw lumps to demo1.lmp...
   compare_traces.py           per-field C vs Rust trace comparator
   overlay/
@@ -59,7 +59,16 @@ From the repository root:
 ./tools/oracle/oracle.sh audio-golden
 # or all trace steps:
 ./tools/oracle/oracle.sh all
+
+# Use a WAD outside testdata/wads/ (or when only lowercase doom.wad exists):
+WAD=/path/to/DOOM.WAD ./tools/oracle/oracle.sh all
 ```
+
+`oracle.sh` resolves the host WAD as `$WAD` if set, otherwise
+`testdata/wads/DOOM.WAD`, then `testdata/wads/doom.wad`; it fails with a clear
+message if none exists. The selected file is bind-mounted into the container as
+`/wads/DOOM.WAD`, so either host filename works. `all` checks for the WAD before
+building the image. `build` does not need a WAD.
 
 Raw Docker invocation if preferred:
 
@@ -71,9 +80,11 @@ docker run --rm \
   doom-oracle demo1 demo2 demo3
 ```
 
-`run_demo.sh` copies `/wads/DOOM.WAD` to `/work/doom.wad` (the C
-`IdentifyVersion` probe is lowercase/case-sensitive on Linux) and extracts
-`DEMO1..DEMO3` lumps to `/work/demo1.lmp..demo3.lmp` before running:
+`run_demo.sh` accepts `/wads/DOOM.WAD` (preferred) or `/wads/doom.wad` (and a
+container-side `WAD` env override), copies the selected file to
+`/work/doom.wad` (the C `IdentifyVersion` probe is lowercase/case-sensitive on
+Linux), and extracts `DEMO1..DEMO3` lumps to `/work/demo1.lmp..demo3.lmp`
+before running:
 
 ```sh
 cd /work
@@ -262,13 +273,23 @@ stereo signed-16-bit PCM (11,025 Hz, 512 frames/block = 24,576 bytes) covering
 overlapping channels, pan/volume/pitch extremes, duplicate `sfx_pistol`
 replacement, oldest-channel preemption, decay/padding and later slot reuse.
 
-Regenerate and check:
+Regenerate and check (use `shasum -a 256` on macOS or `sha256sum` on Linux;
+`oracle.sh audio-golden` selects whichever tool is available and prints the
+digest):
 
 ```sh
 ./tools/oracle/oracle.sh audio-golden
-shasum -a 256 tests/golden/audio_mixer.pcm
+shasum -a 256 tests/golden/audio_mixer.pcm    # macOS
+sha256sum tests/golden/audio_mixer.pcm        # Linux
 # expected: 570ece2d3978831dec26ca5831325b672e523c1ebd79b74f2a05454ed7626cde
 ```
+
+`audio-golden` writes the harness output to a temporary file in
+`tests/golden/` and atomically moves it over `audio_mixer.pcm` only after the
+Docker/qemu harness succeeds and produces a non-empty file. If the harness
+fails (for example Docker is unavailable), the existing fixture is left
+untouched. The expected fixture size is 24,576 bytes (12 × 512 stereo i16
+frames) and the digest above is checked by the command output.
 
 `crates/doom-engine/src/sound.rs` (`mixer_matches_sndserv_golden_buffers`)
 replays the same command schedule and synthetic clip data through the Rust
@@ -342,26 +363,42 @@ Parity bugs found and fixed while cross-checking against the C oracle:
 Traces are byte-for-byte identical across repeated C oracle runs, and Rust
 trace output matches the golden demo playback path.
 
-## Blockers / limitations
+## Scope and limitations
 
-- The renderer trace covers the world view only (`R_RenderPlayerView`):
-  no status bar/HUD/menus/automap/wipe/intermission rendering, no damage or
-  item palette shifts, and PPM dumps use base `PLAYPAL` palette 0. The
-  default oracle view is `screenblocks=11` fullscreen (`320x200+0+0`);
+- The renderer trace covers the world view only (`R_RenderPlayerView`) at
+  320×200: no status bar/HUD/menus/automap/wipe/intermission rendering, no
+  damage or item palette shifts, and PPM dumps use base `PLAYPAL` palette 0.
+  The default oracle view is `screenblocks=11` fullscreen (`320x200+0+0`);
   `ORACLE_SCREENBLOCKS=10` renders the `320x168+0+0` world viewport without
-  its status-bar strip.
-- M4 models the status-bar and sound `M_Random` streams for demo parity and
-  plays sound effects through in-process cpal; Linux Doom's music backend is a
-  dummy state/no-output stub as in the C reference, and intermission/finale/
-  wipe UI sound/RNG parity outside the demo play path remains M5 polish.
-- Exotic AI actions outside DEMO1–3 coverage (BossBrain/spawn cubes, some
-  Vile interactions) are simplified; core DEMO1–3 behavior is verified exact.
-  Tracked for the M5/M7 parity passes.
+  its status-bar strip. UI layers, high-resolution modes, widescreen framing,
+  interpolation, and automap output are verified by Rust golden/unit tests
+  and the manual checklist (`doc/manual-checks.md`), not by C frame hashes.
+- Registered IWAD required: the oracle probes `/wads/DOOM.WAD` (then
+  `/wads/doom.wad`) inside the container. Place the registered file as
+  `testdata/wads/DOOM.WAD` (preferred) or lowercase `doom.wad`, or pass
+  `WAD=/path/to/DOOM.WAD` to `oracle.sh`. DEMO1–3 are extracted from that WAD;
+  the golden hashes in this document and `tests/golden/` were captured with
+  registered `DOOM.WAD`. No WAD or demo files are committed.
+- The C oracle models the status-bar and sound `M_Random` streams and matches
+  full `hash`/`rnd` for DEMO1–3; the port plays sound effects through
+  in-process cpal while Linux Doom's music backend remains a dummy
+  state/no-output stub as in the C reference. UI/intermission/finale/wipe
+  parity (including exact wipe `M_Random`, switch sound-origin quirk, cast
+  attack-sound table, and fast-history save persistence) is covered by the
+  Rust test suite.
+- Exotic AI actions and obscure `p_spec`/edge cases outside DEMO1–3 coverage
+  (BossBrain/spawn cubes, Vile interactions, etc.) were completed in M5 and
+  are covered by Rust synthetic parity/unit tests
+  (`crates/doom-engine/tests/parity_m5.rs` and engine tests); the C oracle
+  trace remains the canonical DEMO1–3 check.
+- Multiplayer, save import, and high-resolution rendering are not part of the
+  C oracle harness; they are verified by the workspace tests (`netgame.rs`,
+  `demo_save.rs`, `render.rs`) and manual checks. The commands listed above
+  are the complete oracle interface; no additional oracle harnesses are
+  needed for the M7 release gates.
 - Xvfb/real X11 is not used: original `i_video.c` needs 8-bit PseudoColor Xvfb
   plus obsolete `errnos.h`/XShm headers, so headless platform stubs are used
   instead.
-- The available IWAD is `testdata/wads/DOOM.WAD` (registered); DEMO1-3 are
-  extracted. Other IWADs (shareware/commercial) are not present here.
 - The C originals are patched only inside the Docker image copy for the
   documented demo-version/`sprnames`/trace-hook reasons; `linuxdoom-1.10/`
   remains untouched.
