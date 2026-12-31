@@ -1860,6 +1860,9 @@ impl DoomSession {
                 .copy_from_slice(&self.renderer.screen.pixels);
             overlay_changed_logical(&self.ui_base, &self.ui_fb, &mut self.frame, &self.renderer);
         }
+        // Widescreen HUD: continue the classic border flat beside the
+        // centered 4:3 status bar instead of leaving bare black flanks.
+        self.fill_status_bar_flanks();
 
         if wipe_started && high_res {
             let prev = prev_frame_pixels.as_deref().unwrap_or(&self.frame.pixels);
@@ -1996,6 +1999,62 @@ impl DoomSession {
                 }
                 let lx = ((tx.saturating_sub(cx)) * 320 / cw) & 63;
                 screen.pixels[row + tx] = flat[flat_row + lx];
+            }
+        }
+    }
+
+    /// Fill the side flanks beside the centered 4:3 status bar in widescreen
+    /// modes with the same tiled border flat used around the reduced view
+    /// (`FLOOR7_2`/`GRNROCK`).  Leaves classic 4:3 and pillarbox framing alone.
+    fn fill_status_bar_flanks(&mut self) {
+        if self.ui.screen != GameScreen::Level {
+            return;
+        }
+        if self.ui.screenblocks == 11 && !self.ui.automap_active {
+            return;
+        }
+        if self.renderer.aspect_policy != AspectPolicy::Widescreen || self.renderer.extra_width <= 0
+        {
+            return;
+        }
+        let flat_name = if self.state.game_mode == GameMode::Commercial {
+            "GRNROCK"
+        } else {
+            "FLOOR7_2"
+        };
+        let Some(flat) = self
+            .state
+            .resources
+            .wad
+            .read_lump_by_name(flat_name)
+            .ok()
+            .and_then(|data| data.get(0..4096))
+            .map(|slice| slice.to_vec())
+        else {
+            return;
+        };
+        let (cx, cy, cw, ch) = layout_rect(&self.renderer);
+        let sw = self.frame.width;
+        let sh = self.frame.height;
+        if cw == 0 || ch == 0 || cx == 0 && cx + cw >= sw {
+            return;
+        }
+        let sbar_top = (cy + ch * 168 / 200).min(sh);
+        let bottom = (cy + ch).min(sh);
+        if sbar_top >= bottom {
+            return;
+        }
+        let cw_i = cw.max(1) as i32;
+        let ch_i = ch.max(1) as i32;
+        for ty in sbar_top..bottom {
+            let ly = (((ty as i32 - cy as i32) * 200) / ch_i).rem_euclid(64) as usize;
+            let row = ty * sw;
+            for tx in 0..sw {
+                if tx >= cx && tx < cx + cw {
+                    continue;
+                }
+                let lx = (((tx as i32 - cx as i32) * 320) / cw_i).rem_euclid(64) as usize;
+                self.frame.pixels[row + tx] = flat[ly * 64 + lx];
             }
         }
     }
@@ -3931,6 +3990,19 @@ mod tests {
                 "view border flat missing at {w}x{h} {:?}",
                 target.aspect
             );
+            // Widescreen HUD side flanks are filled with the tiled border
+            // flat instead of bare black beside the centered status bar.
+            if target.aspect == AspectPolicy::Widescreen && cx > 0 {
+                let flank_area = cx * (h - bar_top).max(1);
+                let flank_nonzero = (bar_top..h)
+                    .flat_map(|y| (0..cx).map(move |x| y * w + x))
+                    .filter(|&i| session.frame.pixels[i] != 0)
+                    .count();
+                assert!(
+                    flank_nonzero * 2 > flank_area,
+                    "status bar flank flat missing at {w}x{h} ({flank_nonzero}/{flank_area})"
+                );
+            }
             // Pillarbox/letterbox regions outside the 4:3 content rect stay
             // black (palette index 0) when the aspect policy pillarboxes.
             if target.aspect == AspectPolicy::Pillarbox43 {

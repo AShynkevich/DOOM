@@ -128,7 +128,8 @@ These are **not** missing and are covered by tests/parity checks:
   `stretch`), interpolation, camera/sector-height smoothing, and native
   automap rasterization never alter simulation tics, RNG, saves, or demo
   traces. Logical UI stays 320×200 and is composited/scaled over the target
-  (status bar anchored bottom and centered in widescreen, tiled border for
+  (status bar anchored bottom and centered in widescreen with its side flanks
+  filled by the tiled `FLOOR7_2`/`GRNROCK` border flat, tiled border for
   reduced views). Pixel layout at high resolution/widescreen is a port design
   choice, not C-identical output.
 - **`-2`/`-3`/`-4` semantics differ.** C used these to size the X11 window
