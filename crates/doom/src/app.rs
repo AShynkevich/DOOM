@@ -520,7 +520,7 @@ impl DoomSession {
         let env = self.save_slot_env();
         // Match load resolution: if a legacy cwd save exists, update that
         // file instead of silently writing to a different native path.
-        let path = doom_platform::resolve_load_save_path(slot as u32, &env);
+        let path = doom_platform::resolve_save_write_path(slot as u32, &env);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -528,7 +528,7 @@ impl DoomSession {
                 format!("failed to create save directory {}: {e}", parent.display())
             })?;
         }
-        std::fs::write(&path, &data)
+        doom_platform::write_file_atomic(&path, &data)
             .map_err(|e| format!("failed to write save {}: {e}", path.display()))?;
         self.refresh_save_slots();
         Ok(())
