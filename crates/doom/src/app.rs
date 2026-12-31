@@ -84,6 +84,7 @@ pub struct SessionSettings {
     pub snd_channels: i32,
     pub record: Option<String>,
     pub max_demo_bytes: usize,
+    pub fit: FitMode,
     pub save_env: Option<doom_platform::EnvContext>,
     pub net: Option<NetOptions>,
 }
@@ -111,6 +112,7 @@ impl Default for SessionSettings {
             snd_channels: 3,
             record: None,
             max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
+            fit: FitMode::Fit,
             save_env: None,
             net: None,
         }
@@ -140,6 +142,7 @@ impl SessionSettings {
             snd_channels: settings.snd_channels,
             record: settings.record.clone(),
             max_demo_bytes: settings.max_demo_bytes,
+            fit: settings.fit,
             save_env: None,
             net: settings.net.clone(),
         }
@@ -235,6 +238,22 @@ pub struct DoomSession {
     curr_automap_pan: (Fixed, Fixed),
 }
 
+fn fit_index(mode: FitMode) -> i32 {
+    match mode {
+        FitMode::Fit => 0,
+        FitMode::Integer => 1,
+        FitMode::Stretch => 2,
+    }
+}
+
+fn fit_from_index(index: i32) -> FitMode {
+    match index {
+        1 => FitMode::Integer,
+        2 => FitMode::Stretch,
+        _ => FitMode::Fit,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SessionFlags {
     pub nomonsters: bool,
@@ -297,6 +316,11 @@ impl DoomSession {
         ui.mouse_sensitivity = settings.mouse_sensitivity;
         ui.sfx_volume = settings.sfx_volume;
         ui.music_volume = settings.music_volume;
+        ui.snd_channels = settings.snd_channels.clamp(1, 8);
+        ui.video_width = target.width;
+        ui.video_height = target.height;
+        ui.video_pillarbox = target.aspect == AspectPolicy::Pillarbox43;
+        ui.video_fit = fit_index(settings.fit);
         ui.wipe_enabled = settings.wipe;
         ui.set_game_mode(base_game_mode);
         ui.skill = settings.skill;
@@ -464,6 +488,35 @@ impl DoomSession {
         if self.state.sound.music_volume != music {
             let _ = self.state.sound.set_music_volume(music);
         }
+        let channels = self.ui.snd_channels.clamp(1, 8) as usize;
+        if self.state.sound.num_channels != channels {
+            self.state.sound.set_num_channels(channels);
+        }
+    }
+
+    /// Replace the internal render target (Video settings menu). Keeps the
+    /// simulation untouched and updates the framebuffer/renderer/wipe state.
+    pub fn set_target(&mut self, target: RenderTarget) {
+        let target = RenderTarget {
+            width: target.width.clamp(64, 3840),
+            height: target.height.clamp(48, 2160),
+            aspect: target.aspect,
+        };
+        self.target = target;
+        self.renderer.set_target(target);
+        self.frame = Framebuffer::new(target.width, target.height);
+        self.ui.video_width = target.width;
+        self.ui.video_height = target.height;
+        self.ui.video_pillarbox = target.aspect == AspectPolicy::Pillarbox43;
+        self.ui
+            .set_external_wipe(target.width != LOGICAL_WIDTH || target.height != LOGICAL_HEIGHT);
+        self.ui.cancel_wipe();
+        self.automap_fb = Framebuffer::new(1, 1);
+        self.last_view = (
+            self.ui.screenblocks.clamp(3, 11),
+            self.ui.detail_level.clamp(0, 2),
+        );
+        self.reset_interpolation_poses();
     }
 
     fn save_slot_env(&self) -> doom_platform::EnvContext {
@@ -1331,6 +1384,39 @@ impl DoomSession {
             }
             UiAction::SetGamma(gamma) => {
                 self.usegamma = gamma.clamp(0, 4);
+            }
+            UiAction::SetResolution { width, height } => {
+                let aspect = self.target.aspect;
+                self.set_target(RenderTarget::new(width, height, aspect));
+            }
+            UiAction::SetAspect(aspect) => {
+                self.set_target(RenderTarget::new(
+                    self.target.width,
+                    self.target.height,
+                    aspect,
+                ));
+            }
+            UiAction::SetFit(index) => {
+                self.ui.video_fit = index.clamp(0, 2);
+            }
+            UiAction::SetFullscreen(enabled) => {
+                self.ui.video_fullscreen = enabled;
+            }
+            UiAction::SetMaxFps(fps) => {
+                self.ui.video_max_fps = fps.min(1000);
+            }
+            UiAction::SetInterpolation(enabled) => {
+                self.ui.video_interpolate = enabled;
+                self.set_interpolation(enabled);
+            }
+            UiAction::SetSoundChannels(channels) => {
+                self.ui.snd_channels = channels.clamp(1, 8);
+                self.state
+                    .sound
+                    .set_num_channels(self.ui.snd_channels as usize);
+            }
+            UiAction::SetMouseCapture(enabled) => {
+                self.ui.video_mouse_capture = enabled;
             }
             UiAction::SetDisplayPlayer(_) | UiAction::AutomapCheat(_) => {}
         }
@@ -2284,6 +2370,11 @@ impl DoomApp {
         let pacer = FramePacer::with_limits(4, max_fps);
         let mut session = session;
         session.set_interpolation(interpolate);
+        session.ui.video_fit = fit_index(fit);
+        session.ui.video_max_fps = max_fps.min(1000);
+        session.ui.video_interpolate = interpolate;
+        session.ui.video_fullscreen = fullscreen;
+        session.ui.video_mouse_capture = true;
         Self {
             session,
             pacer,
@@ -2309,6 +2400,7 @@ impl DoomApp {
     /// Initial mouse-capture preference (`-nocapture` sets false).
     pub fn set_mouse_capture_allowed(&mut self, allowed: bool) {
         self.mouse_capture_allowed = allowed;
+        self.session.ui.video_mouse_capture = allowed;
     }
 
     pub fn save_config(&mut self, fullscreen: bool) {
@@ -2325,27 +2417,30 @@ impl DoomApp {
         cfg.screen_width = self.session.target.width as u32;
         cfg.screen_height = self.session.target.height as u32;
         cfg.fullscreen = fullscreen;
-        cfg.fit = self.fit;
+        cfg.fit = fit_from_index(self.session.ui.video_fit);
+        cfg.max_fps = self.session.ui.video_max_fps.min(1000);
+        cfg.interpolate = self.session.ui.video_interpolate;
+        cfg.snd_channels = self.session.ui.snd_channels.clamp(1, 8);
         cfg.usegamma = self.session.usegamma.clamp(0, 4);
         cfg.aspect = match self.session.renderer.aspect_policy {
             AspectPolicy::Widescreen => doom_platform::AspectMode::Widescreen,
             AspectPolicy::Pillarbox43 => doom_platform::AspectMode::Pillarbox43,
         };
         // Reflect menu-adjustable options back into `.doomrc`.
-        let mut runtime = RuntimeSettings {
+        let runtime = RuntimeSettings {
             width: cfg.screen_width as usize,
             height: cfg.screen_height as usize,
             aspect: self.session.renderer.aspect_policy,
             fullscreen,
-            fit: self.fit,
-            max_fps: self.pacer.max_fps(),
+            fit: fit_from_index(self.session.ui.video_fit),
+            max_fps: self.session.ui.video_max_fps.min(1000),
             screenblocks: cfg.screenblocks,
             detail: cfg.detaillevel,
             show_messages: self.session.ui.show_messages,
             mouse_sensitivity: self.session.ui.mouse_sensitivity,
             sfx_volume: self.session.ui.sfx_volume,
             music_volume: self.session.ui.music_volume,
-            interpolate: self.interpolate,
+            interpolate: self.session.ui.video_interpolate,
             skill: self.session.ui.skill,
             start_map: None,
             play_demo: None,
@@ -2365,18 +2460,54 @@ impl DoomApp {
             mouseb_strafe: cfg.mouseb_strafe,
             mouseb_forward: cfg.mouseb_forward,
             use_mouse: cfg.use_mouse,
-            snd_channels: cfg.snd_channels.clamp(1, 8),
+            snd_channels: self.session.ui.snd_channels.clamp(1, 8),
             screen_preset: None,
             net: None,
-            capture_mouse: self.mouse_capture_allowed,
+            capture_mouse: self.session.ui.video_mouse_capture,
         };
-        runtime.max_fps = self.pacer.max_fps();
         apply_settings_to_config(&runtime, &mut cfg);
         if let Err(err) = cfg.save(&path) {
             eprintln!("DOOM: failed to save config {}: {err}", path.display());
         }
         self.config = cfg;
         self.saved = true;
+    }
+
+    /// Apply menu-driven presentation/input settings to the app and window
+    /// layer.  Keeps session UI values, pacer, presenter and AppControl in
+    /// sync in both directions (including external Alt+Enter/Alt+M changes).
+    fn sync_app_settings(&mut self, control: Option<&mut AppControl>) {
+        let fit = fit_from_index(self.session.ui.video_fit);
+        if fit != self.fit {
+            self.fit = fit;
+            self.frame_dirty = true;
+        }
+        if self.interpolate != self.session.ui.video_interpolate {
+            self.interpolate = self.session.ui.video_interpolate;
+            self.frame_dirty = true;
+        }
+        self.session.set_interpolation(self.interpolate);
+        let fps = self.session.ui.video_max_fps.min(1000);
+        if self.pacer.max_fps() != fps {
+            self.pacer.set_max_fps(fps);
+        }
+        self.mouse_capture_allowed = self.session.ui.video_mouse_capture;
+        if let Some(control) = control {
+            control.set_max_fps(fps);
+            let desired_fullscreen = self.session.ui.video_fullscreen;
+            if control.is_fullscreen() != desired_fullscreen {
+                control.set_fullscreen(desired_fullscreen);
+            }
+            self.last_fullscreen = control.is_fullscreen();
+            self.session.ui.video_fullscreen = self.last_fullscreen;
+        }
+    }
+
+    fn render_if_needed(&mut self) {
+        if self.frame_dirty || self.interpolate {
+            self.session.render_frame();
+            self.frame_dirty = false;
+        }
     }
 
     fn step_simulation(&mut self) {
@@ -2402,10 +2533,8 @@ impl DoomApp {
 
     fn step_and_render(&mut self) {
         self.step_simulation();
-        if self.frame_dirty || self.interpolate {
-            self.session.render_frame();
-            self.frame_dirty = false;
-        }
+        self.sync_app_settings(None);
+        self.render_if_needed();
     }
 
     fn finish_session_errors(&mut self, control: &mut AppControl) {
@@ -2458,9 +2587,11 @@ impl AppHandler for DoomApp {
             PlatformEvent::ToggleFullscreen => {
                 control.toggle_fullscreen();
                 self.last_fullscreen = control.is_fullscreen();
+                self.session.ui.video_fullscreen = self.last_fullscreen;
             }
             PlatformEvent::ToggleMouseCapture => {
                 self.mouse_capture_allowed = !self.mouse_capture_allowed;
+                self.session.ui.video_mouse_capture = self.mouse_capture_allowed;
                 if self.mouse_capture_allowed {
                     self.session.ui.show_message("Mouse capture ON");
                     let want = self.session.wants_mouse_capture();
@@ -2484,7 +2615,9 @@ impl AppHandler for DoomApp {
     }
 
     fn on_frame_with_control(&mut self, presenter: &mut Presenter, control: &mut AppControl) {
-        self.step_and_render();
+        self.step_simulation();
+        self.sync_app_settings(Some(control));
+        self.render_if_needed();
         self.present_frame(presenter);
 
         let want_capture = self.session.wants_mouse_capture() && self.mouse_capture_allowed;
@@ -2501,7 +2634,9 @@ impl AppHandler for DoomApp {
     }
 
     fn on_background_frame(&mut self, presenter: &mut Presenter, control: &mut AppControl) {
-        self.step_and_render();
+        self.step_simulation();
+        self.sync_app_settings(Some(control));
+        self.render_if_needed();
         self.present_frame(presenter);
         self.last_fullscreen = control.is_fullscreen();
         self.finish_session_errors(control);
@@ -4185,6 +4320,116 @@ mod tests {
             "chat display did not play sfx_tink on registered WAD"
         );
         assert!(!s2.ui.chat_open());
+    }
+
+    #[test]
+    fn port_settings_actions_update_session_presentation_and_config() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let dir = temp_test_dir("portsettings");
+        let cfg_path = dir.join("doomrc");
+        let mut session = DoomSession::new(
+            wads,
+            mode,
+            SessionSettings {
+                start_map: Some("E1M1".into()),
+                ..SessionSettings::default()
+            },
+        )
+        .expect("session");
+        session.tick_tics(2);
+        session.render_frame();
+        let trace = session.state.trace_hash();
+        assert_eq!((session.frame.width, session.frame.height), (320, 200));
+        let mut app = DoomApp::new(
+            session,
+            Config::default(),
+            Some(cfg_path.clone()),
+            FitMode::Fit,
+            120,
+            true,
+            false,
+        );
+
+        app.session.apply_ui_action(UiAction::SetResolution {
+            width: 800,
+            height: 600,
+        });
+        assert_eq!(
+            (
+                app.session.target.width,
+                app.session.target.height,
+                app.session.frame.width,
+                app.session.frame.height,
+                app.session.ui.video_width,
+                app.session.ui.video_height
+            ),
+            (800, 600, 800, 600, 800, 600)
+        );
+        app.session.render_frame();
+        assert_eq!(app.session.frame.pixels.len(), 800 * 600);
+        assert!(app.session.frame.pixels.iter().any(|&p| p != 0));
+        assert_eq!(app.session.state.trace_hash(), trace);
+
+        app.session
+            .apply_ui_action(UiAction::SetAspect(AspectPolicy::Pillarbox43));
+        assert_eq!(
+            app.session.renderer.aspect_policy,
+            AspectPolicy::Pillarbox43
+        );
+        assert!(app.session.ui.video_pillarbox);
+        app.session.apply_ui_action(UiAction::SetFit(2));
+        app.session.apply_ui_action(UiAction::SetFullscreen(true));
+        app.session.apply_ui_action(UiAction::SetMaxFps(75));
+        app.session
+            .apply_ui_action(UiAction::SetInterpolation(false));
+        app.session.apply_ui_action(UiAction::SetSoundChannels(5));
+        app.session
+            .apply_ui_action(UiAction::SetMouseCapture(false));
+        app.session.apply_ui_action(UiAction::SetGamma(2));
+        app.sync_app_settings(None);
+        assert_eq!(app.fit, FitMode::Stretch);
+        assert_eq!(app.pacer.max_fps(), 75);
+        assert!(!app.interpolate);
+        assert!(!app.mouse_capture_allowed);
+        assert_eq!(app.session.state.sound.num_channels, 5);
+        assert_eq!(app.session.usegamma, 2);
+
+        app.save_config(true);
+        let saved = Config::load(&cfg_path).expect("saved config");
+        assert_eq!((saved.screen_width, saved.screen_height), (800, 600));
+        assert_eq!(saved.aspect, doom_platform::AspectMode::Pillarbox43);
+        assert_eq!(saved.fit, FitMode::Stretch);
+        assert_eq!(saved.max_fps, 75);
+        assert!(!saved.interpolate);
+        assert_eq!(saved.snd_channels, 5);
+        assert_eq!(saved.usegamma, 2);
+        assert!(!saved.capture_mouse);
+        assert!(saved.fullscreen);
+
+        // Switching back to the classic parity target stays deterministic.
+        app.session.apply_ui_action(UiAction::SetResolution {
+            width: 320,
+            height: 200,
+        });
+        app.session
+            .apply_ui_action(UiAction::SetAspect(AspectPolicy::Widescreen));
+        assert_eq!(
+            (app.session.target.width, app.session.target.height),
+            (320, 200)
+        );
+        assert!(!app.session.ui.video_pillarbox);
+        app.session.render_frame();
+        assert_eq!(
+            (app.session.frame.width, app.session.frame.height),
+            (320, 200)
+        );
+        assert_eq!(app.session.state.trace_hash(), trace);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn free_udp_port() -> u16 {

@@ -39,7 +39,7 @@ use crate::game::{AM_NOAMMO, CF_GODMODE, GameMode, GameState, MAXPLAYERS, NUMAMM
 use crate::gfx::{Framebuffer, Patch, SBARHEIGHT, SCREENHEIGHT, SCREENWIDTH, draw_patch};
 use crate::items::WEAPON_INFO;
 use crate::level::{MAPBLOCKSIZE, ML_DONTDRAW, ML_MAPPED, ML_SECRET};
-use crate::render::ViewPose;
+use crate::render::{AspectPolicy, ViewPose};
 use crate::resources::Resources;
 
 pub const TICRATE: i32 = 35;
@@ -109,6 +109,8 @@ pub enum MenuState {
     Skill,
     Options,
     Sound,
+    Video,
+    Controls,
     ReadThis,
     ReadThis2,
     Load,
@@ -156,6 +158,25 @@ pub enum UiAction {
         map: i32,
     },
     SetGamma(i32),
+    /// Set internal render resolution (Video menu resolution cycle).
+    SetResolution {
+        width: usize,
+        height: usize,
+    },
+    /// Set aspect framing policy (Video menu aspect cycle).
+    SetAspect(AspectPolicy),
+    /// Set presentation fit mode: 0 = Fit, 1 = Integer, 2 = Stretch.
+    SetFit(i32),
+    /// Toggle borderless fullscreen (Video menu).
+    SetFullscreen(bool),
+    /// Set presentation FPS cap (`0` = uncapped).
+    SetMaxFps(u32),
+    /// Toggle presentation-only interpolation.
+    SetInterpolation(bool),
+    /// Set logical sound channel count (1..=8).
+    SetSoundChannels(i32),
+    /// Toggle allowed relative mouse capture.
+    SetMouseCapture(bool),
     SetDisplayPlayer(usize),
     /// Automap IDDT cheat level changed (0 = normal, 1 = all lines,
     /// 2 = all lines + things).
@@ -3759,7 +3780,7 @@ const SKILL_ITEMS: [MenuItem; 5] = [
     },
 ];
 
-const OPTIONS_ITEMS: [MenuItem; 8] = [
+const OPTIONS_ITEMS: [MenuItem; 10] = [
     MenuItem {
         status: 1,
         name: "M_ENDGAM",
@@ -3800,9 +3821,19 @@ const OPTIONS_ITEMS: [MenuItem; 8] = [
         name: "M_SVOL",
         alpha: b's',
     },
+    MenuItem {
+        status: 1,
+        name: "",
+        alpha: b'v',
+    },
+    MenuItem {
+        status: 1,
+        name: "",
+        alpha: b'c',
+    },
 ];
 
-const SOUND_ITEMS: [MenuItem; 4] = [
+const SOUND_ITEMS: [MenuItem; 6] = [
     MenuItem {
         status: 2,
         name: "M_SFXVOL",
@@ -3823,7 +3854,89 @@ const SOUND_ITEMS: [MenuItem; 4] = [
         name: "",
         alpha: 0,
     },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'c',
+    },
+    MenuItem {
+        status: -1,
+        name: "",
+        alpha: 0,
+    },
 ];
+
+const VIDEO_ITEMS: [MenuItem; 7] = [
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'r',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'a',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'f',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'u',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'm',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'i',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'g',
+    },
+];
+
+const CONTROLS_ITEMS: [MenuItem; 2] = [
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'm',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'c',
+    },
+];
+
+/// Resolution cycle for the in-game Video settings menu.
+pub const VIDEO_MODES: [(usize, usize); 11] = [
+    (320, 200),
+    (640, 400),
+    (800, 600),
+    (1024, 768),
+    (1280, 720),
+    (1280, 800),
+    (1440, 900),
+    (1920, 1080),
+    (2560, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+/// Max-FPS cycle for the in-game Video settings menu (`0` = uncapped).
+pub const MAX_FPS_CHOICES: [u32; 10] = [30, 60, 75, 90, 100, 120, 144, 165, 240, 0];
+
+/// Display names for fit index (`0`=Fit, `1`=Integer, `2`=Stretch).
+pub const FIT_NAMES: [&str; 3] = ["FIT", "INTEGER", "STRETCH"];
 
 const READ_ITEMS: [MenuItem; 1] = [MenuItem {
     status: 1,
@@ -3887,10 +4000,12 @@ fn menu_index(menu: MenuState) -> usize {
         MenuState::Skill => 3,
         MenuState::Options => 4,
         MenuState::Sound => 5,
-        MenuState::ReadThis => 6,
-        MenuState::ReadThis2 => 7,
-        MenuState::Load => 8,
-        MenuState::Save => 9,
+        MenuState::Video => 6,
+        MenuState::Controls => 7,
+        MenuState::ReadThis => 8,
+        MenuState::ReadThis2 => 9,
+        MenuState::Load => 10,
+        MenuState::Save => 11,
     }
 }
 
@@ -3907,6 +4022,18 @@ pub struct UiState {
     pub mouse_sensitivity: i32,
     pub sfx_volume: i32,
     pub music_volume: i32,
+    pub snd_channels: i32,
+    pub video_width: usize,
+    pub video_height: usize,
+    /// Aspect policy for the render/Video menu (`false` = widescreen,
+    /// `true` = 4:3 pillarbox framing).
+    pub video_pillarbox: bool,
+    /// Fit index: 0 = Fit, 1 = Integer, 2 = Stretch.
+    pub video_fit: i32,
+    pub video_fullscreen: bool,
+    pub video_max_fps: u32,
+    pub video_interpolate: bool,
+    pub video_mouse_capture: bool,
     pub automap_active: bool,
     pub automap_view: AutomapView,
     automap_mapped: Vec<bool>,
@@ -3955,7 +4082,7 @@ pub struct UiState {
     dialog: Option<UiDialog>,
     pending_action: UiAction,
     pending_sounds: Vec<SfxId>,
-    last_on: [usize; 10],
+    last_on: [usize; 12],
     save_string_enter: bool,
     save_slot: usize,
     save_edit_buffer: String,
@@ -3986,7 +4113,7 @@ impl Default for UiState {
 
 impl UiState {
     pub fn new() -> Self {
-        let mut last_on = [0usize; 10];
+        let mut last_on = [0usize; 12];
         last_on[menu_index(MenuState::Skill)] = 2; // hurt me plenty
         Self {
             screen: GameScreen::Title,
@@ -4000,6 +4127,15 @@ impl UiState {
             mouse_sensitivity: 5,
             sfx_volume: 8,
             music_volume: 8,
+            snd_channels: 3,
+            video_width: 320,
+            video_height: 200,
+            video_pillarbox: false,
+            video_fit: 0,
+            video_fullscreen: false,
+            video_max_fps: 120,
+            video_interpolate: true,
+            video_mouse_capture: true,
             automap_active: false,
             automap_view: AutomapView::default(),
             automap_mapped: Vec::new(),
@@ -4263,6 +4399,161 @@ impl UiState {
         self.gamma = gamma.clamp(0, 4);
     }
 
+    /// Cancel any active/pending melt wipe (used when internal target size
+    /// changes from the Video settings menu).
+    pub fn cancel_wipe(&mut self) {
+        self.wipe.cancel();
+        self.wipe_pending = false;
+        self.pending_wipe_y = None;
+    }
+
+    fn cycle_video_resolution(&mut self, direction: i32) -> UiAction {
+        let len = VIDEO_MODES.len() as i32;
+        let current = (self.video_width, self.video_height);
+        let current_area = self.video_width.saturating_mul(self.video_height);
+        let index = if let Some(i) = VIDEO_MODES.iter().position(|&m| m == current) {
+            (i as i32 + if direction < 0 { -1 } else { 1 }).rem_euclid(len) as usize
+        } else if direction < 0 {
+            VIDEO_MODES
+                .iter()
+                .rposition(|&(w, h)| w.saturating_mul(h) < current_area)
+                .unwrap_or(VIDEO_MODES.len() - 1)
+        } else {
+            VIDEO_MODES
+                .iter()
+                .position(|&(w, h)| w.saturating_mul(h) > current_area)
+                .unwrap_or(0)
+        };
+        let (width, height) = VIDEO_MODES[index];
+        self.video_width = width;
+        self.video_height = height;
+        UiAction::SetResolution { width, height }
+    }
+
+    fn toggle_video_aspect(&mut self) -> UiAction {
+        self.video_pillarbox = !self.video_pillarbox;
+        UiAction::SetAspect(if self.video_pillarbox {
+            AspectPolicy::Pillarbox43
+        } else {
+            AspectPolicy::Widescreen
+        })
+    }
+
+    fn cycle_video_fit(&mut self, direction: i32) -> UiAction {
+        let delta = if direction < 0 { -1 } else { 1 };
+        self.video_fit = (self.video_fit + delta).rem_euclid(3);
+        UiAction::SetFit(self.video_fit)
+    }
+
+    fn toggle_video_fullscreen(&mut self) -> UiAction {
+        self.video_fullscreen = !self.video_fullscreen;
+        UiAction::SetFullscreen(self.video_fullscreen)
+    }
+
+    fn cycle_video_max_fps(&mut self, direction: i32) -> UiAction {
+        let len = MAX_FPS_CHOICES.len() as i32;
+        let current = self.video_max_fps;
+        let index = if let Some(i) = MAX_FPS_CHOICES.iter().position(|&f| f == current) {
+            (i as i32 + if direction < 0 { -1 } else { 1 }).rem_euclid(len) as usize
+        } else if direction < 0 {
+            MAX_FPS_CHOICES
+                .iter()
+                .rposition(|&f| f > 0 && f < current)
+                .unwrap_or(MAX_FPS_CHOICES.len() - 1)
+        } else {
+            MAX_FPS_CHOICES
+                .iter()
+                .position(|&f| f > 0 && f > current)
+                .unwrap_or(MAX_FPS_CHOICES.len() - 1)
+        };
+        self.video_max_fps = MAX_FPS_CHOICES[index];
+        UiAction::SetMaxFps(self.video_max_fps)
+    }
+
+    fn toggle_video_interpolation(&mut self) -> UiAction {
+        self.video_interpolate = !self.video_interpolate;
+        UiAction::SetInterpolation(self.video_interpolate)
+    }
+
+    fn cycle_video_gamma(&mut self, direction: i32) -> UiAction {
+        let delta = if direction < 0 { -1 } else { 1 };
+        self.gamma = (self.gamma + delta).rem_euclid(5);
+        let msg = GAMMA_MESSAGES[self.gamma.clamp(0, 4) as usize];
+        self.show_message(msg);
+        UiAction::SetGamma(self.gamma)
+    }
+
+    fn adjust_sound_channels(&mut self, direction: i32) -> UiAction {
+        let delta = if direction < 0 { -1 } else { 1 };
+        self.snd_channels = (self.snd_channels + delta).clamp(1, 8);
+        UiAction::SetSoundChannels(self.snd_channels)
+    }
+
+    fn toggle_mouse_capture(&mut self) -> UiAction {
+        self.video_mouse_capture = !self.video_mouse_capture;
+        UiAction::SetMouseCapture(self.video_mouse_capture)
+    }
+
+    fn video_setting_rows(&self) -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "RESOLUTION",
+                format!("{}x{}", self.video_width, self.video_height),
+            ),
+            (
+                "ASPECT",
+                if self.video_pillarbox {
+                    "PILLARBOX".to_string()
+                } else {
+                    "WIDESCREEN".to_string()
+                },
+            ),
+            (
+                "FIT",
+                FIT_NAMES[self.video_fit.clamp(0, 2) as usize].to_string(),
+            ),
+            (
+                "FULLSCREEN",
+                if self.video_fullscreen { "ON" } else { "OFF" }.to_string(),
+            ),
+            (
+                "MAX FPS",
+                if self.video_max_fps == 0 {
+                    "UNCAPPED".to_string()
+                } else {
+                    self.video_max_fps.to_string()
+                },
+            ),
+            (
+                "INTERPOLATION",
+                if self.video_interpolate { "ON" } else { "OFF" }.to_string(),
+            ),
+            (
+                "GAMMA",
+                if self.gamma == 0 {
+                    "OFF".to_string()
+                } else {
+                    self.gamma.to_string()
+                },
+            ),
+        ]
+    }
+
+    fn control_setting_rows(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("MOUSE SENSITIVITY", self.mouse_sensitivity.to_string()),
+            (
+                "MOUSE CAPTURE",
+                if self.video_mouse_capture {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+            ),
+        ]
+    }
+
     pub fn show_message(&mut self, text: &str) {
         let line = chat::stext_line(None, text);
         self.last_message_line = line.clone();
@@ -4507,6 +4798,8 @@ impl UiState {
             MenuState::Skill => &SKILL_ITEMS,
             MenuState::Options => &OPTIONS_ITEMS,
             MenuState::Sound => &SOUND_ITEMS,
+            MenuState::Video => &VIDEO_ITEMS,
+            MenuState::Controls => &CONTROLS_ITEMS,
             MenuState::ReadThis | MenuState::ReadThis2 => &READ_ITEMS,
             MenuState::Load | MenuState::Save => &LOAD_SAVE_ITEMS,
             MenuState::None | MenuState::Message => &[],
@@ -4525,6 +4818,7 @@ impl UiState {
             MenuState::Episode | MenuState::Skill => (48, 63),
             MenuState::Options => (60, 37),
             MenuState::Sound => (80, 64),
+            MenuState::Video | MenuState::Controls => (48, 48),
             MenuState::ReadThis => (280, 185),
             MenuState::ReadThis2 => (330, 175),
             MenuState::Load | MenuState::Save => (80, 54),
@@ -4942,6 +5236,26 @@ impl UiState {
                     self.music_volume = (self.music_volume + delta).clamp(0, 15);
                     UiAction::None
                 }
+                4 => self.adjust_sound_channels(if choice == 0 { -1 } else { 1 }),
+                _ => UiAction::None,
+            },
+            MenuState::Video => match self.item_on {
+                0 => self.cycle_video_resolution(if choice == 0 { -1 } else { 1 }),
+                1 => self.toggle_video_aspect(),
+                2 => self.cycle_video_fit(if choice == 0 { -1 } else { 1 }),
+                3 => self.toggle_video_fullscreen(),
+                4 => self.cycle_video_max_fps(if choice == 0 { -1 } else { 1 }),
+                5 => self.toggle_video_interpolation(),
+                6 => self.cycle_video_gamma(if choice == 0 { -1 } else { 1 }),
+                _ => UiAction::None,
+            },
+            MenuState::Controls => match self.item_on {
+                0 => {
+                    let delta = if choice == 0 { -1 } else { 1 };
+                    self.mouse_sensitivity = (self.mouse_sensitivity + delta).clamp(0, 9);
+                    UiAction::None
+                }
+                1 => self.toggle_mouse_capture(),
                 _ => UiAction::None,
             },
             _ => UiAction::None,
@@ -5169,10 +5483,26 @@ impl UiState {
                     self.setup_menu(MenuState::Sound);
                     UiAction::None
                 }
+                8 => {
+                    self.setup_menu(MenuState::Video);
+                    UiAction::None
+                }
+                9 => {
+                    self.setup_menu(MenuState::Controls);
+                    UiAction::None
+                }
                 _ => UiAction::None,
             },
             MenuState::Sound => match item {
-                0 | 2 => self.adjust_item(1),
+                0 | 2 | 4 => self.adjust_item(1),
+                _ => UiAction::None,
+            },
+            MenuState::Video => match item {
+                0..=6 => self.adjust_item(1),
+                _ => UiAction::None,
+            },
+            MenuState::Controls => match item {
+                0 | 1 => self.adjust_item(1),
                 _ => UiAction::None,
             },
             MenuState::ReadThis => {
@@ -5496,7 +5826,9 @@ impl UiState {
                         }
                     }
                     MenuState::Options => Some(MenuState::Main),
-                    MenuState::Sound => Some(MenuState::Options),
+                    MenuState::Sound | MenuState::Video | MenuState::Controls => {
+                        Some(MenuState::Options)
+                    }
                     MenuState::ReadThis => Some(MenuState::Main),
                     MenuState::ReadThis2 => Some(MenuState::ReadThis),
                     MenuState::Load | MenuState::Save => Some(MenuState::Main),
@@ -6090,10 +6422,16 @@ impl UiState {
             return;
         }
         let menu = self.menu;
-        let font = self
-            .font
-            .get_or_insert_with(|| UiFont::from_resources(resources));
-
+        let video_rows = if menu == MenuState::Video {
+            self.video_setting_rows()
+        } else {
+            Vec::new()
+        };
+        let control_rows = if menu == MenuState::Controls {
+            self.control_setting_rows()
+        } else {
+            Vec::new()
+        };
         // Menu-specific title graphics / helper widgets.
         match menu {
             MenuState::Main => {
@@ -6124,11 +6462,59 @@ impl UiState {
                 self.draw_thermo(fb, resources, 60, 37 + 16 * 6, 10, self.mouse_sensitivity);
                 let scrn_dot = (self.screenblocks - 3).clamp(0, 8);
                 self.draw_thermo(fb, resources, 60, 37 + 16 * 4, 9, scrn_dot);
+                // Modern port settings submenus appended to Options.
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                font.draw_text_scaled(fb, 60, 37 + 16 * 8, "VIDEO", 2);
+                font.draw_text_scaled(fb, 60, 37 + 16 * 9, "CONTROLS", 2);
             }
             MenuState::Sound => {
                 self.patches.draw(fb, resources, "M_SVOL", 60, 38);
                 self.draw_thermo(fb, resources, 80, 64 + 16, 16, self.sfx_volume);
                 self.draw_thermo(fb, resources, 80, 64 + 16 * 3, 16, self.music_volume);
+                self.draw_thermo(
+                    fb,
+                    resources,
+                    80,
+                    64 + 16 * 5,
+                    8,
+                    (self.snd_channels - 1).clamp(0, 7),
+                );
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                font.draw_text_scaled(fb, 80, 64 + 16 * 4, "SOUND CHANNELS", 2);
+            }
+            MenuState::Video => {
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                let title = "VIDEO SETTINGS";
+                let w = font.text_width(title) * 2;
+                font.draw_text_scaled(fb, (320 - w) / 2, 18, title, 2);
+                for (i, (label, value)) in video_rows.iter().enumerate() {
+                    let ry = 48 + 16 * i as i32;
+                    font.draw_text(fb, 48, ry + 4, label);
+                    let vw = font.text_width(value);
+                    font.draw_text(fb, 296 - vw, ry + 4, value);
+                }
+                font.draw_text(fb, 48, 184, "LEFT/RIGHT: CHANGE");
+            }
+            MenuState::Controls => {
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                let title = "CONTROLS";
+                let w = font.text_width(title) * 2;
+                font.draw_text_scaled(fb, (320 - w) / 2, 18, title, 2);
+                for (i, (label, value)) in control_rows.iter().enumerate() {
+                    let ry = 48 + 16 * i as i32;
+                    font.draw_text(fb, 48, ry + 4, label);
+                    let vw = font.text_width(value);
+                    font.draw_text(fb, 296 - vw, ry + 4, value);
+                }
+                font.draw_text(fb, 48, 184, "LEFT/RIGHT: CHANGE");
             }
             MenuState::ReadThis => {
                 self.draw_read_this(fb, resources, false);
@@ -6143,6 +6529,9 @@ impl UiState {
                     "M_SAVEG"
                 };
                 self.patches.draw(fb, resources, title, 72, 28);
+                let font = self
+                    .font
+                    .get_or_insert_with(|| UiFont::from_resources(resources));
                 for i in 0..NUM_SAVE_SLOTS {
                     let y = 54 + LINEHEIGHT * i as i32;
                     // M_DrawSaveLoadBorder.
@@ -9233,5 +9622,140 @@ mod tests {
         let mut fb_pref = Framebuffer::new(320, 200);
         ui2.draw(&mut fb_pref, &state, &state.resources);
         assert!(fb_pref.pixels[..10 * 320].iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn port_settings_menus_cover_all_m4_m7_options() {
+        let mut ui = UiState::new();
+        ui.setup_menu(MenuState::Options);
+        // New Options rows are reachable via keyboard and letter shortcuts.
+        ui.item_on = 7;
+        ui.handle_key(UiKey::Down);
+        assert_eq!(ui.item_on, 8);
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Video);
+        ui.handle_key(UiKey::Backspace);
+        assert_eq!(ui.menu, MenuState::Options);
+        assert_eq!(ui.item_on, 8); // Options remembers the Video row
+        ui.handle_key(UiKey::Char(b'v'));
+        assert_eq!(ui.item_on, 8);
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Video);
+        ui.handle_key(UiKey::Backspace);
+        ui.handle_key(UiKey::Char(b'c'));
+        assert_eq!(ui.item_on, 9);
+        ui.handle_key(UiKey::Enter);
+        assert_eq!(ui.menu, MenuState::Controls);
+        ui.handle_key(UiKey::Backspace);
+        assert_eq!(ui.menu, MenuState::Options);
+
+        // Video menu: resolution, aspect, fit, fullscreen, max fps,
+        // interpolation, gamma.
+        ui.setup_menu(MenuState::Video);
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetResolution {
+                width: 640,
+                height: 400
+            }
+        );
+        assert_eq!((ui.video_width, ui.video_height), (640, 400));
+        assert_eq!(
+            ui.handle_key(UiKey::Left),
+            UiAction::SetResolution {
+                width: 320,
+                height: 200
+            }
+        );
+        ui.item_on = 1;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetAspect(AspectPolicy::Pillarbox43)
+        );
+        assert!(ui.video_pillarbox);
+        assert_eq!(
+            ui.handle_key(UiKey::Left),
+            UiAction::SetAspect(AspectPolicy::Widescreen)
+        );
+        assert!(!ui.video_pillarbox);
+        ui.item_on = 2;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetFit(1));
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetFit(2));
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetFit(0));
+        ui.item_on = 3;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetFullscreen(true));
+        assert!(ui.video_fullscreen);
+        ui.item_on = 4;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetMaxFps(144));
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetMaxFps(120));
+        ui.video_max_fps = 0;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetMaxFps(30));
+        ui.item_on = 5;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetInterpolation(false)
+        );
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetInterpolation(true)
+        );
+        ui.item_on = 6;
+        ui.take_sounds();
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetGamma(1));
+        assert_eq!(ui.gamma, 1);
+        assert_eq!(ui.current_message(), Some("Gamma correction level 1"));
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetGamma(0));
+
+        // Controls menu: sensitivity slider and mouse capture toggle.
+        ui.setup_menu(MenuState::Controls);
+        let before = ui.mouse_sensitivity;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::None);
+        assert_eq!(ui.mouse_sensitivity, (before + 1).min(9));
+        ui.item_on = 1;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetMouseCapture(false)
+        );
+        assert!(!ui.video_mouse_capture);
+        assert_eq!(ui.handle_key(UiKey::Enter), UiAction::SetMouseCapture(true));
+        assert!(ui.video_mouse_capture);
+
+        // Sound menu: channels slider beyond the vanilla two sliders.
+        ui.setup_menu(MenuState::Sound);
+        ui.item_on = 4;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetSoundChannels(4));
+        assert_eq!(ui.snd_channels, 4);
+        for _ in 0..10 {
+            ui.handle_key(UiKey::Right);
+        }
+        assert_eq!(ui.snd_channels, 8);
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetSoundChannels(7));
+    }
+
+    #[test]
+    fn port_settings_menus_draw_with_real_wad() {
+        let Some((_wad, resources)) = load_resources() else {
+            return;
+        };
+        let mut state = GameState::new(resources, GameMode::Registered, Skill::Medium);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.ensure_loaded(&state.resources);
+        ui.wipe_enabled = false;
+        for menu in [
+            MenuState::Options,
+            MenuState::Sound,
+            MenuState::Video,
+            MenuState::Controls,
+        ] {
+            ui.setup_menu(menu);
+            let mut fb = Framebuffer::new(320, 200);
+            ui.draw(&mut fb, &state, &state.resources);
+            assert!(
+                fb.pixels.iter().any(|&p| p != 0),
+                "{menu:?} drew a blank frame"
+            );
+        }
+        let _ = &mut state;
     }
 }

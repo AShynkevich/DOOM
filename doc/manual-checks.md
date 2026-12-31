@@ -52,6 +52,9 @@ Run: `doom -nosound -iwad testdata/wads/DOOM.WAD` (title/demo loop) and
 | 1.10 | `Tab` automap: explored lines draw, player arrow moves/rotates; `F` follow, `G` grid, `0` big map, `M` mark, `C` clear marks, `-`/`=` zoom, `IDDT` reveal all work; movement keys still drive the player while following | [ ] | [ ] |
 | 1.11 | `F11` cycles gamma through 5 levels with the gamma message and visible palette change; `F12` in single-player shows the spy-mode-only message (multiplayer cycling is checked in section 5) | [ ] | [ ] |
 | 1.12 | Save smoke: `F2` → slot 1 → confirm, change state, `F3` → slot 1 restores; `F6` quick-saves and `F9` quick-loads without a dialog (full checks in section 2) | [ ] | [ ] |
+| 1.13 | In-game settings: `Esc` → Options → `VIDEO` (or shortcut `V`) shows Resolution/Aspect/Fit/Fullscreen/Max FPS/Interpolation/Gamma; Left/Right changes each value live (render target resizes, aspect/FPS/interpolation/gamma visibly update), no gameplay/demo desync; values survive clean restart in `.doomrc` | [ ] | [ ] |
+| 1.14 | In-game settings: Options → `CONTROLS` (shortcut `C`) changes Mouse Sensitivity and toggles Mouse Capture (same behavior as `Alt+M`); Backspace returns to Options | [ ] | [ ] |
+| 1.15 | In-game settings: `F4`/Options → Sound shows SFX Volume, Music Volume, and Sound Channels sliders; changing channels 1–8 applies live without crashes and persists as `snd_channels` | [ ] | [ ] |
 
 ## 2. Saves, demos, and `.dsg` import
 
@@ -91,7 +94,7 @@ device), `doom -nosound ...` (disabled), `doom -sfx_volume 0 ...` / `-sfx_volume
 | # | Check | Pass | Fail |
 |---|---|:---:|:---:|
 | 4.1 | With a working output device: fire, doors, switches, pickups, monster sight/pain/death, player hurt/death all play; no crackle/underflow stalls in gameplay | [ ] | [ ] |
-| 4.2 | `-sfx_volume 0` mutes SFX, `-sfx_volume 15` is loud; F4 Sound menu changes SFX/music volume; `snd_channels 1..8` in config changes concurrent sound limit behavior (no crash at bounds) | [ ] | [ ] |
+| 4.2 | `-sfx_volume 0` mutes SFX, `-sfx_volume 15` is loud; F4 Sound menu changes SFX/music volume and Sound Channels 1–8; `snd_channels` in config/menu changes concurrent sound limit behavior (no crash at bounds) | [ ] | [ ] |
 | 4.3 | `-nosound`: no audio device is opened, game behaves identically (DEMO1 `--play-demo` hash unchanged; gameplay RNG/pickups identical) | [ ] | [ ] |
 | 4.4 | Missing device (e.g., Linux container/VM without `/dev/snd`, or `ALSA_CONFIG_PATH` pointing to a missing config): stderr shows `DOOM: audio unavailable (...); continuing without sound` and the game runs interactively without crashing | [ ] | [ ] |
 | 4.5 | Device loss during play (unplug USB audio / switch output device): stderr logs `DOOM: audio stream error: ...`, gameplay continues without hang/crash; restarting restores sound | [ ] | [ ] |
@@ -182,7 +185,7 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 7.2 | macOS paths: `~/Library/Application Support/DOOM/doomrc` and `~/Library/Application Support/DOOM/saves/doomsavN.dsg`; Finder-hidden paths still work | [ ] | [ ] |
 | 7.3 | Windows paths: `%APPDATA%\DOOM\doomrc` and `%LOCALAPPDATA%\DOOM\saves\doomsavN.dsg` (or `%APPDATA%\DOOM\saves` if `LOCALAPPDATA` unset) | [ ] | [ ] |
 | 7.4 | Legacy save priority: place a valid `./doomsav1.dsg` in the current directory; F3/Load slot 1 and `-loadgame 1` load the cwd file instead of the native save-dir file; new saves to slot 1 update that same cwd file (no split-brain with native saves) | [ ] | [ ] |
-| 7.5 | Clean quit writes config (resolution, aspect, fit, fullscreen, volumes, sensitivity, gamma, screenblocks, detail, interpolation, max_fps, key bindings); restart restores them; unknown keys (`chatmacro*`, `sndserver`, etc.) are preserved | [ ] | [ ] |
+| 7.5 | Clean quit writes config (resolution, aspect, fit, fullscreen, volumes, sensitivity, gamma, screenblocks, detail, interpolation, max_fps, capture_mouse, sound channels, key bindings); restart restores them; unknown keys (`sndserver`, etc.) are preserved | [ ] | [ ] |
 | 7.6 | `-config <path>` uses and writes that file only; missing/corrupt config falls back to defaults with a warning; CRLF `.doomrc` parses | [ ] | [ ] |
 | 7.7 | WAD discovery: `DOOMWADDIR=<dir>` finds `doom.wad` or `DOOM.WAD` case-insensitively on Linux/macOS/Windows; `-iwad <file>` accepts uppercase/renamed WAD; `-iwad <dir>` searches that dir first; per-OS data dir is searched; missing WAD prints `Error: no WAD found...` and exits 255 | [ ] | [ ] |
 | 7.8 | `-file <pwad>`: shareware rejects with the C message; registered IWAD passes/fails the 23-lump check as appropriate; missing PWAD warns and continues; retail/commercial accepts PWADs | [ ] | [ ] |

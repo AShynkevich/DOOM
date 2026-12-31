@@ -989,7 +989,11 @@ pub fn resolve_settings(
         snd_channels: config.snd_channels.clamp(1, 8),
         screen_preset: cli.screen_preset.clone(),
         net,
-        capture_mouse: !cli.nocapture,
+        capture_mouse: if cli.nocapture {
+            false
+        } else {
+            config.capture_mouse
+        },
     })
 }
 
@@ -1011,6 +1015,7 @@ pub fn apply_settings_to_config(settings: &RuntimeSettings, config: &mut Config)
     config.music_volume = settings.music_volume;
     config.max_fps = settings.max_fps;
     config.interpolate = settings.interpolate;
+    config.capture_mouse = settings.capture_mouse;
     let mut bindings = settings.key_bindings.clone();
     bindings.mouseb_fire = settings.mouseb_fire;
     bindings.mouseb_strafe = settings.mouseb_strafe;

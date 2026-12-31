@@ -62,11 +62,53 @@ sudo pacman -S --needed base-devel pkgconf alsa-lib
 
 ## Build, run, and verify
 
-```sh
-# Release build (binary: target/release/doom, or doom.exe on Windows)
-cargo build --release -p doom --locked
+### Build and launch on each platform
 
-# Run without installing
+The binary name is `doom` (`doom.exe` on Windows); release output is
+`target/release/doom`. All commands below assume the repository root is the
+current directory and the Rust toolchain (`cargo`) is on `PATH` (run
+`source "$HOME/.cargo/env"` in a fresh shell after installing rustup on
+macOS/Linux).
+
+**macOS (Apple Silicon or Intel):**
+
+```sh
+xcode-select --install                  # once, if Xcode Command Line Tools are missing
+source "$HOME/.cargo/env"               # if cargo is not on PATH
+cargo build --release -p doom --locked
+./target/release/doom --help
+./target/release/doom -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 \
+  -res 1280x720 -aspect widescreen
+```
+
+**Linux (Debian/Ubuntu example):**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libasound2-dev
+source "$HOME/.cargo/env"               # if cargo is not on PATH
+cargo build --release -p doom --locked
+./target/release/doom --help
+./target/release/doom -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 \
+  -res 1280x720 -aspect widescreen
+```
+
+On Fedora use `sudo dnf install -y gcc pkgconf-pkg-config alsa-lib-devel`; on
+Arch use `sudo pacman -S --needed base-devel pkgconf alsa-lib`. Build and launch
+commands are otherwise identical.
+
+**Windows (PowerShell, after Visual Studio Build Tools + Rust MSVC toolchain):**
+
+```powershell
+cargo build --release -p doom --locked
+.\target\release\doom.exe --help
+.\target\release\doom.exe -iwad testdata\wads\DOOM.WAD -warp E1M1 -skill 3 `
+  -res 1280x720 -aspect widescreen
+```
+
+The universal development command (no manual `cd target` needed) is:
+
+```sh
 cargo run --release -p doom -- --help
 cargo run --release -p doom -- -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 -res 800x600
 ```
@@ -75,7 +117,56 @@ The workspace dev profile uses `opt-level = 2`, so `cargo run -p doom --` (with
 debug assertions) is also smooth for the software renderer. On Windows the
 built executable is `target\release\doom.exe`.
 
-Verification commands:
+### Launch examples
+
+```sh
+# Title screen + demo loop (normal launch)
+./target/release/doom -iwad testdata/wads/DOOM.WAD
+
+# Start a level directly; high-res widescreen / pillarbox / fullscreen
+./target/release/doom -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 -res 1920x1080 -aspect widescreen
+./target/release/doom -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 -res 1024x768 -aspect pillarbox
+./target/release/doom -iwad testdata/wads/DOOM.WAD -warp E1M1 -skill 3 -fullscreen
+
+# Convenience flags: silent / free the mouse cursor for multi-window play
+./target/release/doom -nosound
+./target/release/doom -nosound -nocapture
+
+# Load a save slot or explicit .dsg file; play/record/benchmark a demo
+./target/release/doom -loadgame 1
+./target/release/doom -loadgame ./doomsav1.dsg
+./target/release/doom -playdemo DEMO1
+./target/release/doom -record run1 -warp E1M1
+./target/release/doom -timedemo DEMO1 -nodraw
+
+# Two local windows (Rust-Rust UDP; loopback ports)
+./target/release/doom -nosound -nocapture -port 5028 -net 1 127.0.0.1:5029 -warp E1M1 -deathmatch -timer 1
+./target/release/doom -nosound -nocapture -port 5029 -net 2 127.0.0.1:5028 -warp E1M1 -deathmatch -timer 1
+```
+
+On Windows use `.\target\release\doom.exe` (and `testdata\wads\DOOM.WAD`);
+on macOS/Linux use `./target/release/doom` (or put the target directory on
+`PATH`).
+
+### In-game settings
+
+Press `Esc` for the main menu, then choose **Options**. The original Doom
+options (End Game, Messages, Detail, Screen Size, Mouse Sensitivity, Sound
+Volumes) remain in place, and the port adds:
+
+- **VIDEO** — Resolution (`320x200` through `3840x2160`, including 16:9,
+  16:10 and ultrawide modes), Aspect (Widescreen / Pillarbox 4:3), Fit
+  (Fit / Integer / Stretch), Fullscreen, Max FPS (30–240 or Uncapped),
+  Interpolation, and Gamma. Change values with `Left`/`Right` (or `Enter`).
+- **CONTROLS** — Mouse Sensitivity and Mouse Capture (same toggle as `Alt+M`).
+- **SOUND** (`F4` or Options → Sound) — SFX Volume, Music Volume, and Sound
+  Channels (1–8 logical channels).
+
+All menu settings are applied immediately and saved to `.doomrc` on clean
+exit. Network-specific settings will live in a separate menu later; chat
+macros remain configurable via `chatmacro0`–`chatmacro9` in `.doomrc`.
+
+### Verification commands
 
 ```sh
 cargo fmt --all -- --check
@@ -328,11 +419,12 @@ Recognized keys: `mouse_sensitivity`, `sfx_volume`, `music_volume`,
 `key_speed`, `use_mouse`, `mouseb_fire`, `mouseb_strafe`, `mouseb_forward`,
 `screenblocks`, `detaillevel`, `snd_channels`, `usegamma` (0–4), and the
 port's `screen_width`, `screen_height`, `fullscreen`, `fit`, `aspect`,
-`widen`, `max_fps`, `interpolate`.
+`widen`, `max_fps`, `interpolate`, `capture_mouse`.
 
 Defaults: 320×200, `fit`, `widescreen`, windowed, `max_fps` 120,
-`interpolate` on, `screenblocks` 9, `detaillevel` 0, mouse sensitivity 5,
-SFX/music volume 8, `snd_channels` 3, gamma 0, arrows + C key/mouse bindings.
+`interpolate` on, `capture_mouse` on, `screenblocks` 9, `detaillevel` 0,
+mouse sensitivity 5, SFX/music volume 8, `snd_channels` 3, gamma 0, arrows +
+C key/mouse bindings.
 
 ### Saves
 

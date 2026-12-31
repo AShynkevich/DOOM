@@ -561,6 +561,7 @@ pub struct Config {
     pub music_volume: i32,
     pub max_fps: u32,
     pub interpolate: bool,
+    pub capture_mouse: bool,
     // Original C default key bindings (Doom key codes, `u8`).
     pub key_right: u8,
     pub key_left: u8,
@@ -605,6 +606,7 @@ impl Default for Config {
             // Smooth 60/120 Hz presentation by default; opt out with
             // `-nointerpolate` / `interpolate 0`.
             interpolate: true,
+            capture_mouse: true,
             key_right: bindings.key_right,
             key_left: bindings.key_left,
             key_up: bindings.key_up,
@@ -789,6 +791,7 @@ impl Config {
             "music_volume" => parse_int(value).map(|v| self.music_volume = v).is_some(),
             "max_fps" | "maxfps" => parse_u32(value).map(|v| self.max_fps = v).is_some(),
             "interpolate" => parse_bool(value).map(|v| self.interpolate = v).is_some(),
+            "capture_mouse" => parse_bool(value).map(|v| self.capture_mouse = v).is_some(),
             "key_right" => parse_key_code(value).map(|v| self.key_right = v).is_some(),
             "key_left" => parse_key_code(value).map(|v| self.key_left = v).is_some(),
             "key_up" => parse_key_code(value).map(|v| self.key_up = v).is_some(),
@@ -892,6 +895,7 @@ impl Config {
         push("widen", format_bool(self.widen));
         push("max_fps", &self.max_fps.to_string());
         push("interpolate", format_bool(self.interpolate));
+        push("capture_mouse", format_bool(self.capture_mouse));
         for (key, value) in &self.extras {
             push(key, value);
         }
