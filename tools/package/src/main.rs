@@ -68,11 +68,11 @@ fn platform_tag_for_target(target: Option<&str>) -> String {
 }
 
 fn executable_name(target: Option<&str>) -> &'static str {
-    if cfg!(windows) || target.is_some_and(|target| target.contains("windows")) {
-        "doom.exe"
-    } else {
-        "doom"
-    }
+    let windows = match target {
+        Some(target) => target.contains("windows"),
+        None => cfg!(windows),
+    };
+    if windows { "doom.exe" } else { "doom" }
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {
