@@ -2625,6 +2625,13 @@ impl GameState {
 
     /// `P_UpdateSpecials` (scrolling lines and buttons).
     pub fn update_specials(&mut self) {
+        if self.level_timer {
+            self.level_time_count = self.level_time_count.wrapping_sub(1);
+            if self.level_time_count == 0 {
+                self.level_completed = true;
+                self.secret_exit = false;
+            }
+        }
         let line_specials = self.line_specials.clone();
         for line_id in line_specials {
             let (special, side0) = {

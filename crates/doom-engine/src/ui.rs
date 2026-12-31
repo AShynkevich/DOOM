@@ -2169,6 +2169,10 @@ fn draw_status_bar_with(
     if !cache.draw(fb, resources, "STBAR", ox, oy) {
         fb.fill_rect(ox, oy, SCREENWIDTH as i32, SBARHEIGHT as i32, COLOR_BLACK);
     }
+    if state.netgame {
+        let faceback = format!("STFB{cp}");
+        cache.draw(fb, resources, &faceback, ox + ST_FACESX, oy);
+    }
 
     // Ready weapon ammo (weaponinfo[readyweapon].ammo; 1994 = n/a).
     let weapon = player.ready_weapon.min(WEAPON_INFO.len() - 1);
@@ -2198,15 +2202,17 @@ fn draw_status_bar_with(
     );
     cache.draw(fb, resources, "STTPRCNT", ox + 221, oy + (171 - SBAR_Y));
 
-    // Arms background and six weapon slots (weaponowned[1..=6]).
-    cache.draw(
-        fb,
-        resources,
-        "STARMS",
-        ox + ST_ARMSBGX,
-        oy + (ST_ARMSBGY - SBAR_Y),
-    );
+    // Arms background and six weapon slots (weaponowned[1..=6]). In
+    // deathmatch the ARMS background is hidden and the frag total takes its
+    // place (`st_notdeathmatch`/`st_armson`/`st_fragson` in st_stuff.c).
     if state.deathmatch == 0 {
+        cache.draw(
+            fb,
+            resources,
+            "STARMS",
+            ox + ST_ARMSBGX,
+            oy + (ST_ARMSBGY - SBAR_Y),
+        );
         for i in 0..6usize {
             let x = ST_ARMSX + (i as i32 % 3) * ST_ARMSXSPACE;
             let y = ST_ARMSY + (i as i32 / 3) * ST_ARMSYSPACE;
@@ -3015,11 +3021,11 @@ fn draw_intermission_state_with(
             draw_wi_show_next_loc(fb, resources, cache, font, inter, pointer_on);
         }
         IntermissionPhase::StatCount => {
-            if inter.deathmatch == 0 && !inter.netgame {
-                draw_intermission_stats(fb, resources, cache, font, inter);
+            if inter.deathmatch != 0 {
+                draw_deathmatch_stats(fb, resources, cache, font, inter);
+            } else if inter.netgame {
+                draw_netgame_stats(fb, resources, cache, font, inter);
             } else {
-                // Netgame/deathmatch drawing is outside the single-player
-                // scope; keep the single-player stats layout as a fallback.
                 draw_intermission_stats(fb, resources, cache, font, inter);
             }
         }
@@ -3069,6 +3075,149 @@ fn draw_intermission_stats(
             font.draw_text_ex(fb, 176, time_y, "PAR", Some(COLOR_WHITE), 1);
         }
         draw_wi_time(fb, cache, resources, 304, time_y, inter.cnt_par);
+    }
+}
+
+/// Cooperative/netgame intermission stats (`WI_drawNetgameStats`).
+fn draw_netgame_stats(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    _font: &UiFont,
+    inter: &IntermissionState,
+) {
+    draw_intermission_bg(fb, resources, cache, inter.game_mode, inter.episode);
+    draw_wi_lf(fb, resources, cache, _font, inter);
+
+    let star_w = cache
+        .size(resources, "STFST01")
+        .map_or(24, |(w, _)| w as i32);
+    let ng_stats_x = 32 + star_w / 2 + if inter.do_frags { 0 } else { 32 };
+    let pwidth = cache.size(resources, "WIPCNT").map_or(8, |(w, _)| w as i32);
+    let kills_h = cache
+        .size(resources, "WIOSTK")
+        .map_or(12, |(_, h)| h as i32);
+
+    for (name, column) in [("WIOSTK", 1), ("WIOSTI", 2), ("WIOSTS", 3)] {
+        if let Some((w, _)) = cache.size(resources, name) {
+            cache.draw(fb, resources, name, ng_stats_x + column * 64 - w as i32, 50);
+        }
+    }
+    if inter.do_frags
+        && let Some((w, _)) = cache.size(resources, "WIFRGS")
+    {
+        cache.draw(fb, resources, "WIFRGS", ng_stats_x + 256 - w as i32, 50);
+    }
+
+    let mut y = 50 + kills_h;
+    for i in 0..MAXPLAYERS {
+        if !inter.players[i].in_game {
+            continue;
+        }
+        let x0 = ng_stats_x;
+        let p_name = format!("STPB{i}");
+        let pw = cache.size(resources, &p_name).map_or(0, |(w, _)| w as i32);
+        cache.draw(fb, resources, &p_name, x0 - pw, y);
+        if i == inter.console_player {
+            cache.draw(fb, resources, "STFST01", x0 - pw, y);
+        }
+        let mut x = x0 + 64;
+        draw_wi_percent(fb, cache, resources, x - pwidth, y + 10, inter.ng_kills[i]);
+        x += 64;
+        draw_wi_percent(fb, cache, resources, x - pwidth, y + 10, inter.ng_items[i]);
+        x += 64;
+        draw_wi_percent(
+            fb,
+            cache,
+            resources,
+            x - pwidth,
+            y + 10,
+            inter.ng_secrets[i],
+        );
+        x += 64;
+        if inter.do_frags {
+            draw_wi_num(fb, cache, resources, x, y + 10, inter.ng_frags[i], -1);
+        }
+        y += 33;
+    }
+}
+
+/// Deathmatch intermission frag matrix (`WI_drawDeathmatchStats`).
+fn draw_deathmatch_stats(
+    fb: &mut Framebuffer,
+    resources: &Resources,
+    cache: &mut PatchCache,
+    font: &UiFont,
+    inter: &IntermissionState,
+) {
+    draw_intermission_bg(fb, resources, cache, inter.game_mode, inter.episode);
+    draw_wi_lf(fb, resources, cache, font, inter);
+
+    const DM_MATRIXX: i32 = 42;
+    const DM_MATRIXY: i32 = 68;
+    const DM_SPACINGX: i32 = 40;
+    const DM_TOTALSX: i32 = 269;
+    const WI_SPACINGY: i32 = 33;
+
+    if let Some((w, _)) = cache.size(resources, "WIMSTT") {
+        cache.draw(
+            fb,
+            resources,
+            "WIMSTT",
+            DM_TOTALSX - w as i32 / 2,
+            DM_MATRIXY - WI_SPACINGY + 10,
+        );
+    }
+    cache.draw(fb, resources, "WIKILRS", 10, 100);
+    cache.draw(fb, resources, "WIVCTMS", 5, 50);
+
+    let mut x = DM_MATRIXX + DM_SPACINGX;
+    let mut y = DM_MATRIXY;
+    for i in 0..MAXPLAYERS {
+        if inter.players[i].in_game {
+            let p_name = format!("STPB{i}");
+            let pw = cache.size(resources, &p_name).map_or(0, |(w, _)| w as i32);
+            cache.draw(fb, resources, &p_name, x - pw / 2, DM_MATRIXY - WI_SPACINGY);
+            cache.draw(fb, resources, &p_name, DM_MATRIXX - pw / 2, y);
+            if i == inter.console_player {
+                cache.draw(
+                    fb,
+                    resources,
+                    "STFDEAD0",
+                    x - pw / 2,
+                    DM_MATRIXY - WI_SPACINGY,
+                );
+                cache.draw(fb, resources, "STFST01", DM_MATRIXX - pw / 2, y);
+            }
+        }
+        x += DM_SPACINGX;
+        y += WI_SPACINGY;
+    }
+
+    let w = cache
+        .size(resources, "WINUM0")
+        .map_or(12, |(w, _)| w as i32);
+    let mut y = DM_MATRIXY + 10;
+    for i in 0..MAXPLAYERS {
+        if inter.players[i].in_game {
+            let mut x = DM_MATRIXX + DM_SPACINGX;
+            for j in 0..MAXPLAYERS {
+                if inter.players[j].in_game {
+                    draw_wi_num(fb, cache, resources, x + w, y, inter.dm_frags[i][j], 2);
+                }
+                x += DM_SPACINGX;
+            }
+            draw_wi_num(
+                fb,
+                cache,
+                resources,
+                DM_TOTALSX + w,
+                y,
+                inter.dm_totals[i],
+                2,
+            );
+        }
+        y += WI_SPACINGY;
     }
 }
 
@@ -3846,7 +3995,7 @@ impl UiState {
         self.gamma = gamma.clamp(0, 4);
     }
 
-    fn show_message(&mut self, text: &str) {
+    pub fn show_message(&mut self, text: &str) {
         self.current_message = Some(text.to_string());
         self.message_tics = MSG_TIMEOUT;
     }
@@ -4774,6 +4923,7 @@ impl UiState {
             return UiAction::None;
         }
         if self.game_mode.is_commercial()
+            && !self.netgame
             && matches!(
                 key,
                 UiKey::Enter | UiKey::Char(b' ') | UiKey::Char(b'u') | UiKey::Char(b'U')
@@ -5058,7 +5208,9 @@ impl UiState {
         let first = inter.bcnt == 0;
         if self.intermission_key_accel {
             self.intermission_key_accel = false;
-            inter.acceleratestage = true;
+            if !self.netgame {
+                inter.acceleratestage = true;
+            }
         }
         // WI_checkForAccelerate: command button press edges.
         for i in 0..MAXPLAYERS {
@@ -6594,6 +6746,48 @@ mod tests {
         let sounds = ui.take_sounds();
         assert!(sounds.contains(&SFX_BAREXP));
         assert!(sounds.contains(&SFX_SGCOCK));
+    }
+
+    #[test]
+    fn netgame_and_deathmatch_intermission_stats_draw() {
+        let Some((wad, resources)) = load_resources() else {
+            return;
+        };
+        let mut state = fresh_state(&wad, GameMode::Registered);
+        state.player_in_game = [true, true, false, false];
+        state.players[1].kill_count = 4;
+        state.players[0].frags[1] = 3;
+        state.players[1].frags[0] = 1;
+        let font = UiFont::from_resources(&resources);
+
+        state.netgame = true;
+        state.deathmatch = 0;
+        let mut inter = IntermissionState::capture(&state, 1, 1, false);
+        inter.phase = IntermissionPhase::StatCount;
+        inter.ng_state = 2;
+        inter.do_frags = true;
+        let mut cache = PatchCache::new();
+        let mut fb = Framebuffer::new(320, 200);
+        draw_intermission_state_with(&mut fb, &resources, &mut cache, &font, &inter);
+        assert!(fb.pixels.iter().any(|&p| p != 0));
+        // Drawing the netgame table must differ from the single-player table.
+        let mut sp = inter.clone();
+        sp.netgame = false;
+        let mut fb_sp = Framebuffer::new(320, 200);
+        draw_intermission_state_with(&mut fb_sp, &resources, &mut cache, &font, &sp);
+        assert_ne!(fb.pixels, fb_sp.pixels);
+
+        state.deathmatch = 1;
+        let mut dm = IntermissionState::capture(&state, 1, 1, false);
+        dm.phase = IntermissionPhase::StatCount;
+        dm.dm_state = 2;
+        dm.dm_frags[0][1] = 3;
+        dm.dm_frags[1][0] = 1;
+        dm.dm_totals = [3, 1, 0, 0];
+        let mut fb_dm = Framebuffer::new(320, 200);
+        draw_intermission_state_with(&mut fb_dm, &resources, &mut cache, &font, &dm);
+        assert!(fb_dm.pixels.iter().any(|&p| p != 0));
+        assert_ne!(fb_dm.pixels, fb.pixels);
     }
 
     #[test]

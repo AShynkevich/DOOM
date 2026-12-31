@@ -16,6 +16,7 @@ pub mod items;
 pub mod level;
 pub mod maputl;
 pub mod movement;
+pub mod net;
 pub mod player;
 pub mod preview;
 pub mod pspr;

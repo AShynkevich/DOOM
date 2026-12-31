@@ -12,7 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use doom_core::wad::WadDirectory;
-use doom_engine::game::{GameMode, Skill};
+use doom_engine::game::{GameMode, MAXPLAYERS, Skill};
+use doom_engine::net::DEFAULT_DOOM_PORT;
 use doom_engine::render::AspectPolicy;
 use doom_platform::FitMode;
 use doom_platform::paths::{AspectMode, Config, InputBindings};
@@ -24,6 +25,34 @@ pub enum WarpSpec {
     Named(String),
     /// Numeric `-warp` arguments (`-warp 1 2` on Doom 1, `-warp 7` on Doom 2).
     Numeric { first: u32, second: Option<u32> },
+}
+
+/// Parsed `-net <consoleplayer> <host>...` argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetCliArgs {
+    pub consoleplayer: usize,
+    pub hosts: Vec<String>,
+}
+
+/// Resolved network-game options for a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetOptions {
+    pub consoleplayer: usize,
+    /// Remote hosts (excluding self), in node 1.. order.
+    pub hosts: Vec<String>,
+    pub port: u16,
+    pub ticdup: i32,
+    pub extratic: bool,
+    /// `0` = cooperative, `1` = deathmatch, `2` = altdeath.
+    pub deathmatch: i32,
+    /// Deathmatch level timer in minutes (`-timer N`, `-avg` = 20).
+    pub timer_minutes: Option<u16>,
+}
+
+impl NetOptions {
+    pub fn numnodes(&self) -> usize {
+        self.hosts.len() + 1
+    }
 }
 
 /// Parsed interactive command-line overrides (before loading `.doomrc`).
@@ -67,6 +96,15 @@ pub struct CliArgs {
     pub turbo_scale: Option<i32>,
     /// Canonical `-preset` name (e.g. `800x600`) when selected on the CLI.
     pub screen_preset: Option<String>,
+    pub net: Option<NetCliArgs>,
+    pub net_port: Option<u16>,
+    pub ticdup: Option<i32>,
+    pub extratic: bool,
+    pub deathmatch: bool,
+    pub altdeath: bool,
+    pub timer_minutes: Option<u16>,
+    pub avg: bool,
+    pub nocapture: bool,
 }
 
 /// Fully resolved runtime settings (CLI overrides applied over `.doomrc`).
@@ -108,6 +146,8 @@ pub struct RuntimeSettings {
     pub use_mouse: bool,
     pub snd_channels: i32,
     pub screen_preset: Option<String>,
+    pub net: Option<NetOptions>,
+    pub capture_mouse: bool,
 }
 
 pub const MIN_RENDER_WIDTH: usize = 64;
@@ -632,6 +672,85 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 "fast" => cli.fast = true,
                 "respawn" => cli.respawn = true,
                 "nosound" | "no-sound" | "nosfx" => cli.nosound = true,
+                "nocapture" | "no-capture" | "nomousecapture" => cli.nocapture = true,
+                "deathmatch" => cli.deathmatch = true,
+                "altdeath" => cli.altdeath = true,
+                "extratic" => cli.extratic = true,
+                "avg" => cli.avg = true,
+                "port" => {
+                    let value = take_value(args, &mut i, inline, "-port")?;
+                    let port: u16 = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid network port '{value}'"))?;
+                    if port == 0 {
+                        return Err("network port must be non-zero".into());
+                    }
+                    cli.net_port = Some(port);
+                }
+                "dup" => {
+                    let value = take_value(args, &mut i, inline, "-dup")?;
+                    let dup: i32 = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid -dup value '{value}'"))?;
+                    cli.ticdup = Some(dup.clamp(1, 9));
+                }
+                "timer" => {
+                    let value = take_value(args, &mut i, inline, "-timer")?;
+                    let minutes: u16 = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid -timer minutes '{value}'"))?;
+                    cli.timer_minutes = Some(minutes);
+                }
+                "net" => {
+                    let player_token = if let Some(v) = inline {
+                        v.to_string()
+                    } else {
+                        let next = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing player number for -net".to_string())?;
+                        if next.starts_with('-') {
+                            return Err("missing player number for -net".into());
+                        }
+                        i += 1;
+                        next.clone()
+                    };
+                    let player_num: usize = player_token
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid -net player number '{player_token}'"))?;
+                    if !(1..=MAXPLAYERS).contains(&player_num) {
+                        return Err(format!(
+                            "-net player number must be 1..={MAXPLAYERS}, got {player_num}"
+                        ));
+                    }
+                    let mut hosts = Vec::new();
+                    while let Some(next) = args.get(i + 1)
+                        && !next.starts_with('-')
+                    {
+                        hosts.push(next.clone());
+                        i += 1;
+                    }
+                    if hosts.is_empty() {
+                        return Err("-net expects at least one remote host".into());
+                    }
+                    if hosts.len() + 1 > MAXPLAYERS {
+                        return Err(format!("-net supports at most {MAXPLAYERS} players/nodes"));
+                    }
+                    let consoleplayer = player_num - 1;
+                    if consoleplayer > hosts.len() {
+                        return Err(format!(
+                            "-net player {player_num} out of range for {} nodes",
+                            hosts.len() + 1
+                        ));
+                    }
+                    cli.net = Some(NetCliArgs {
+                        consoleplayer,
+                        hosts,
+                    });
+                }
                 "2" | "3" | "4" if inline.is_none() => {
                     let factor = key.parse::<u32>().unwrap_or(1);
                     cli.width = Some(320 * factor);
@@ -640,19 +759,10 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     cli.screen_preset = None;
                 }
                 // Accepted legacy flags with no gameplay effect yet.
-                "devparm" | "nodraw" | "noblit" | "debugfile" | "deathmatch" | "altdeath"
-                | "extratic" | "avg" | "cdrom" | "shdev" | "regdev" | "comdev" => {}
-                "port" | "statcopy" | "timer" | "dup" => {
+                "devparm" | "nodraw" | "noblit" | "debugfile" | "cdrom" | "shdev" | "regdev"
+                | "comdev" => {}
+                "statcopy" => {
                     skip_optional_value(args, &mut i, inline);
-                }
-                "net" => {
-                    if inline.is_none() {
-                        while let Some(next) = args.get(i + 1)
-                            && !next.starts_with('-')
-                        {
-                            i += 1;
-                        }
-                    }
                 }
                 "wart" => {
                     if inline.is_none() {
@@ -770,7 +880,7 @@ pub fn resolve_start_map(cli: &CliArgs, mode: GameMode) -> Option<String> {
             Some(format!("E{}M1", clamp_episode(mode, episode)))
         };
     }
-    if cli.skill.is_some() || cli.record.is_some() {
+    if cli.skill.is_some() || cli.record.is_some() || cli.net.is_some() {
         return Some(default_start_map(mode).to_string());
     }
     None
@@ -798,6 +908,45 @@ pub fn resolve_settings(
     let bindings = config.bindings();
     let max_demo_kb = cli.max_demo_kb.unwrap_or(DEFAULT_MAX_DEMO_KB);
     let max_demo_bytes = (max_demo_kb as usize).saturating_mul(1024);
+    if cli.net.is_some()
+        && (cli.play_demo.is_some()
+            || cli.timedemo.is_some()
+            || cli.loadgame.is_some()
+            || cli.record.is_some())
+    {
+        return Err("-net cannot be combined with -playdemo/-timedemo/-loadgame/-record".into());
+    }
+    let net = if let Some(net_cli) = &cli.net {
+        let deathmatch = if cli.altdeath {
+            2
+        } else if cli.deathmatch {
+            1
+        } else {
+            0
+        };
+        let timer_minutes = if deathmatch != 0 {
+            if let Some(minutes) = cli.timer_minutes {
+                Some(minutes)
+            } else if cli.avg {
+                Some(20)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(NetOptions {
+            consoleplayer: net_cli.consoleplayer,
+            hosts: net_cli.hosts.clone(),
+            port: cli.net_port.unwrap_or(DEFAULT_DOOM_PORT),
+            ticdup: cli.ticdup.unwrap_or(1),
+            extratic: cli.extratic,
+            deathmatch,
+            timer_minutes,
+        })
+    } else {
+        None
+    };
     Ok(RuntimeSettings {
         width,
         height,
@@ -839,6 +988,8 @@ pub fn resolve_settings(
         use_mouse: bindings.use_mouse,
         snd_channels: config.snd_channels.clamp(1, 8),
         screen_preset: cli.screen_preset.clone(),
+        net,
+        capture_mouse: !cli.nocapture,
     })
 }
 
@@ -1199,6 +1350,93 @@ mod tests {
         assert_eq!((settings.width, settings.height), (800, 600));
         assert_eq!(settings.screen_preset.as_deref(), Some("800x600"));
         assert_eq!(settings.aspect, AspectPolicy::Widescreen);
+    }
+
+    #[test]
+    fn nocapture_flag_disables_mouse_capture() {
+        let settings = resolve_settings(
+            &parse_args(&args(&["-nocapture"])).unwrap(),
+            &Config::default(),
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert!(!settings.capture_mouse);
+        let settings = resolve_settings(
+            &parse_args(&args(&[])).unwrap(),
+            &Config::default(),
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert!(settings.capture_mouse);
+    }
+
+    #[test]
+    fn parses_network_game_flags_and_resolves_options() {
+        let cli = parse_args(&args(&[
+            "-net",
+            "2",
+            "127.0.0.1:2342",
+            "127.0.0.1:2343",
+            "-port",
+            "2344",
+            "-dup",
+            "12",
+            "-extratic",
+            "-deathmatch",
+            "-altdeath",
+            "-timer",
+            "15",
+            "-avg",
+        ]))
+        .unwrap_or_else(|e| panic!("unexpected parse error: {e}"));
+        let net = cli.net.as_ref().expect("net args");
+        assert_eq!(net.consoleplayer, 1);
+        assert_eq!(net.hosts, ["127.0.0.1:2342", "127.0.0.1:2343"]);
+        assert_eq!(cli.net_port, Some(2344));
+        assert_eq!(cli.ticdup, Some(9));
+        let settings =
+            resolve_settings(&cli, &Config::default(), GameMode::Registered).expect("settings");
+        let opts = settings.net.expect("net options");
+        assert_eq!(opts.numnodes(), 3);
+        assert_eq!(opts.consoleplayer, 1);
+        assert_eq!(opts.port, 2344);
+        assert_eq!(opts.ticdup, 9);
+        assert!(opts.extratic);
+        assert_eq!(opts.deathmatch, 2);
+        assert_eq!(opts.timer_minutes, Some(15));
+        // -net forces autostart at the default map.
+        assert_eq!(settings.start_map.as_deref(), Some("E1M1"));
+
+        // -avg supplies a 20 minute deathmatch timer.
+        let cli = parse_args(&args(&[
+            "-net",
+            "1",
+            "127.0.0.1:2342",
+            "-deathmatch",
+            "-avg",
+        ]))
+        .unwrap();
+        let opts = resolve_settings(&cli, &Config::default(), GameMode::Registered)
+            .unwrap()
+            .net
+            .unwrap();
+        assert_eq!(opts.deathmatch, 1);
+        assert_eq!(opts.timer_minutes, Some(20));
+        assert_eq!(opts.port, DEFAULT_DOOM_PORT);
+        assert_eq!(opts.ticdup, 1);
+
+        // Invalid forms and conflicting modes are rejected.
+        assert!(parse_args(&args(&["-net", "1"])).is_err());
+        assert!(parse_args(&args(&["-net", "0", "remote"])).is_err());
+        assert!(parse_args(&args(&["-net", "5", "a", "b", "c", "d"])).is_err());
+        assert!(parse_args(&args(&["-net", "1", "a", "b", "c", "d"])).is_err());
+        assert!(parse_args(&args(&["-port", "0"])).is_err());
+        assert!(parse_args(&args(&["-timer", "x"])).is_err());
+        let cli = parse_args(&args(&[
+            "-net", "1", "remote", "-warp", "E1M1", "-record", "demo",
+        ]))
+        .unwrap();
+        assert!(resolve_settings(&cli, &Config::default(), GameMode::Registered).is_err());
     }
 
     #[test]

@@ -301,6 +301,18 @@ fn read_meta_prefix(r: &mut Reader<'_>) -> Result<MetaPrefix, String> {
 impl GameState {
     /// Deterministic FNV-1a hash of simulation state for regression traces.
     pub fn trace_hash(&self) -> u64 {
+        self.trace_hash_inner(true)
+    }
+
+    /// Like [`GameState::trace_hash`], but excludes the presentation-only
+    /// `M_Random` index (status bar/sound pitch), which can legitimately
+    /// differ between network clients with different local listeners.
+    /// Gameplay RNG (`P_Random`), players, mobjs and world state are included.
+    pub fn gameplay_hash(&self) -> u64 {
+        self.trace_hash_inner(false)
+    }
+
+    fn trace_hash_inner(&self, include_m_random: bool) -> u64 {
         fn mix(h: &mut u64, v: u64) {
             for b in v.to_le_bytes() {
                 *h ^= u64::from(b);
@@ -309,7 +321,9 @@ impl GameState {
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         mix(&mut h, self.leveltime as u32 as u64);
-        mix(&mut h, self.rng.rnd_index() as u64);
+        if include_m_random {
+            mix(&mut h, self.rng.rnd_index() as u64);
+        }
         mix(&mut h, self.rng.prnd_index() as u64);
         mix(&mut h, self.totalkills as u32 as u64);
         mix(&mut h, self.totalitems as u32 as u64);

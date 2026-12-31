@@ -15,7 +15,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::input::{PlatformEvent, map_winit_key, map_winit_mouse_button};
@@ -57,6 +57,16 @@ pub trait AppHandler {
     fn on_frame_with_control(&mut self, presenter: &mut Presenter, _control: &mut AppControl) {
         self.on_frame(presenter);
     }
+
+    /// True when simulation/network work must continue while the window is
+    /// unfocused, occluded, or minimized (multiplayer lockstep).
+    fn needs_background_ticks(&self) -> bool {
+        false
+    }
+
+    /// Advance and present a frame while this window is unfocused/occluded
+    /// (multiplayer clients must keep transmitting and showing state).
+    fn on_background_frame(&mut self, _presenter: &mut Presenter, _control: &mut AppControl) {}
 }
 
 /// Options for the native window loop.
@@ -288,6 +298,9 @@ impl<H: AppHandler> WindowApp<'_, H> {
     }
 
     fn is_paused(&self) -> bool {
+        if self.handler.needs_background_ticks() {
+            return false;
+        }
         self.active
             .as_ref()
             .is_some_and(|active| !active.focused || active.occluded || active.minimized)
@@ -335,6 +348,12 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
                     && fullscreen_shortcut(self.modifiers, &event.logical_key)
                 {
                     self.emit(PlatformEvent::ToggleFullscreen, event_loop);
+                    return;
+                }
+                if event.state == ElementState::Pressed
+                    && mouse_capture_shortcut(self.modifiers, event.physical_key)
+                {
+                    self.emit(PlatformEvent::ToggleMouseCapture, event_loop);
                     return;
                 }
                 if let Some(code) = map_winit_key(&event.logical_key) {
@@ -468,7 +487,9 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
             event_loop.exit();
             return;
         }
-        if !active.focused || active.occluded || active.minimized {
+        let background = self.handler.needs_background_ticks();
+        let visible = active.focused && !active.occluded && !active.minimized;
+        if !visible && !background {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -476,8 +497,33 @@ impl<H: AppHandler> ApplicationHandler for WindowApp<'_, H> {
         let now = Instant::now();
         let due = self.next_frame.is_none_or(|deadline| now >= deadline);
         if due {
-            active.window.request_redraw();
-            self.next_frame = frame_interval(max_fps).map(|interval| now + interval);
+            if visible {
+                if let Some(active) = self.active.as_ref() {
+                    active.window.request_redraw();
+                }
+            } else if let Some(active) = self.active.as_mut() {
+                // Multiplayer lockstep must continue even when this window is
+                // unfocused/occluded/minimized; keep presenting so all visible
+                // test windows stay in sync (capped to 60 Hz).
+                self.handler
+                    .on_background_frame(&mut active.presenter, &mut active.control);
+            }
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.control.exit_requested)
+            {
+                event_loop.exit();
+                return;
+            }
+            let target_fps = if visible {
+                max_fps
+            } else if max_fps == 0 {
+                60
+            } else {
+                max_fps.min(60)
+            };
+            self.next_frame = frame_interval(target_fps).map(|interval| now + interval);
         }
         match self.next_frame {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -548,6 +594,12 @@ fn fullscreen_shortcut(modifiers: ModifiersState, key: &Key) -> bool {
     modifiers.alt_key() && matches!(key, Key::Named(NamedKey::Enter))
 }
 
+/// Modern control shortcut: Alt+M toggles relative mouse capture so users can
+/// free the cursor without opening the menu (handy with several windows).
+fn mouse_capture_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
+    modifiers.alt_key() && key == PhysicalKey::Code(KeyCode::KeyM)
+}
+
 /// Run the native window loop with explicit startup options (initial size,
 /// fullscreen, and render-rate cap). Must be called on the main thread.
 pub fn run_window_with_options<H: AppHandler>(
@@ -589,6 +641,22 @@ mod tests {
         assert_eq!(effective_max_fps(60, Some(144_000)), 60);
         assert_eq!(effective_max_fps(120, None), 120);
         assert_eq!(effective_max_fps(0, Some(60_000)), 0);
+    }
+
+    #[test]
+    fn alt_m_toggles_mouse_capture_only_with_alt() {
+        assert!(mouse_capture_shortcut(
+            ModifiersState::ALT,
+            PhysicalKey::Code(KeyCode::KeyM)
+        ));
+        assert!(!mouse_capture_shortcut(
+            ModifiersState::empty(),
+            PhysicalKey::Code(KeyCode::KeyM)
+        ));
+        assert!(!mouse_capture_shortcut(
+            ModifiersState::ALT,
+            PhysicalKey::Code(KeyCode::KeyG)
+        ));
     }
 
     #[test]

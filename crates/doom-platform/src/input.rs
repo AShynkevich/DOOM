@@ -73,6 +73,8 @@ pub enum PlatformEvent {
     FocusLost,
     /// User-requested windowed/borderless-fullscreen toggle (Alt+Enter).
     ToggleFullscreen,
+    /// User-requested mouse capture on/off toggle (Alt+M).
+    ToggleMouseCapture,
 }
 
 /// Map a printable ASCII character to a Doom key code, uppercasing ASCII

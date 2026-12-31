@@ -10,6 +10,7 @@
 
 pub mod audio;
 pub mod input;
+pub mod net;
 pub mod pacing;
 pub mod paths;
 pub mod presenter;

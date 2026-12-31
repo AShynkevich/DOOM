@@ -18,6 +18,7 @@ use doom_engine::resources::Resources;
 mod app;
 mod audio;
 mod cli;
+mod net_runtime;
 mod render_cmd;
 
 fn main() -> ExitCode {
@@ -538,7 +539,9 @@ pub(crate) fn print_usage() {
          \x20             [-aspect widescreen|pillarbox] [-fullscreen] [-fit fit|integer|stretch]\n\
          \x20             [-screenblocks 3-11] [-playdemo <name>] [-timedemo <name>]\n\
          \x20             [-loadgame <slot>] [-record <name> [-maxdemo N]] [-turbo [scale]]\n\
-         \x20             [-config <path>] [-maxfps N] [-nointerpolate] [-nosound]\n\
+         \x20             [-config <path>] [-maxfps N] [-nointerpolate] [-nocapture] [-nosound]\n\
+         \x20             [-net <player 1-4> <host>...] [-port N] [-dup 1-9] [-extratic]\n\
+         \x20             [-deathmatch|-altdeath] [-timer N] [-avg]\n\
          \x20      doom --wad-info [<wad>] | --validate-maps [<wad>]\n\
          \x20      doom --spawn-preview <map> [<wad>]\n\
          \x20      doom --map-preview <map> [<wad>] [<out.bmp>]\n\

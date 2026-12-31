@@ -15,8 +15,9 @@ use doom_core::wad::WadDirectory;
 use doom_engine::demo::{
     DEMOMARKER, DemoHeader, DemoRecorder, RecordStatus, demo_lump_or_file, parse_level_episode_map,
 };
-use doom_engine::game::{GameMode, GameState, PlayerState, Skill, TicCmd};
+use doom_engine::game::{GameMode, GameState, MAXPLAYERS, PlayerState, Skill, TicCmd};
 use doom_engine::gfx::{Framebuffer, gamma_palette, parse_playpal};
+use doom_engine::net::{NetEvent, NetPacket, SetupInfo};
 use doom_engine::render::{
     AspectPolicy, RenderTarget, Renderer, SectorHeights, ViewPose, ViewSettings,
     interpolate_sector_heights, interpolate_view_pose,
@@ -36,8 +37,10 @@ use doom_platform::{
 };
 
 use crate::cli::{
-    RuntimeSettings, apply_settings_to_config, detect_game_mode, parse_args, resolve_settings,
+    NetOptions, RuntimeSettings, apply_settings_to_config, detect_game_mode, parse_args,
+    resolve_settings,
 };
+use crate::net_runtime::NetRuntime;
 
 // Doom movement/turn constants (`g_game.c`).
 const ANGLE_TURN: [i32; 3] = [640, 1280, 320];
@@ -48,6 +51,8 @@ const BT_ATTACK: u8 = 1;
 const BT_USE: u8 = 2;
 const BT_CHANGE: u8 = 4;
 const BT_WEAPONSHIFT: u8 = 3;
+const BT_SPECIAL: u8 = 128;
+const BTS_PAUSE: u8 = 1;
 
 const LOGICAL_WIDTH: usize = 320;
 const LOGICAL_HEIGHT: usize = 200;
@@ -76,6 +81,7 @@ pub struct SessionSettings {
     pub record: Option<String>,
     pub max_demo_bytes: usize,
     pub save_env: Option<doom_platform::EnvContext>,
+    pub net: Option<NetOptions>,
 }
 
 impl Default for SessionSettings {
@@ -102,6 +108,7 @@ impl Default for SessionSettings {
             record: None,
             max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
             save_env: None,
+            net: None,
         }
     }
 }
@@ -130,6 +137,7 @@ impl SessionSettings {
             record: settings.record.clone(),
             max_demo_bytes: settings.max_demo_bytes,
             save_env: None,
+            net: settings.net.clone(),
         }
     }
 }
@@ -198,6 +206,8 @@ pub struct DoomSession {
     dclicks2: i32,
     pub usegamma: i32,
     pub pending_error: Option<String>,
+    net: Option<NetRuntime>,
+    net_send_pause: bool,
     recorder: Option<DemoRecorder>,
     record_name: Option<String>,
     max_demo_bytes: usize,
@@ -232,6 +242,29 @@ impl DoomSession {
         base_game_mode: GameMode,
         settings: SessionSettings,
     ) -> Result<Self, String> {
+        let mut settings = settings;
+        let mut net_runtime: Option<NetRuntime> = None;
+        if let Some(options) = settings.net.clone() {
+            let leader_info = build_net_setup_info(base_game_mode, &settings, &options);
+            let (runtime, info) = crate::net_runtime::establish(&options, leader_info)?;
+            let mut negotiated = options.clone();
+            negotiated.deathmatch = i32::from(info.deathmatch);
+            negotiated.ticdup = i32::from(info.ticdup);
+            negotiated.extratic = info.extratic;
+            negotiated.timer_minutes = (info.timer_minutes > 0).then_some(info.timer_minutes);
+            settings.net = Some(negotiated);
+            settings.skill = info.skill;
+            settings.nomonsters = info.nomonsters;
+            settings.fast = info.fast;
+            settings.respawn = info.respawn;
+            let map_name = if base_game_mode.is_commercial() {
+                format!("MAP{:02}", info.map.clamp(1, 32))
+            } else {
+                format!("E{}M{}", info.episode.clamp(1, 4), info.map.clamp(1, 9))
+            };
+            settings.start_map = Some(map_name);
+            net_runtime = Some(runtime);
+        }
         let resources =
             Resources::load(&wads).map_err(|e| format!("failed to load resources: {e}"))?;
         let palettes = parse_playpal(&resources.playpal);
@@ -308,6 +341,8 @@ impl DoomSession {
             dclicks2: 0,
             usegamma: settings.usegamma.clamp(0, 4),
             pending_error: None,
+            net: net_runtime,
+            net_send_pause: false,
             recorder: None,
             record_name: None,
             max_demo_bytes: settings.max_demo_bytes,
@@ -385,7 +420,7 @@ impl DoomSession {
             PlatformEvent::FocusLost | PlatformEvent::QuitRequested => {
                 self.on_input_focus_lost();
             }
-            PlatformEvent::ToggleFullscreen => {}
+            PlatformEvent::ToggleFullscreen | PlatformEvent::ToggleMouseCapture => {}
         }
     }
 
@@ -564,7 +599,18 @@ impl DoomSession {
     }
 
     /// Advance the simulation/UI by `ticks` fixed 35 Hz tics.
+    ///
+    /// In a network game `ticks` adds to the lockstep budget and the network
+    /// pump is driven even when `ticks == 0` so input packets and retransmits
+    /// can flow between simulation tics.
     pub fn tick_tics(&mut self, ticks: u32) {
+        if self.net.is_some() {
+            if let Some(net) = self.net.as_mut() {
+                net.budget = net.budget.saturating_add(ticks);
+            }
+            self.net_pump();
+            return;
+        }
         for _ in 0..ticks {
             if self.quit_requested {
                 break;
@@ -574,6 +620,269 @@ impl DoomSession {
             let pan_after = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
             self.prev_automap_pan = pan_before;
             self.curr_automap_pan = pan_after;
+        }
+    }
+
+    pub fn is_netgame(&self) -> bool {
+        self.net.is_some()
+    }
+
+    pub fn disconnect_network(&mut self) {
+        if let Some(net) = self.net.as_mut() {
+            net.disconnect();
+        }
+    }
+
+    fn fail_net(&mut self, err: String) {
+        if self.pending_error.is_none() {
+            self.pending_error = Some(err);
+        }
+        self.quit_requested = true;
+        self.disconnect_network();
+    }
+
+    fn net_send_packets(&mut self, packets: Vec<(usize, NetPacket)>) {
+        let result = if let Some(net) = self.net.as_mut() {
+            net.send_packets(&packets)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = result {
+            self.fail_net(err);
+        }
+    }
+
+    fn net_poll_packets(&mut self) {
+        let (events, err) = {
+            let Some(net) = self.net.as_mut() else {
+                return;
+            };
+            match net.transport.recv_all() {
+                Ok(raw) => {
+                    let mut events = Vec::new();
+                    let mut err = None;
+                    for (node, bytes) in raw {
+                        let Ok(packet) = NetPacket::decode(&bytes) else {
+                            continue;
+                        };
+                        match net.game.receive_packet(node, &packet) {
+                            Ok(ev) => events.extend(ev),
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    (events, err)
+                }
+                Err(e) => (Vec::new(), Some(e)),
+            }
+        };
+        if let Some(err) = err {
+            self.fail_net(err);
+            return;
+        }
+        for event in events {
+            match event {
+                NetEvent::PlayerExit { player, .. } => {
+                    if player < MAXPLAYERS && self.state.player_in_game[player] {
+                        self.state.player_in_game[player] = false;
+                        if let Some(net) = self.net.as_mut() {
+                            net.players_in_game[player] = false;
+                        }
+                        let cp = self.state.console_player.min(MAXPLAYERS - 1);
+                        self.state.players[cp].message =
+                            Some(format!("Player {} left the game", player + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    fn net_generate_local_command_if_needed(&mut self) {
+        if self.quit_requested || self.net.is_none() {
+            return;
+        }
+        let (need, ticdup) = {
+            let net = self.net.as_ref().unwrap();
+            (
+                net.game.maketic <= self.state.gametic / net.game.ticdup,
+                net.game.ticdup,
+            )
+        };
+        if !need {
+            return;
+        }
+        let mut cmd = self.build_ticcmd_scaled(ticdup);
+        if self.net_send_pause {
+            self.net_send_pause = false;
+            cmd.buttons = BT_SPECIAL | BTS_PAUSE;
+        }
+        let result = if let Some(net) = self.net.as_mut() {
+            net.game.stamp_local_consistency(&mut cmd);
+            net.game.add_local_cmd(cmd)
+        } else {
+            Ok(Vec::new())
+        };
+        match result {
+            Ok(packets) => self.net_send_packets(packets),
+            Err(err) => self.fail_net(err),
+        }
+    }
+
+    fn net_flush_retransmits_if_needed(&mut self) {
+        if self.quit_requested || self.net.is_none() {
+            return;
+        }
+        let should = {
+            let net = self.net.as_mut().unwrap();
+            net.game.take_resend_pending() || net.game.any_remoteresend()
+        };
+        if !should {
+            return;
+        }
+        let result = self.net.as_mut().unwrap().game.build_packets();
+        match result {
+            Ok(packets) => self.net_send_packets(packets),
+            Err(err) => self.fail_net(err),
+        }
+    }
+
+    fn net_execute_tick(&mut self) {
+        let gametic = self.state.gametic;
+        if self.net.is_none() {
+            return;
+        }
+        if self.state.level.is_some()
+            && let Err(err) = self.state.reborn_net_players()
+        {
+            self.fail_net(err.to_string());
+            return;
+        }
+        let active = self.state.player_in_game;
+        let mut commands = [TicCmd::default(); MAXPLAYERS];
+        let mut err = None;
+        for i in 0..MAXPLAYERS {
+            if !active[i] {
+                continue;
+            }
+            let cmd = self.net.as_ref().unwrap().game.cmd_for_player(i, gametic);
+            let next_value = if let Some(mo_id) = self.state.players[i].mo {
+                self.state
+                    .mobjs
+                    .get(mo_id.index())
+                    .map_or(0, |mo| mo.x as i16)
+            } else {
+                self.state.rng.rnd_index() as i16
+            };
+            if let Some(net) = self.net.as_mut()
+                && let Err(e) = net.game.consistency_step(i, gametic, &cmd, next_value)
+            {
+                err = Some(e);
+                break;
+            }
+            commands[i] = cmd;
+            self.state.players[i].cmd = cmd;
+        }
+        if let Some(err) = err {
+            self.fail_net(err);
+            return;
+        }
+        let mut pause_toggle = false;
+        for i in 0..MAXPLAYERS {
+            if !active[i] {
+                continue;
+            }
+            let buttons = commands[i].buttons;
+            if buttons & BT_SPECIAL != 0 && buttons & 3 == BTS_PAUSE {
+                pause_toggle = true;
+            }
+        }
+        if pause_toggle {
+            self.state.paused = !self.state.paused;
+            if self.state.paused {
+                self.state.sound.pause_music();
+            } else {
+                self.state.sound.resume_music();
+            }
+        }
+        let pan_before = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
+        if self.ui.screen == GameScreen::Level && self.state.level.is_some() {
+            if self.state.paused {
+                self.tick_global_shell(true);
+                self.ui.tick(&mut self.state);
+                self.apply_pending_actions();
+            } else {
+                let before_pose = self.capture_view_pose();
+                let before_sector_heights = self.capture_sector_heights();
+                self.state.tick();
+                self.prev_pose = before_pose;
+                self.curr_pose = self.capture_view_pose();
+                self.prev_sector_heights = before_sector_heights;
+                self.curr_sector_heights = self.capture_sector_heights();
+                self.ui.tick(&mut self.state);
+                self.apply_pending_actions();
+            }
+        } else {
+            self.tick_global_shell(false);
+            self.ui.tick(&mut self.state);
+            self.apply_pending_actions();
+        }
+        let pan_after = (self.ui.automap_view.pan_x, self.ui.automap_view.pan_y);
+        self.prev_automap_pan = pan_before;
+        self.curr_automap_pan = pan_after;
+        self.sync_sound_volumes();
+        for sfx in self.ui.take_sounds() {
+            self.state.start_sound(None, sfx);
+        }
+        self.ui
+            .set_automap_mapped(self.renderer.mapped_lines.clone());
+    }
+
+    fn net_pump(&mut self) {
+        if self.quit_requested || self.net.is_none() {
+            return;
+        }
+        self.sync_sound_volumes();
+        self.process_pending_keys();
+        self.apply_pending_actions();
+        loop {
+            if self.quit_requested || self.net.is_none() {
+                break;
+            }
+            self.net_poll_packets();
+            if self.quit_requested {
+                break;
+            }
+            self.net_generate_local_command_if_needed();
+            self.net_flush_retransmits_if_needed();
+            if self.quit_requested {
+                break;
+            }
+            let budget = self.net.as_ref().map_or(0, |net| net.budget);
+            if budget == 0 {
+                break;
+            }
+            let available = self
+                .net
+                .as_ref()
+                .map_or(0, |net| net.game.available_tics(self.state.gametic));
+            if available <= 0 {
+                break;
+            }
+            self.net_execute_tick();
+            if self.quit_requested {
+                break;
+            }
+            if let Some(net) = self.net.as_mut() {
+                net.budget = net.budget.saturating_sub(1);
+            }
+        }
+        if !self.quit_requested && self.net.is_some() {
+            // Keep one network command queued ahead so the next 35 Hz tic can
+            // run without waiting a full display frame for the peer packet.
+            self.net_generate_local_command_if_needed();
+            self.net_flush_retransmits_if_needed();
         }
     }
 
@@ -771,17 +1080,35 @@ impl DoomSession {
                     && self.demo.is_none()
                     && self.state.level.is_some()
                 {
-                    self.state.paused = !self.state.paused;
-                    if self.state.paused {
-                        self.state.sound.pause_music();
+                    if self.net.is_some() {
+                        // Netgames send BTS_PAUSE through the command stream so
+                        // every peer toggles pause on the same tic.
+                        self.net_send_pause = true;
                     } else {
-                        self.state.sound.resume_music();
+                        self.state.paused = !self.state.paused;
+                        if self.state.paused {
+                            self.state.sound.pause_music();
+                        } else {
+                            self.state.sound.resume_music();
+                        }
                     }
                 }
                 continue;
             }
-            let consumed = self.ui_would_consume_key(code);
             let key = UiKey::from_doom_key(code);
+            let mut consumed = self.ui_would_consume_key(code);
+            if self.net.is_some()
+                && self.state.level.is_some()
+                && matches!(
+                    self.ui.screen,
+                    GameScreen::Intermission | GameScreen::Finale
+                )
+                && (code == self.bindings.key_fire || code == self.bindings.key_use)
+            {
+                // Netgame intermission/finale skip comes from broadcast
+                // command buttons, not a local-only UI flag.
+                consumed = false;
+            }
             if matches!(self.ui.menu, MenuState::Load | MenuState::Save)
                 || matches!(key, UiKey::F2 | UiKey::F3 | UiKey::F6 | UiKey::F9)
             {
@@ -794,8 +1121,14 @@ impl DoomSession {
             {
                 self.refresh_save_slots();
             }
+            let net_ui_button = self.net.is_some()
+                && self.state.level.is_some()
+                && matches!(
+                    self.ui.screen,
+                    GameScreen::Intermission | GameScreen::Finale
+                );
             if !consumed
-                && self.ui.screen == GameScreen::Level
+                && (self.ui.screen == GameScreen::Level || net_ui_button)
                 && self.demo.is_none()
                 && self.state.level.is_some()
             {
@@ -958,18 +1291,52 @@ impl DoomSession {
             return Err(format!("map {map_name} not found in WAD"));
         }
         self.demo = None;
-        self.state.game_mode = self.base_game_mode;
-        self.state.skill = skill;
-        self.state.deathmatch = 0;
-        self.state.netgame = false;
-        self.state.nomonsters = self.runtime_flags.nomonsters;
-        self.state.fast_parm = self.runtime_flags.fast;
-        self.state.respawn_parm = self.runtime_flags.respawn;
-        self.state.respawn_monsters = self.runtime_flags.respawn || skill == Skill::Nightmare;
+        let net_mode = self.net.is_some();
+        if net_mode {
+            let info = self.net.as_ref().unwrap().info;
+            let console = self.net.as_ref().unwrap().game.consoleplayer;
+            let players = self.net.as_ref().unwrap().players_in_game;
+            self.state.game_mode = self.base_game_mode;
+            self.state.skill = info.skill;
+            self.state.console_player = console;
+            self.state.player_in_game = players;
+            self.state.deathmatch = i32::from(info.deathmatch);
+            self.state.netgame = true;
+            self.state.nomonsters = info.nomonsters;
+            self.state.fast_parm = info.fast;
+            self.state.respawn_parm = info.respawn;
+            self.state.respawn_monsters = info.respawn || info.skill == Skill::Nightmare;
+            self.state.level_timer_ticks = if info.timer_minutes > 0 {
+                Some(i32::from(info.timer_minutes) * 60 * 35)
+            } else {
+                None
+            };
+        } else {
+            self.state.game_mode = self.base_game_mode;
+            self.state.skill = skill;
+            self.state.console_player = 0;
+            self.state.player_in_game = [false; MAXPLAYERS];
+            self.state.player_in_game[0] = true;
+            self.state.deathmatch = 0;
+            self.state.netgame = false;
+            self.state.nomonsters = self.runtime_flags.nomonsters;
+            self.state.fast_parm = self.runtime_flags.fast;
+            self.state.respawn_parm = self.runtime_flags.respawn;
+            self.state.respawn_monsters = self.runtime_flags.respawn || skill == Skill::Nightmare;
+            self.state.level_timer_ticks = None;
+        }
         self.state.level_completed = false;
         self.state.secret_exit = false;
         if next_level {
-            self.state.finish_level_player(0);
+            if net_mode {
+                for i in 0..MAXPLAYERS {
+                    if self.state.player_in_game[i] {
+                        self.state.finish_level_player(i);
+                    }
+                }
+            } else {
+                self.state.finish_level_player(0);
+            }
             self.state
                 .load_next_level(&self.wads, map_name)
                 .map_err(|e| format!("failed to load {map_name}: {e}"))?;
@@ -1138,6 +1505,11 @@ impl DoomSession {
     }
 
     fn build_ticcmd(&mut self) -> TicCmd {
+        self.build_ticcmd_scaled(1)
+    }
+
+    fn build_ticcmd_scaled(&mut self, ticdup: i32) -> TicCmd {
+        let ticdup = ticdup.max(1);
         let key = |code: u8| self.keys_down[usize::from(code)];
         let mouse = |button: i32| -> bool {
             (0..self.mouse_buttons.len() as i32).contains(&button)
@@ -1148,7 +1520,7 @@ impl DoomSession {
         let speed = key(b.key_speed);
         let moving_turn = key(b.key_right) || key(b.key_left);
         if moving_turn {
-            self.turnheld = self.turnheld.saturating_add(1);
+            self.turnheld = self.turnheld.saturating_add(ticdup);
         } else {
             self.turnheld = 0;
         }
@@ -1224,7 +1596,7 @@ impl DoomSession {
                 self.dclick_time = 0;
             }
         } else {
-            self.dclick_time += 1;
+            self.dclick_time += ticdup;
             if self.dclick_time > 20 {
                 self.dclicks = 0;
                 self.dclick_state = 0;
@@ -1244,7 +1616,7 @@ impl DoomSession {
                 self.dclick_time2 = 0;
             }
         } else {
-            self.dclick_time2 += 1;
+            self.dclick_time2 += ticdup;
             if self.dclick_time2 > 20 {
                 self.dclicks2 = 0;
                 self.dclick_state2 = 0;
@@ -1571,6 +1943,43 @@ fn map_label_parts(label: &str) -> (i32, i32) {
     }
 }
 
+fn build_net_setup_info(
+    mode: GameMode,
+    settings: &SessionSettings,
+    options: &NetOptions,
+) -> SetupInfo {
+    let label = settings
+        .start_map
+        .as_deref()
+        .unwrap_or(if mode.is_commercial() {
+            "MAP01"
+        } else {
+            "E1M1"
+        });
+    let (episode, map) = map_label_parts(label);
+    let deathmatch = options.deathmatch.clamp(0, 2) as u8;
+    SetupInfo {
+        skill: settings.skill,
+        episode: if mode.is_commercial() {
+            1
+        } else {
+            episode.clamp(1, 4) as u8
+        },
+        map: map.clamp(1, if mode.is_commercial() { 32 } else { 9 }) as u8,
+        deathmatch,
+        nomonsters: settings.nomonsters,
+        respawn: settings.respawn,
+        fast: settings.fast,
+        ticdup: options.ticdup.clamp(1, 9) as u8,
+        extratic: options.extratic,
+        timer_minutes: if deathmatch != 0 {
+            options.timer_minutes.unwrap_or(0)
+        } else {
+            0
+        },
+    }
+}
+
 fn lerp_fixed(a: Fixed, b: Fixed, alpha: u32) -> Fixed {
     let alpha = i64::from(alpha.min(1_000_000));
     let delta = i64::from(b) - i64::from(a);
@@ -1692,6 +2101,7 @@ pub struct DoomApp {
     interpolate: bool,
     frame_dirty: bool,
     captured: bool,
+    mouse_capture_allowed: bool,
     last_fullscreen: bool,
     saved: bool,
     audio: Option<crate::audio::AudioHandle>,
@@ -1721,6 +2131,7 @@ impl DoomApp {
             interpolate,
             frame_dirty: true,
             captured: false,
+            mouse_capture_allowed: true,
             last_fullscreen: fullscreen,
             saved: false,
             audio: None,
@@ -1730,6 +2141,11 @@ impl DoomApp {
 
     pub fn set_audio(&mut self, audio: Option<crate::audio::AudioHandle>) {
         self.audio = audio;
+    }
+
+    /// Initial mouse-capture preference (`-nocapture` sets false).
+    pub fn set_mouse_capture_allowed(&mut self, allowed: bool) {
+        self.mouse_capture_allowed = allowed;
     }
 
     pub fn save_config(&mut self, fullscreen: bool) {
@@ -1788,6 +2204,8 @@ impl DoomApp {
             use_mouse: cfg.use_mouse,
             snd_channels: cfg.snd_channels.clamp(1, 8),
             screen_preset: None,
+            net: None,
+            capture_mouse: self.mouse_capture_allowed,
         };
         runtime.max_fps = self.pacer.max_fps();
         apply_settings_to_config(&runtime, &mut cfg);
@@ -1798,9 +2216,12 @@ impl DoomApp {
         self.saved = true;
     }
 
-    fn step_and_render(&mut self) {
+    fn step_simulation(&mut self) {
         let step = self.pacer.step_clock(&self.clock);
-        if step.tics > 0 {
+        let net = self.session.is_netgame();
+        if step.tics > 0 || net {
+            // Network games pump packets/commands every display frame even
+            // when no new 35 Hz tic is due yet.
             self.session.tick_tics(step.tics);
             self.frame_dirty = true;
         }
@@ -1814,9 +2235,27 @@ impl DoomApp {
         }
         self.session
             .set_interpolation_alpha(step.interpolation_alpha);
+    }
+
+    fn step_and_render(&mut self) {
+        self.step_simulation();
         if self.frame_dirty || self.interpolate {
             self.session.render_frame();
             self.frame_dirty = false;
+        }
+    }
+
+    fn finish_session_errors(&mut self, control: &mut AppControl) {
+        if let Some(err) = self.session.pending_error.take() {
+            self.fatal_error = Some(err);
+            self.session.quit_requested = true;
+        }
+        if self.session.quit_requested {
+            self.session.disconnect_network();
+            if self.fatal_error.is_none() {
+                self.save_config(control.is_fullscreen());
+            }
+            control.exit();
         }
     }
 
@@ -1843,6 +2282,7 @@ impl AppHandler for DoomApp {
     fn on_event(&mut self, event: PlatformEvent, control: &mut AppControl) {
         match event {
             PlatformEvent::QuitRequested => {
+                self.session.disconnect_network();
                 if self.fatal_error.is_none() {
                     self.save_config(control.is_fullscreen());
                 }
@@ -1855,6 +2295,21 @@ impl AppHandler for DoomApp {
             PlatformEvent::ToggleFullscreen => {
                 control.toggle_fullscreen();
                 self.last_fullscreen = control.is_fullscreen();
+            }
+            PlatformEvent::ToggleMouseCapture => {
+                self.mouse_capture_allowed = !self.mouse_capture_allowed;
+                if self.mouse_capture_allowed {
+                    self.session.ui.show_message("Mouse capture ON");
+                    let want = self.session.wants_mouse_capture();
+                    if want {
+                        control.set_mouse_capture(true);
+                        self.captured = true;
+                    }
+                } else {
+                    self.session.ui.show_message("Mouse capture OFF");
+                    control.set_mouse_capture(false);
+                    self.captured = false;
+                }
             }
             other => self.session.on_platform_event(other),
         }
@@ -1869,22 +2324,24 @@ impl AppHandler for DoomApp {
         self.step_and_render();
         self.present_frame(presenter);
 
-        let want_capture = self.session.wants_mouse_capture();
+        let want_capture = self.session.wants_mouse_capture() && self.mouse_capture_allowed;
         if want_capture != self.captured {
             control.set_mouse_capture(want_capture);
             self.captured = want_capture;
         }
         self.last_fullscreen = control.is_fullscreen();
-        if let Some(err) = self.session.pending_error.take() {
-            self.fatal_error = Some(err);
-            self.session.quit_requested = true;
-        }
-        if self.session.quit_requested {
-            if self.fatal_error.is_none() {
-                self.save_config(self.last_fullscreen);
-            }
-            control.exit();
-        }
+        self.finish_session_errors(control);
+    }
+
+    fn needs_background_ticks(&self) -> bool {
+        self.session.is_netgame()
+    }
+
+    fn on_background_frame(&mut self, presenter: &mut Presenter, control: &mut AppControl) {
+        self.step_and_render();
+        self.present_frame(presenter);
+        self.last_fullscreen = control.is_fullscreen();
+        self.finish_session_errors(control);
     }
 }
 
@@ -1999,6 +2456,7 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         settings.interpolate,
         settings.fullscreen,
     );
+    app.set_mouse_capture_allowed(settings.capture_mouse);
     if settings.audio {
         match crate::audio::AudioHandle::open() {
             Ok(audio) => app.set_audio(Some(audio)),
@@ -3272,5 +3730,309 @@ mod tests {
         let pmid = session.frame.region_hash(0, 0, 1280, 720);
         assert_ne!(p0, pmid, "automap pan did not interpolate between tics");
         assert_eq!(session.state.trace_hash(), trace);
+    }
+    fn free_udp_port() -> u16 {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral");
+        socket.local_addr().expect("local addr").port()
+    }
+
+    fn net_options(
+        consoleplayer: usize,
+        ports: &[u16],
+        port: u16,
+        deathmatch: i32,
+        timer_minutes: Option<u16>,
+    ) -> NetOptions {
+        let hosts = ports
+            .iter()
+            .copied()
+            .filter(|_| true)
+            .enumerate()
+            .filter(|(idx, _)| *idx != consoleplayer)
+            .map(|(_, p)| format!("127.0.0.1:{p}"))
+            .collect();
+        NetOptions {
+            consoleplayer,
+            hosts,
+            port,
+            ticdup: 1,
+            extratic: false,
+            deathmatch,
+            timer_minutes,
+        }
+    }
+
+    fn spawn_net_session(
+        wads: WadDirectory,
+        mode: GameMode,
+        settings: SessionSettings,
+    ) -> std::sync::mpsc::Receiver<Result<DoomSession, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = DoomSession::new(wads, mode, settings);
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    fn recv_net_session(
+        rx: std::sync::mpsc::Receiver<Result<DoomSession, String>>,
+    ) -> Result<DoomSession, String> {
+        rx.recv_timeout(std::time::Duration::from_secs(15))
+            .map_err(|e| format!("network session thread timed out: {e}"))?
+    }
+
+    #[test]
+    fn loopback_two_player_deathmatch_timer_completes_level_consistently() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let p1 = free_udp_port();
+        let p2 = free_udp_port();
+        if p1 == p2 {
+            return;
+        }
+        let ports = [p1, p2];
+        let make_settings = |player: usize, port: u16| SessionSettings {
+            target: RenderTarget::classic(),
+            screenblocks: 11,
+            start_map: Some("E1M1".into()),
+            net: Some(net_options(player, &ports, port, 1, Some(1))),
+            ..SessionSettings::default()
+        };
+        let rx1 = spawn_net_session(wads.clone(), mode, make_settings(0, p1));
+        let rx2 = spawn_net_session(wads.clone(), mode, make_settings(1, p2));
+        let mut s1 = recv_net_session(rx1).expect("player 1 session");
+        let mut s2 = recv_net_session(rx2).expect("player 2 session");
+        assert!(s1.is_netgame() && s2.is_netgame());
+        assert_eq!(s1.state.console_player, 0);
+        assert_eq!(s2.state.console_player, 1);
+        assert!(s1.state.netgame && s2.state.netgame);
+        assert_eq!(s1.state.deathmatch, 1);
+        assert!(s1.state.player_in_game[0] && s1.state.player_in_game[1]);
+        assert_eq!(
+            s1.state.level.as_ref().map(|l| l.name.as_str()),
+            Some("E1M1")
+        );
+        // Both players spawn at deterministic random deathmatch starts.
+        for s in [&s1, &s2] {
+            assert!(s.state.players[0].mo.is_some());
+            assert!(s.state.players[1].mo.is_some());
+        }
+        assert_eq!(
+            s1.state.mobjs[s1.state.players[0].mo.unwrap().index()].x,
+            s2.state.mobjs[s2.state.players[0].mo.unwrap().index()].x
+        );
+
+        let mut guard = 0usize;
+        while guard < 120_000 {
+            let done = s1.state.level.as_ref().is_some_and(|l| l.name == "E1M2")
+                && s2.state.level.as_ref().is_some_and(|l| l.name == "E1M2")
+                && s1.state.leveltime >= 35
+                && s2.state.leveltime >= 35
+                && s1.state.gametic == s2.state.gametic;
+            if done {
+                break;
+            }
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            guard += 1;
+        }
+        assert!(guard < 120_000, "loopback sessions did not finish E1M1");
+        assert_eq!(
+            s1.state.level.as_ref().map(|l| l.name.as_str()),
+            Some("E1M2")
+        );
+        assert_eq!(
+            s2.state.level.as_ref().map(|l| l.name.as_str()),
+            Some("E1M2")
+        );
+        assert_eq!(s1.state.leveltime, s2.state.leveltime);
+        assert_eq!(s1.state.gametic, s2.state.gametic);
+        assert_eq!(s1.state.gameplay_hash(), s2.state.gameplay_hash());
+        assert_eq!(s1.state.rng.prnd_index(), s2.state.rng.prnd_index());
+        assert!(s1.state.player_in_game[0] && s1.state.player_in_game[1]);
+
+        // Input from player 1 is broadcast and moves player 1 on both peers.
+        if let Some(net) = s2.net.as_mut() {
+            net.budget = 0;
+        }
+        if let Some(net) = s1.net.as_mut() {
+            net.budget = 0;
+        }
+        let p0_before = s1.state.mobjs[s1.state.players[0].mo.unwrap().index()].x;
+        let start_gametic = s1.state.gametic;
+        s1.on_platform_event(PlatformEvent::KeyDown(KEY_UPARROW));
+        let mut guard2 = 0usize;
+        while guard2 < 500 {
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            if guard2 == 12 {
+                s1.on_platform_event(PlatformEvent::KeyUp(KEY_UPARROW));
+            }
+            if s1.state.gametic >= start_gametic + 12
+                && s1.state.gametic == s2.state.gametic
+                && s1.state.leveltime == s2.state.leveltime
+            {
+                break;
+            }
+            if guard2 % 8 == 0 {
+                std::thread::yield_now();
+            }
+            guard2 += 1;
+        }
+        assert!(guard2 < 500, "network input tics stalled");
+        let p0_after = s1.state.mobjs[s1.state.players[0].mo.unwrap().index()].x;
+        assert_ne!(p0_before, p0_after, "broadcast input did not move player 1");
+        assert_eq!(s1.state.gameplay_hash(), s2.state.gameplay_hash());
+
+        // Clean disconnect: one peer sends EXIT, the other removes that player
+        // and keeps running alone. Drop any leftover test pacing budget so
+        // the exit event is processed without extra catch-up tics.
+        if let Some(net) = s2.net.as_mut() {
+            net.budget = 0;
+        }
+        s1.disconnect_network();
+        for _ in 0..100 {
+            s2.tick_tics(0);
+            if !s2.state.player_in_game[0] {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!s2.state.player_in_game[0]);
+        assert!(s2.state.player_in_game[1]);
+        let cp = s2.state.console_player;
+        let msg = s2
+            .ui
+            .current_message()
+            .map(str::to_string)
+            .or_else(|| s2.state.players[cp].message.clone());
+        assert!(
+            msg.as_deref()
+                .is_some_and(|m| m.contains("Player 1 left the game")),
+            "missing disconnect message, got {msg:?}"
+        );
+        let before = s2.state.leveltime;
+        s2.tick_tics(1);
+        for _ in 0..100 {
+            s2.tick_tics(0);
+            if s2.state.leveltime > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(s2.state.leveltime > before);
+    }
+    #[test]
+    fn loopback_three_player_altdeath_stays_consistent_and_disconnects() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let mut ports = [0u16; 3];
+        for slot in &mut ports {
+            *slot = free_udp_port();
+        }
+        if ports[0] == ports[1] || ports[1] == ports[2] || ports[0] == ports[2] {
+            return;
+        }
+        let make_settings = |player: usize| SessionSettings {
+            target: RenderTarget::classic(),
+            screenblocks: 11,
+            start_map: Some("E1M1".into()),
+            net: Some(net_options(player, &ports, ports[player], 2, Some(1))),
+            ..SessionSettings::default()
+        };
+        let mut receivers = Vec::new();
+        for player in 0..3 {
+            receivers.push(spawn_net_session(wads.clone(), mode, make_settings(player)));
+        }
+        let mut sessions: Vec<DoomSession> = receivers
+            .into_iter()
+            .map(|rx| recv_net_session(rx).expect("peer session"))
+            .collect();
+        for (i, s) in sessions.iter().enumerate() {
+            assert!(s.is_netgame());
+            assert_eq!(s.state.console_player, i);
+            assert_eq!(s.state.deathmatch, 2);
+            assert_eq!(s.state.player_in_game.iter().filter(|&&on| on).count(), 3);
+            assert!(s.state.players.iter().take(3).all(|p| p.mo.is_some()));
+        }
+        let mut guard = 0usize;
+        while guard < 180_000 {
+            let done = sessions.iter().all(|s| {
+                s.state.level.as_ref().is_some_and(|l| l.name == "E1M2") && s.state.leveltime >= 20
+            }) && sessions
+                .iter()
+                .all(|s| s.state.gametic == sessions[0].state.gametic);
+            if done {
+                break;
+            }
+            for s in &mut sessions {
+                s.tick_tics(1);
+            }
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            guard += 1;
+        }
+        assert!(guard < 180_000, "three-player game did not finish E1M1");
+        let h = sessions[0].state.gameplay_hash();
+        for s in &sessions {
+            assert_eq!(s.state.gameplay_hash(), h);
+            assert_eq!(s.state.leveltime, sessions[0].state.leveltime);
+            assert_eq!(
+                s.state.level.as_ref().map(|l| l.name.as_str()),
+                Some("E1M2")
+            );
+        }
+        // Player 2 leaves; both remaining peers remove them and keep running.
+        sessions[1].disconnect_network();
+        let (first, rest) = sessions.split_at_mut(1);
+        let (middle, after) = rest.split_at_mut(1);
+        let peer0 = &mut first[0];
+        let peer2 = &mut after[0];
+        let _ = &middle[0];
+        if let Some(net) = peer0.net.as_mut() {
+            net.budget = 0;
+        }
+        if let Some(net) = peer2.net.as_mut() {
+            net.budget = 0;
+        }
+        for _ in 0..100 {
+            peer0.tick_tics(0);
+            peer2.tick_tics(0);
+            if !peer0.state.player_in_game[1] && !peer2.state.player_in_game[1] {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!peer0.state.player_in_game[1]);
+        assert!(!peer2.state.player_in_game[1]);
+        assert!(peer0.state.player_in_game[0]);
+        assert!(peer2.state.player_in_game[2]);
+        let before = peer0.state.leveltime;
+        peer0.tick_tics(1);
+        peer2.tick_tics(1);
+        for _ in 0..100 {
+            peer0.tick_tics(0);
+            peer2.tick_tics(0);
+            if peer0.state.leveltime > before && peer0.state.leveltime == peer2.state.leveltime {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(peer0.state.leveltime > before);
+        assert_eq!(peer0.state.leveltime, peer2.state.leveltime);
+        assert_eq!(peer0.state.gameplay_hash(), peer2.state.gameplay_hash());
     }
 }

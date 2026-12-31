@@ -7,21 +7,24 @@
 
 use std::fmt;
 
+use doom_core::angle::ANG45;
 use doom_core::bbox::BBox;
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed};
 use doom_core::info::{
     Action, MF_AMBUSH, MF_COUNTITEM, MF_COUNTKILL, MF_DROPPED, MF_NOBLOCKMAP, MF_NOSECTOR,
-    MF_NOTDMATCH, MF_SHADOW, MF_SKULLFLY, MF_SPAWNCEILING, MF_SPECIAL, MF_TRANSSHIFT, MOBJ_INFO,
-    MT_BRUISERSHOT, MT_HEADSHOT, MT_INS, MT_INV, MT_PLAYER, MT_SKULL, MT_TFOG, MT_TROOPSHOT,
-    MobjTypeId, NUMMOBJTYPES, S_NULL, S_SARG_PAIN2, S_SARG_RUN1, STATES, SpriteId, StateId,
+    MF_NOTDMATCH, MF_PICKUP, MF_SHADOW, MF_SKULLFLY, MF_SPAWNCEILING, MF_SPECIAL, MF_TRANSSHIFT,
+    MOBJ_INFO, MT_BRUISERSHOT, MT_HEADSHOT, MT_INS, MT_INV, MT_PLAYER, MT_SKULL, MT_TFOG,
+    MT_TROOPSHOT, MobjTypeId, NUMMOBJTYPES, S_NULL, S_SARG_PAIN2, S_SARG_RUN1, STATES, SpriteId,
+    StateId,
 };
 use doom_core::map::MapThing;
 use doom_core::rng::RandomState;
+use doom_core::tables::ANGLETOFINESHIFT;
 use doom_core::wad::WadDirectory;
 
 use crate::ids::{LineId, MobjId, SectorId, SubSectorId};
 use crate::level::{Level, LevelError, MTF_AMBUSH};
-use crate::maputl::{DivLine, Intercept};
+use crate::maputl::{DivLine, Intercept, fine_angle_cos, fine_angle_sin};
 use crate::resources::Resources;
 use crate::sound::{SoundOrigin, SoundSystem, map_number_from_name, music_for_level};
 use crate::spec::{Button, CeilingMove, FloorMove, LightThinker, Plat, VerticalDoor};
@@ -440,6 +443,11 @@ pub struct GameState {
     pub buttons: Vec<Button>,
     pub level_completed: bool,
     pub secret_exit: bool,
+    /// Optional deathmatch level timer (`-timer N`/`-avg`): total tics.
+    /// C re-reads the command line in `P_SpawnSpecials` on each level load.
+    pub level_timer_ticks: Option<i32>,
+    pub level_timer: bool,
+    pub level_time_count: i32,
     // C `gametic`/`gameepisode`/`gamemap` level-flow globals.
     pub gametic: i32,
     pub gameepisode: i32,
@@ -537,6 +545,9 @@ impl GameState {
             buttons: Vec::new(),
             level_completed: false,
             secret_exit: false,
+            level_timer_ticks: None,
+            level_timer: false,
+            level_time_count: 0,
             gametic: 0,
             gameepisode: 1,
             gamemap: 1,
@@ -626,6 +637,9 @@ impl GameState {
         self.buttons.clear();
         self.level_completed = false;
         self.secret_exit = false;
+        let cp = self.console_player.min(MAXPLAYERS - 1);
+        self.players[cp].view_z = 1;
+        let timer = self.level_timer_ticks;
         let things = self
             .level
             .as_ref()
@@ -633,7 +647,19 @@ impl GameState {
             .map_things
             .clone();
         self.load_things(&things)?;
+        if self.deathmatch != 0 {
+            // P_SetupLevel: randomly spawn all active players after things.
+            for i in 0..MAXPLAYERS {
+                if self.player_in_game[i] {
+                    self.players[i].mo = None;
+                    self.deathmatch_spawn_player(i)?;
+                }
+            }
+        }
         self.spawn_specials();
+        self.level_timer_ticks = timer;
+        self.level_timer = timer.is_some();
+        self.level_time_count = timer.unwrap_or(0);
         self.sound.map_number = map_number_from_name(map_name);
         self.sound.start_level();
         self.sound
@@ -861,6 +887,130 @@ impl GameState {
             player.cards.fill(true);
         }
         self.setup_psprites(player_idx);
+        Ok(())
+    }
+
+    /// `G_CheckSpot`: can `playernum` spawn at `thing`?
+    fn check_spot(&mut self, playernum: usize, thing: &MapThing) -> bool {
+        let x = Fixed::from(thing.x) << FRACBITS;
+        let y = Fixed::from(thing.y) << FRACBITS;
+        if self.players[playernum].mo.is_none() {
+            // First spawn of level, before corpses.
+            for i in 0..playernum {
+                if let Some(mo_id) = self.players[i].mo
+                    && let Some(mo) = self.mobjs.get(mo_id.index())
+                    && mo.x == x
+                    && mo.y == y
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let Some(mo_id) = self.players[playernum].mo else {
+            return false;
+        };
+        if mo_id.index() >= self.mobjs.len() {
+            return false;
+        }
+        // G_DoReborn dissociates the corpse; suppress special pickup side
+        // effects while probing the destination.
+        self.mobjs[mo_id.index()].player = None;
+        let old_flags = self.mobjs[mo_id.index()].flags;
+        self.mobjs[mo_id.index()].flags &= !MF_PICKUP;
+        let ok = self.check_position(mo_id, x, y);
+        self.mobjs[mo_id.index()].flags = old_flags;
+        if !ok {
+            return false;
+        }
+        let (floor, fog_x, fog_y) = {
+            let level = self.level.as_ref().expect("level exists");
+            let ss = level.point_in_subsector(x, y);
+            let sector = level.subsectors[ss.index()].sector;
+            let floor = level.sectors[sector.index()].floor_height;
+            let fine = ((ANG45.wrapping_mul((i32::from(thing.angle) / 45) as u32))
+                >> ANGLETOFINESHIFT) as usize;
+            let fx = x.wrapping_add(fine_angle_cos(fine).wrapping_mul(20));
+            let fy = y.wrapping_add(fine_angle_sin(fine).wrapping_mul(20));
+            (floor, fx, fy)
+        };
+        if let Ok(fog) = self.spawn_mobj(fog_x, fog_y, floor, MT_TFOG) {
+            let cp = self.console_player.min(MAXPLAYERS - 1);
+            if self.players[cp].view_z != 1 {
+                self.start_sound(Some(SoundOrigin::Mobj(fog)), SFX_TELEPT);
+            }
+        }
+        true
+    }
+
+    /// `G_DeathMatchSpawnPlayer`.
+    pub fn deathmatch_spawn_player(&mut self, playernum: usize) -> Result<(), GameError> {
+        let selections = self.deathmatch_starts.len();
+        if selections < 4 {
+            return Err(GameError::Invalid(format!(
+                "Only {selections} deathmatch spots, 4 required"
+            )));
+        }
+        for _ in 0..20 {
+            let i = (self.rng.p_random() as usize) % selections;
+            let mut spot = self.deathmatch_starts[i];
+            if self.check_spot(playernum, &spot) {
+                spot.thing_type = (playernum + 1) as i16;
+                self.deathmatch_starts[i].thing_type = spot.thing_type;
+                return self.spawn_player(spot);
+            }
+        }
+        let fallback = self
+            .player_starts
+            .get(playernum)
+            .copied()
+            .flatten()
+            .ok_or_else(|| GameError::Invalid("missing player start".into()))?;
+        self.spawn_player(fallback)
+    }
+
+    /// `G_DoReborn` for netgames: respawn without reloading the level.
+    pub fn respawn_net_player(&mut self, playernum: usize) -> Result<(), GameError> {
+        if playernum >= MAXPLAYERS || !self.player_in_game[playernum] {
+            return Ok(());
+        }
+        if let Some(mo_id) = self.players[playernum].mo
+            && let Some(mo) = self.mobjs.get_mut(mo_id.index())
+        {
+            mo.player = None;
+        }
+        if self.deathmatch != 0 {
+            return self.deathmatch_spawn_player(playernum);
+        }
+        if let Some(spot) = self.player_starts[playernum]
+            && self.check_spot(playernum, &spot)
+        {
+            return self.spawn_player(spot);
+        }
+        for i in 0..MAXPLAYERS {
+            if let Some(mut spot) = self.player_starts[i]
+                && self.check_spot(playernum, &spot)
+            {
+                spot.thing_type = (playernum + 1) as i16;
+                return self.spawn_player(spot);
+            }
+        }
+        let fallback = self
+            .player_starts
+            .get(playernum)
+            .copied()
+            .flatten()
+            .ok_or_else(|| GameError::Invalid("missing player start".into()))?;
+        self.spawn_player(fallback)
+    }
+
+    /// Top-of-`G_Ticker` reborn loop for netgames (ascending player order).
+    pub fn reborn_net_players(&mut self) -> Result<(), GameError> {
+        for i in 0..MAXPLAYERS {
+            if self.player_in_game[i] && self.players[i].player_state == PlayerState::Reborn {
+                self.respawn_net_player(i)?;
+            }
+        }
         Ok(())
     }
 
