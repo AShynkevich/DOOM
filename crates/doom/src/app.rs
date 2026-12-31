@@ -31,6 +31,7 @@ use doom_engine::ui::{
 use doom_platform::input::{KEY_PAUSE, KEY_RALT, KEY_RSHIFT, PlatformEvent};
 #[cfg(test)]
 use doom_platform::input::{KEY_RIGHTARROW, KEY_UPARROW};
+use doom_platform::paths::{FilterMode, RendererBackend};
 use doom_platform::{
     AppControl, AppHandler, Config, FitMode, FramePacer, InputBindings, Presenter, SystemClock,
     WindowOptions,
@@ -82,6 +83,11 @@ pub struct SessionSettings {
     pub turbo_scale: i32,
     pub usegamma: i32,
     pub snd_channels: i32,
+    pub renderer: RendererBackend,
+    pub filter: FilterMode,
+    pub mouselook: bool,
+    pub mouselook_invert: bool,
+    pub mouselook_sensitivity: i32,
     pub record: Option<String>,
     pub max_demo_bytes: usize,
     pub fit: FitMode,
@@ -110,6 +116,11 @@ impl Default for SessionSettings {
             turbo_scale: 100,
             usegamma: 0,
             snd_channels: 3,
+            renderer: RendererBackend::Software,
+            filter: FilterMode::Nearest,
+            mouselook: false,
+            mouselook_invert: false,
+            mouselook_sensitivity: 5,
             record: None,
             max_demo_bytes: crate::cli::DEFAULT_MAX_DEMO_BYTES,
             fit: FitMode::Fit,
@@ -140,6 +151,11 @@ impl SessionSettings {
             turbo_scale: settings.turbo_scale,
             usegamma: settings.usegamma,
             snd_channels: settings.snd_channels,
+            renderer: settings.renderer,
+            filter: settings.filter,
+            mouselook: settings.mouselook,
+            mouselook_invert: settings.mouselook_invert,
+            mouselook_sensitivity: settings.mouselook_sensitivity,
             record: settings.record.clone(),
             max_demo_bytes: settings.max_demo_bytes,
             fit: settings.fit,
@@ -212,6 +228,12 @@ pub struct DoomSession {
     dclick_state2: i32,
     dclicks2: i32,
     pub usegamma: i32,
+    /// M8 opt-in mouselook state; pitch is a signed BAM angle (positive up).
+    pub mouselook: bool,
+    pub mouselook_invert: bool,
+    pub mouselook_sensitivity: i32,
+    pub mouselook_pitch: i32,
+    mouse_look_accum: i32,
     pub pending_error: Option<String>,
     net: Option<NetRuntime>,
     net_send_pause: bool,
@@ -321,6 +343,11 @@ impl DoomSession {
         ui.video_height = target.height;
         ui.video_pillarbox = target.aspect == AspectPolicy::Pillarbox43;
         ui.video_fit = fit_index(settings.fit);
+        ui.video_renderer_gpu = settings.renderer == RendererBackend::Gpu;
+        ui.video_filter = settings.filter.index();
+        ui.mouselook = settings.mouselook;
+        ui.mouselook_invert = settings.mouselook_invert;
+        ui.mouselook_sensitivity = settings.mouselook_sensitivity.clamp(0, 9);
         ui.wipe_enabled = settings.wipe;
         ui.set_game_mode(base_game_mode);
         ui.skill = settings.skill;
@@ -371,6 +398,11 @@ impl DoomSession {
             dclick_state2: 0,
             dclicks2: 0,
             usegamma: settings.usegamma.clamp(0, 4),
+            mouselook: settings.mouselook,
+            mouselook_invert: settings.mouselook_invert,
+            mouselook_sensitivity: settings.mouselook_sensitivity.clamp(0, 9),
+            mouselook_pitch: 0,
+            mouse_look_accum: 0,
             pending_error: None,
             net: net_runtime,
             net_send_pause: false,
@@ -444,7 +476,16 @@ impl DoomSession {
                     self.ui.mouse_sensitivity,
                 );
                 self.mouse_accum_x = self.mouse_accum_x.saturating_add(mx);
-                self.mouse_accum_y = self.mouse_accum_y.saturating_add(my);
+                if self.mouselook_input_allowed() {
+                    let look = doom_platform::scale_look_delta(
+                        i32::from(dy),
+                        self.mouselook_sensitivity,
+                        self.mouselook_invert,
+                    );
+                    self.mouse_look_accum = self.mouse_look_accum.saturating_add(look);
+                } else {
+                    self.mouse_accum_y = self.mouse_accum_y.saturating_add(my);
+                }
             }
             PlatformEvent::MouseButton { button, down } => {
                 if let Some(slot) = self.mouse_buttons.get_mut(usize::from(button)) {
@@ -466,6 +507,7 @@ impl DoomSession {
         self.mouse_buttons.fill(false);
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
+        self.mouse_look_accum = 0;
         self.pending_keys.clear();
         self.turnheld = 0;
     }
@@ -476,6 +518,37 @@ impl DoomSession {
             && self.demo.is_none()
             && !self.ui.menu_is_open()
             && !self.state.paused
+    }
+
+    /// True when M8 mouselook is configured and not automatically disabled
+    /// by demo playback/recording or netplay (which need vanilla parity).
+    pub fn mouselook_active(&self) -> bool {
+        self.mouselook && self.demo.is_none() && self.recorder.is_none() && self.net.is_none()
+    }
+
+    fn mouselook_input_allowed(&self) -> bool {
+        self.mouselook_active()
+            && self.ui.screen == GameScreen::Level
+            && !self.ui.menu_is_open()
+            && !self.state.paused
+    }
+
+    fn reset_mouselook(&mut self) {
+        self.mouselook_pitch = 0;
+        self.mouse_look_accum = 0;
+        self.state.mouselook_active = false;
+        self.state.mouselook_slope = 0;
+        self.renderer.set_view_pitch(0);
+    }
+
+    fn sync_mouselook_state(&mut self) {
+        if self.mouselook_active() {
+            self.state.mouselook_active = true;
+            self.state.mouselook_slope = doom_engine::maputl::pitch_to_slope(self.mouselook_pitch);
+        } else {
+            self.state.mouselook_active = false;
+            self.state.mouselook_slope = 0;
+        }
     }
 
     /// Mirror UI/config sound settings into the engine sound system.
@@ -666,6 +739,7 @@ impl DoomSession {
             .map_err(|e| format!("could not start demo recording: {e}"))?;
         self.record_name = Some(name);
         self.recorder = Some(recorder);
+        self.reset_mouselook();
         Ok(())
     }
 
@@ -1032,6 +1106,7 @@ impl DoomSession {
                         }
                     }
                     self.update_turbo_message(&cmd);
+                    self.sync_mouselook_state();
                     self.state.players[0].cmd = cmd;
                     self.state.tick();
                     let reloaded = self.after_level_tick();
@@ -1050,6 +1125,7 @@ impl DoomSession {
                 self.tick_global_shell(true);
                 self.mouse_accum_x = 0;
                 self.mouse_accum_y = 0;
+                self.mouse_look_accum = 0;
                 self.turnheld = 0;
                 self.ui.tick(&mut self.state);
                 self.apply_pending_actions();
@@ -1059,6 +1135,7 @@ impl DoomSession {
             self.tick_global_shell(false);
             self.mouse_accum_x = 0;
             self.mouse_accum_y = 0;
+            self.mouse_look_accum = 0;
             self.ui.tick(&mut self.state);
             self.apply_pending_actions();
         }
@@ -1085,6 +1162,8 @@ impl DoomSession {
         };
         let before_pose = self.capture_view_pose();
         let before_sector_heights = self.capture_sector_heights();
+        self.state.mouselook_active = false;
+        self.state.mouselook_slope = 0;
         self.state.players[0].cmd = cmd;
         self.state.tick();
         let reloaded = self.after_level_tick();
@@ -1135,6 +1214,7 @@ impl DoomSession {
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
         self.turnheld = 0;
+        self.reset_mouselook();
     }
 
     fn ui_would_consume_key(&self, code: u8) -> bool {
@@ -1418,6 +1498,28 @@ impl DoomSession {
             }
             UiAction::SetMouseCapture(enabled) => {
                 self.ui.video_mouse_capture = enabled;
+            }
+            UiAction::SetRenderer(gpu) => {
+                self.ui.video_renderer_gpu = gpu;
+            }
+            UiAction::SetFilter(index) => {
+                self.ui.video_filter = index.clamp(0, 5);
+            }
+            UiAction::SetMouselook(enabled) => {
+                self.ui.mouselook = enabled;
+                self.mouselook = enabled;
+                if !enabled {
+                    self.reset_mouselook();
+                }
+            }
+            UiAction::SetMouselookInvert(invert) => {
+                self.ui.mouselook_invert = invert;
+                self.mouselook_invert = invert;
+            }
+            UiAction::SetMouselookSensitivity(sensitivity) => {
+                let sensitivity = sensitivity.clamp(0, 9);
+                self.ui.mouselook_sensitivity = sensitivity;
+                self.mouselook_sensitivity = sensitivity;
             }
             UiAction::SetDisplayPlayer(_) | UiAction::AutomapCheat(_) => {}
         }
@@ -1818,6 +1920,16 @@ impl DoomSession {
         }
         self.mouse_accum_x = 0;
         self.mouse_accum_y = 0;
+        if self.mouselook_active() {
+            let delta = std::mem::take(&mut self.mouse_look_accum);
+            self.mouselook_pitch = self.mouselook_pitch.saturating_add(delta).clamp(
+                -doom_engine::maputl::MAX_LOOK_PITCH,
+                doom_engine::maputl::MAX_LOOK_PITCH,
+            );
+        } else {
+            self.mouse_look_accum = 0;
+            self.mouselook_pitch = 0;
+        }
 
         forward = forward.clamp(-self.max_plmove, self.max_plmove);
         side = side.clamp(-self.max_plmove, self.max_plmove);
@@ -1891,6 +2003,14 @@ impl DoomSession {
                 )
             });
             let view_player = self.view_player();
+            let pitch = if self.mouselook_active()
+                && view_player == self.state.console_player.min(MAXPLAYERS - 1)
+            {
+                self.mouselook_pitch
+            } else {
+                0
+            };
+            self.renderer.set_view_pitch(pitch);
             self.renderer.render_player_view_with_pose_and_heights(
                 &self.state,
                 view_player,
@@ -2465,6 +2585,15 @@ impl DoomApp {
             screen_preset: None,
             net: None,
             capture_mouse: self.session.ui.video_mouse_capture,
+            renderer: if self.session.ui.video_renderer_gpu {
+                RendererBackend::Gpu
+            } else {
+                RendererBackend::Software
+            },
+            filter: FilterMode::from_index(self.session.ui.video_filter),
+            mouselook: self.session.ui.mouselook,
+            mouselook_invert: self.session.ui.mouselook_invert,
+            mouselook_sensitivity: self.session.ui.mouselook_sensitivity.clamp(0, 9),
         };
         apply_settings_to_config(&runtime, &mut cfg);
         if let Err(err) = cfg.save(&path) {
@@ -2562,6 +2691,18 @@ impl DoomApp {
     }
 
     fn present_frame(&mut self, presenter: &mut Presenter) {
+        let desired = if self.session.ui.video_renderer_gpu {
+            RendererBackend::Gpu
+        } else {
+            RendererBackend::Software
+        };
+        if presenter.active_backend() != desired
+            && let Err(err) = presenter.set_backend(desired)
+        {
+            eprintln!("DOOM: GPU renderer unavailable ({err}); falling back to software");
+            self.session.ui.video_renderer_gpu = false;
+        }
+        let color_filter = FilterMode::from_index(self.session.ui.video_filter);
         let palette = self.session.frame_palette();
         if let Err(err) = presenter.present_indexed(
             &self.session.frame.pixels,
@@ -2569,6 +2710,7 @@ impl DoomApp {
             self.session.frame.height,
             &palette,
             self.fit,
+            color_filter,
         ) {
             self.fatal_error = Some(format!("presentation error: {err}"));
             self.session.quit_requested = true;
@@ -2796,6 +2938,7 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
         title: "DOOM — Rust port".to_string(),
         fullscreen: settings.fullscreen,
         max_fps: settings.max_fps,
+        renderer: settings.renderer,
     };
     let loop_result = doom_platform::run_window_with_options(options, &mut app);
     if let Some(err) = app.take_fatal_error() {
@@ -4405,6 +4548,13 @@ mod tests {
         app.session
             .apply_ui_action(UiAction::SetMouseCapture(false));
         app.session.apply_ui_action(UiAction::SetGamma(2));
+        app.session.apply_ui_action(UiAction::SetRenderer(true));
+        app.session.apply_ui_action(UiAction::SetFilter(3));
+        app.session.apply_ui_action(UiAction::SetMouselook(true));
+        app.session
+            .apply_ui_action(UiAction::SetMouselookInvert(true));
+        app.session
+            .apply_ui_action(UiAction::SetMouselookSensitivity(7));
         app.sync_app_settings(None);
         assert_eq!(app.fit, FitMode::Stretch);
         assert_eq!(app.pacer.max_fps(), 75);
@@ -4424,6 +4574,14 @@ mod tests {
         assert_eq!(saved.usegamma, 2);
         assert!(!saved.capture_mouse);
         assert!(saved.fullscreen);
+        assert_eq!(saved.renderer, RendererBackend::Gpu);
+        assert_eq!(saved.filter, FilterMode::Scanlines);
+        assert!(saved.mouselook);
+        assert!(saved.mouselook_invert);
+        assert_eq!(saved.mouselook_sensitivity, 7);
+        assert!(app.session.mouselook);
+        assert!(app.session.mouselook_invert);
+        assert_eq!(app.session.mouselook_sensitivity, 7);
 
         // Switching back to the classic parity target stays deterministic.
         app.session.apply_ui_action(UiAction::SetResolution {
@@ -4840,5 +4998,177 @@ mod tests {
         assert!(loaded1.leveltime > 0);
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn mouselook_is_opt_in_and_disabled_for_demos_and_recording() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let make = |mouselook: bool, invert: bool| {
+            DoomSession::new(
+                wads.clone(),
+                mode,
+                SessionSettings {
+                    target: RenderTarget::classic(),
+                    screenblocks: 11,
+                    start_map: Some("E1M1".into()),
+                    mouselook,
+                    mouselook_invert: invert,
+                    mouselook_sensitivity: 5,
+                    ..SessionSettings::default()
+                },
+            )
+            .expect("session")
+        };
+
+        // Default/off path: vertical mouse motion remains vanilla forward
+        // movement and never changes pitch/camera or simulation fields.
+        let mut vanilla = make(false, false);
+        vanilla.tick_tics(1);
+        vanilla.render_frame();
+        let baseline = vanilla.frame.region_hash(0, 0, 320, 200);
+        assert!(!vanilla.mouselook_active());
+        vanilla.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 10 });
+        vanilla.tick_tics(1);
+        assert_eq!(vanilla.mouselook_pitch, 0);
+        assert_eq!(vanilla.state.mouselook_slope, 0);
+        assert!(vanilla.state.players[0].cmd.forward_move < 0);
+        assert!(!vanilla.state.mouselook_active);
+
+        // Opt-in path: Y looks down (negative pitch), no forward movement,
+        // renderer uses pitch shear, and the simulation sees the slope.
+        let mut look = make(true, false);
+        look.tick_tics(1);
+        look.render_frame();
+        assert_eq!(
+            look.frame.region_hash(0, 0, 320, 200),
+            baseline,
+            "pitch 0 must match the vanilla frame exactly"
+        );
+        assert!(look.mouselook_active());
+        look.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 10 });
+        look.tick_tics(1);
+        assert!(look.mouselook_pitch < 0);
+        assert_eq!(look.state.players[0].cmd.forward_move, 0);
+        assert!(look.state.mouselook_active);
+        assert!(look.state.mouselook_slope < 0);
+        look.render_frame();
+        let pitched = look.frame.region_hash(0, 0, 320, 200);
+        assert_ne!(pitched, baseline, "mouselook pitch did not change view");
+
+        // Turning it off resets pitch and restores the exact vanilla view.
+        look.apply_ui_action(UiAction::SetMouselook(false));
+        assert_eq!(look.mouselook_pitch, 0);
+        assert_eq!(look.renderer.view_pitch(), 0);
+        look.render_frame();
+        assert_eq!(look.frame.region_hash(0, 0, 320, 200), baseline);
+
+        // Invert-Y flips the sign.
+        let mut invert = make(true, true);
+        invert.tick_tics(1);
+        invert.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 10 });
+        invert.tick_tics(1);
+        assert!(invert.mouselook_pitch > 0);
+        assert!(invert.state.mouselook_slope > 0);
+
+        // Pitch is clamped to +-MAX_LOOK_PITCH even under huge mouse motion.
+        for _ in 0..100 {
+            invert.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 100 });
+        }
+        invert.tick_tics(1);
+        assert_eq!(invert.mouselook_pitch, doom_engine::maputl::MAX_LOOK_PITCH);
+
+        // Demo playback automatically disables mouselook (vanilla demos).
+        if wads.check_num_for_name("DEMO1").is_some() {
+            let mut demo = DoomSession::new(
+                wads.clone(),
+                mode,
+                SessionSettings {
+                    screenblocks: 11,
+                    play_demo: Some("DEMO1".into()),
+                    mouselook: true,
+                    mouselook_invert: true,
+                    mouselook_sensitivity: 9,
+                    ..SessionSettings::default()
+                },
+            )
+            .expect("demo session");
+            demo.tick_tics(1);
+            assert!(!demo.mouselook_active());
+            demo.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 20 });
+            demo.tick_tics(1);
+            assert_eq!(demo.mouselook_pitch, 0);
+            assert!(!demo.state.mouselook_active);
+            assert_eq!(demo.state.mouselook_slope, 0);
+        }
+
+        // Recording automatically disables mouselook too.
+        let mut rec = make(true, false);
+        rec.tick_tics(1);
+        rec.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 10 });
+        rec.tick_tics(1);
+        assert!(rec.mouselook_pitch < 0);
+        rec.start_recording("m8_mouselook_test_unused".into())
+            .expect("start recording");
+        assert!(!rec.mouselook_active());
+        assert_eq!(rec.mouselook_pitch, 0);
+        rec.render_frame();
+        // No demo is finished/written; drop without stopping.
+    }
+
+    #[test]
+    fn m8_opt_ins_do_not_affect_demo_trace_or_frames() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("DEMO1").is_none() {
+            return;
+        }
+        let run = |m8: bool| {
+            let mut session = DoomSession::new(
+                wads.clone(),
+                mode,
+                SessionSettings {
+                    screenblocks: 11,
+                    play_demo: Some("DEMO1".into()),
+                    renderer: if m8 {
+                        RendererBackend::Gpu
+                    } else {
+                        RendererBackend::Software
+                    },
+                    filter: if m8 {
+                        FilterMode::Crt
+                    } else {
+                        FilterMode::Nearest
+                    },
+                    mouselook: m8,
+                    mouselook_invert: m8,
+                    mouselook_sensitivity: if m8 { 9 } else { 5 },
+                    ..SessionSettings::default()
+                },
+            )
+            .expect("demo session");
+            assert_eq!(session.ui.video_renderer_gpu, m8);
+            assert_eq!(session.ui.video_filter, i32::from(m8) * 2);
+            assert_eq!(session.ui.mouselook, m8);
+            assert!(!session.mouselook_active(), "demo must disable mouselook");
+            // Even injected mouse motion must not produce pitch during demo.
+            session.on_platform_event(PlatformEvent::MouseMove { dx: 0, dy: 25 });
+            session.tick_tics(120);
+            session.render_frame();
+            assert!(!session.state.mouselook_active);
+            assert_eq!(session.mouselook_pitch, 0);
+            (
+                session.state.trace_hash(),
+                session.state.gameplay_hash(),
+                session.state.rng.rnd_index(),
+                session.frame.region_hash(0, 0, 320, 200),
+            )
+        };
+        assert_eq!(run(false), run(true));
     }
 }

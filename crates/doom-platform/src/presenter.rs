@@ -15,6 +15,7 @@ use std::sync::Arc;
 use softbuffer::{Context, Surface};
 use winit::window::Window;
 
+use crate::paths::FilterMode;
 use crate::window::PlatformError;
 
 /// How the indexed image is fitted into the destination window.
@@ -331,13 +332,185 @@ pub fn scale_indexed_to_u32(
     out
 }
 
-/// Native window presenter backed by `softbuffer`.
-///
-/// `present_indexed` reads the current physical window size (including HiDPI
-/// scale factor), resizes the softbuffer surface when needed, converts/scales
-/// the indexed frame, and presents it. Zero-sized (minimized) windows are
-/// skipped.
-pub struct Presenter {
+fn palette_rgb_f32(palette: &[u8; 768], index: u8) -> [f32; 3] {
+    let offset = usize::from(index) * 3;
+    [
+        f32::from(palette[offset]),
+        f32::from(palette[offset + 1]),
+        f32::from(palette[offset + 2]),
+    ]
+}
+
+/// Per-axis sharp-bilinear sample selection in source-texel coordinates
+/// `pos` in `0..size`. Integer scales reduce to exact nearest-neighbor;
+/// fractional scales blend linearly across a half-destination-pixel band at
+/// texel boundaries.
+#[allow(clippy::too_many_arguments)]
+fn sharp_sample(
+    pixels: &[u8],
+    src_w: usize,
+    src_h: usize,
+    palette: &[u8; 768],
+    px: f32,
+    py: f32,
+    scale_x: f32,
+    scale_y: f32,
+) -> [f32; 3] {
+    let axis = |pos: f32, scale: f32, size: usize| -> [(usize, f32); 2] {
+        let base = pos.floor() as i32;
+        let frac = pos - base as f32;
+        let half = (0.5 / scale.max(1.0)).min(0.5);
+        let base_i = base.clamp(0, size as i32 - 1) as usize;
+        if frac < half && base > 0 {
+            let w = 0.5 * (1.0 - frac / half);
+            let left = (base - 1).clamp(0, size as i32 - 1) as usize;
+            [(left, w), (base_i, 1.0 - w)]
+        } else if frac > 1.0 - half && base + 1 < size as i32 {
+            let w = 0.5 * (1.0 - (1.0 - frac) / half);
+            [(base_i, 1.0 - w), ((base + 1) as usize, w)]
+        } else {
+            [(base_i, 1.0), (base_i, 0.0)]
+        }
+    };
+    let x_pair = axis(px, scale_x, src_w);
+    let y_pair = axis(py, scale_y, src_h);
+    let mut out = [0.0f32; 3];
+    for (x, wx) in x_pair {
+        if wx == 0.0 {
+            continue;
+        }
+        for (y, wy) in y_pair {
+            let w = wx * wy;
+            if w == 0.0 {
+                continue;
+            }
+            let index = pixels[y * src_w + x];
+            let rgb = palette_rgb_f32(palette, index);
+            out[0] += rgb[0] * w;
+            out[1] += rgb[1] * w;
+            out[2] += rgb[2] * w;
+        }
+    }
+    out
+}
+
+fn apply_presentation_effect(mut rgb: [f32; 3], filter: FilterMode, abs_x: i32, abs_y: i32) -> u32 {
+    if matches!(filter, FilterMode::Crt | FilterMode::Scanlines) {
+        // One-pixel scanline darkening on odd physical rows.
+        let factor = if abs_y & 1 == 1 { 0.72 } else { 1.0 };
+        rgb[0] *= factor;
+        rgb[1] *= factor;
+        rgb[2] *= factor;
+    }
+    if filter == FilterMode::Crt {
+        // Subtle aperture-grille RGB mask keyed to physical columns.
+        match abs_x.rem_euclid(3) {
+            0 => {
+                rgb[1] *= 0.82;
+                rgb[2] *= 0.82;
+            }
+            1 => {
+                rgb[0] *= 0.82;
+                rgb[2] *= 0.82;
+            }
+            _ => {
+                rgb[0] *= 0.82;
+                rgb[1] *= 0.82;
+            }
+        }
+    }
+    if matches!(filter, FilterMode::Green | FilterMode::Amber) {
+        let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+        rgb = if filter == FilterMode::Green {
+            [luma * 0.16, luma, luma * 0.24]
+        } else {
+            [luma, luma * 0.72, luma * 0.16]
+        };
+    }
+    let clamp = |v: f32| v.clamp(0.0, 255.0) as u8;
+    (u32::from(clamp(rgb[0])) << 16) | (u32::from(clamp(rgb[1])) << 8) | u32::from(clamp(rgb[2]))
+}
+
+fn scale_indexed_to_u32_filtered_into(
+    pixels: &[u8],
+    palette: &[u8; 768],
+    plan: &ScalePlan,
+    filter: FilterMode,
+    out: &mut [u32],
+) {
+    if filter == FilterMode::Nearest {
+        scale_indexed_to_u32_into(pixels, palette, plan, out);
+        return;
+    }
+    out.fill(0);
+    let count = plan.src_w.saturating_mul(plan.src_h);
+    if pixels.len() < count || plan.rect.width == 0 || plan.rect.height == 0 {
+        return;
+    }
+    if out.len() < plan.dst_w.saturating_mul(plan.dst_h) {
+        return;
+    }
+    let src_w = plan.src_w;
+    let src_h = plan.src_h;
+    let rect = plan.rect;
+    let scale_x = rect.width as f32 / src_w as f32;
+    let scale_y = rect.height as f32 / src_h as f32;
+    let uses_sharp = filter == FilterMode::Sharp || filter == FilterMode::Crt;
+    for dy in 0..rect.height {
+        let abs_y = (rect.y + dy) as i32;
+        let py = (dy as f32 + 0.5) * src_h as f32 / rect.height as f32;
+        let row_start = (rect.y + dy) * plan.dst_w + rect.x;
+        let out_row = &mut out[row_start..row_start + rect.width];
+        for (dx, slot) in out_row.iter_mut().enumerate() {
+            let abs_x = (rect.x + dx) as i32;
+            let rgb = if uses_sharp {
+                let px = (dx as f32 + 0.5) * src_w as f32 / rect.width as f32;
+                sharp_sample(pixels, src_w, src_h, palette, px, py, scale_x, scale_y)
+            } else {
+                let sx = ((dx * src_w) / rect.width).min(src_w - 1);
+                let sy = ((dy * src_h) / rect.height).min(src_h - 1);
+                palette_rgb_f32(palette, pixels[sy * src_w + sx])
+            };
+            *slot = apply_presentation_effect(rgb, filter, abs_x, abs_y);
+        }
+    }
+}
+
+/// Convert palette-indexed pixels to packed `0x00RRGGBB` presentation pixels
+/// with an optional M8 presentation filter. `FilterMode::Nearest` is exactly
+/// [`scale_indexed_to_u32`]; filters are applied only after the indexed frame
+/// is complete and never affect game/UI rendering or hashes.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_indexed_to_u32_filtered(
+    pixels: &[u8],
+    src_w: usize,
+    src_h: usize,
+    palette: &[u8; 768],
+    dst_w: usize,
+    dst_h: usize,
+    fit: FitMode,
+    filter: FilterMode,
+) -> Vec<u32> {
+    let len = dst_w.saturating_mul(dst_h);
+    let mut out = vec![0u32; len];
+    if filter == FilterMode::Nearest {
+        if dst_w == 0 || dst_h == 0 {
+            return out;
+        }
+        return scale_indexed_to_u32(pixels, src_w, src_h, palette, dst_w, dst_h, fit);
+    }
+    if dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+    let Some(plan) = ScalePlan::new(src_w, src_h, dst_w, dst_h, fit) else {
+        return out;
+    };
+    scale_indexed_to_u32_filtered_into(pixels, palette, &plan, filter, &mut out);
+    out
+}
+
+/// Software (softbuffer + CPU palette scaling/filters) presenter state.
+struct SoftPresenter {
     window: Arc<Window>,
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
@@ -348,8 +521,8 @@ pub struct Presenter {
     plan: Option<ScalePlan>,
 }
 
-impl Presenter {
-    pub(crate) fn new(window: Arc<Window>) -> Result<Self, PlatformError> {
+impl SoftPresenter {
+    fn new(window: Arc<Window>) -> Result<Self, PlatformError> {
         let context =
             Context::new(window.clone()).map_err(|err| PlatformError::Present(err.to_string()))?;
         let surface = Surface::new(&context, window.clone())
@@ -364,18 +537,6 @@ impl Presenter {
         })
     }
 
-    /// Physical window size in pixels (including HiDPI scaling).
-    pub fn physical_size(&self) -> (u32, u32) {
-        let size = self.window.inner_size();
-        (size.width, size.height)
-    }
-
-    /// Current HiDPI scale factor (e.g. `2.0` on Retina displays).
-    pub fn scale_factor(&self) -> f64 {
-        self.window.scale_factor()
-    }
-
-    /// Ensure the softbuffer surface matches the current window size.
     fn sync_surface_size(&mut self) -> Result<(u32, u32), PlatformError> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -395,19 +556,14 @@ impl Presenter {
         Ok(self.surface_size)
     }
 
-    /// Present one indexed frame using `palette` (768 bytes, RGB triples).
-    ///
-    /// Returns `Ok(())` without presenting if the window is currently
-    /// zero-sized (e.g. minimized). Source sampling maps are computed once per
-    /// source/surface/fit configuration and reused across frames; pixels are
-    /// expanded directly into packed `0x00RRGGBB` softbuffer values.
-    pub fn present_indexed(
+    fn present_indexed(
         &mut self,
         pixels: &[u8],
         src_w: usize,
         src_h: usize,
         palette: &[u8; 768],
         fit: FitMode,
+        filter: FilterMode,
     ) -> Result<(), PlatformError> {
         let (width, height) = self.sync_surface_size()?;
         if width == 0 || height == 0 {
@@ -426,7 +582,17 @@ impl Presenter {
         }
         self.pixel_scratch.resize(count, 0);
         if let Some(plan) = self.plan.as_ref() {
-            scale_indexed_to_u32_into(pixels, palette, plan, &mut self.pixel_scratch);
+            if filter == FilterMode::Nearest {
+                scale_indexed_to_u32_into(pixels, palette, plan, &mut self.pixel_scratch);
+            } else {
+                scale_indexed_to_u32_filtered_into(
+                    pixels,
+                    palette,
+                    plan,
+                    filter,
+                    &mut self.pixel_scratch,
+                );
+            }
         } else {
             self.pixel_scratch.fill(0);
         }
@@ -446,6 +612,112 @@ impl Presenter {
             .present()
             .map_err(|err| PlatformError::Present(err.to_string()))?;
         Ok(())
+    }
+}
+
+enum PresenterBackendState {
+    Software(SoftPresenter),
+    Gpu(Box<crate::gpu_presenter::GpuPresenter>),
+}
+
+/// Native window presenter supporting the default software (`softbuffer`)
+/// path and the opt-in M8 wgpu backend (indexed texture + palette/filter
+/// shader). `present_indexed` reads the current physical window size
+/// (including HiDPI), resizes when needed, scales/filters the indexed frame,
+/// and presents it. Zero-sized (minimized) windows are skipped.
+pub struct Presenter {
+    window: Arc<Window>,
+    backend: PresenterBackendState,
+}
+
+impl Presenter {
+    /// Create the default software presenter.
+    pub(crate) fn new(window: Arc<Window>) -> Result<Self, PlatformError> {
+        Self::new_with_backend(window, crate::paths::RendererBackend::Software)
+    }
+
+    /// Create a presenter with the requested M8 backend. GPU initialization
+    /// failures return `Err`; callers may fall back to `Software`.
+    pub(crate) fn new_with_backend(
+        window: Arc<Window>,
+        backend: crate::paths::RendererBackend,
+    ) -> Result<Self, PlatformError> {
+        let state = match backend {
+            crate::paths::RendererBackend::Software => {
+                PresenterBackendState::Software(SoftPresenter::new(window.clone())?)
+            }
+            crate::paths::RendererBackend::Gpu => PresenterBackendState::Gpu(Box::new(
+                crate::gpu_presenter::GpuPresenter::new(window.clone())?,
+            )),
+        };
+        Ok(Self {
+            window,
+            backend: state,
+        })
+    }
+
+    /// Active presentation backend (after any runtime fallback).
+    pub fn active_backend(&self) -> crate::paths::RendererBackend {
+        match self.backend {
+            PresenterBackendState::Software(_) => crate::paths::RendererBackend::Software,
+            PresenterBackendState::Gpu(_) => crate::paths::RendererBackend::Gpu,
+        }
+    }
+
+    /// Switch presentation backend at runtime (M8 Video menu toggle). On GPU
+    /// init failure the previous backend remains active and an error is
+    /// returned so the caller can fall back to software/notify the menus.
+    pub fn set_backend(
+        &mut self,
+        backend: crate::paths::RendererBackend,
+    ) -> Result<(), PlatformError> {
+        if self.active_backend() == backend {
+            return Ok(());
+        }
+        let state = match backend {
+            crate::paths::RendererBackend::Software => {
+                PresenterBackendState::Software(SoftPresenter::new(self.window.clone())?)
+            }
+            crate::paths::RendererBackend::Gpu => PresenterBackendState::Gpu(Box::new(
+                crate::gpu_presenter::GpuPresenter::new(self.window.clone())?,
+            )),
+        };
+        self.backend = state;
+        Ok(())
+    }
+
+    /// Physical window size in pixels (including HiDPI scaling).
+    pub fn physical_size(&self) -> (u32, u32) {
+        let size = self.window.inner_size();
+        (size.width, size.height)
+    }
+
+    /// Current HiDPI scale factor (e.g. `2.0` on Retina displays).
+    pub fn scale_factor(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
+    /// Present one indexed frame using `palette` (768 bytes, RGB triples),
+    /// `fit` framing, and optional presentation-only `filter`. Returns
+    /// `Ok(())` without presenting if the window is zero-sized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_indexed(
+        &mut self,
+        pixels: &[u8],
+        src_w: usize,
+        src_h: usize,
+        palette: &[u8; 768],
+        fit: FitMode,
+        filter: FilterMode,
+    ) -> Result<(), PlatformError> {
+        match &mut self.backend {
+            PresenterBackendState::Software(soft) => {
+                soft.present_indexed(pixels, src_w, src_h, palette, fit, filter)
+            }
+            PresenterBackendState::Gpu(gpu) => {
+                gpu.present_indexed(pixels, src_w, src_h, palette, fit, filter)
+            }
+        }
     }
 }
 
@@ -1079,5 +1351,111 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(out.len(), 1920 * 1080);
+    }
+
+    #[test]
+    fn presentation_filters_are_deterministic_and_keep_bars_black() {
+        let palette = test_palette();
+        // 2x1 source into 8x8 -> 8x4 rect at y=2.
+        let pixels = [1u8, 2u8];
+        let nearest = scale_indexed_to_u32(&pixels, 2, 1, &palette, 8, 8, FitMode::Fit);
+        for filter in [
+            FilterMode::Nearest,
+            FilterMode::Sharp,
+            FilterMode::Crt,
+            FilterMode::Scanlines,
+            FilterMode::Green,
+            FilterMode::Amber,
+        ] {
+            let out =
+                scale_indexed_to_u32_filtered(&pixels, 2, 1, &palette, 8, 8, FitMode::Fit, filter);
+            assert_eq!(out.len(), 64, "{filter:?}");
+            // Bars stay black for every filter.
+            assert_eq!(out[0], 0, "{filter:?} top bar");
+            assert_eq!(out[7], 0, "{filter:?} top bar");
+            assert_eq!(out[56], 0, "{filter:?} bottom bar");
+            assert_eq!(out[63], 0, "{filter:?} bottom bar");
+            if filter == FilterMode::Nearest {
+                assert_eq!(out, nearest);
+            }
+            let again =
+                scale_indexed_to_u32_filtered(&pixels, 2, 1, &palette, 8, 8, FitMode::Fit, filter);
+            assert_eq!(out, again, "{filter:?}");
+        }
+
+        // Scanline darkening differs between even/odd rows (row 2 vs 3 at x=0).
+        let scan = scale_indexed_to_u32_filtered(
+            &pixels,
+            2,
+            1,
+            &palette,
+            8,
+            8,
+            FitMode::Fit,
+            FilterMode::Scanlines,
+        );
+        let bright = scan[2 * 8];
+        let dark = scan[3 * 8];
+        assert_eq!(bright, palette_to_u32_lut(&palette)[1]);
+        assert!(dark < bright && dark != 0);
+        // CRT adds the RGB aperture mask on top of scanlines.
+        let crt = scale_indexed_to_u32_filtered(
+            &pixels,
+            2,
+            1,
+            &palette,
+            8,
+            8,
+            FitMode::Fit,
+            FilterMode::Crt,
+        );
+        assert_ne!(crt[2 * 8], scan[2 * 8]);
+
+        // Palette effects turn white into tinted monochrome.
+        let mut white_palette = [0u8; 768];
+        white_palette[0..3].copy_from_slice(&[255, 255, 255]);
+        let green = scale_indexed_to_u32_filtered(
+            &[0u8],
+            1,
+            1,
+            &white_palette,
+            4,
+            4,
+            FitMode::Stretch,
+            FilterMode::Green,
+        );
+        let g = green[0];
+        assert!((g >> 16 & 0xff) < (g >> 8 & 0xff));
+        assert!((g & 0xff) < (g >> 8 & 0xff));
+        let amber = scale_indexed_to_u32_filtered(
+            &[0u8],
+            1,
+            1,
+            &white_palette,
+            4,
+            4,
+            FitMode::Stretch,
+            FilterMode::Amber,
+        );
+        let a = amber[0];
+        assert!((a >> 16 & 0xff) > (a >> 8 & 0xff));
+        assert!((a >> 8 & 0xff) > (a & 0xff));
+
+        // Sharp-bilinear at fractional scale produces intermediate colors only
+        // near source texel edges.
+        let sharp = scale_indexed_to_u32_filtered(
+            &pixels,
+            2,
+            1,
+            &palette,
+            5,
+            5,
+            FitMode::Stretch,
+            FilterMode::Sharp,
+        );
+        assert_eq!(sharp.len(), 25);
+        let c1 = palette_to_u32_lut(&palette)[1];
+        let c2 = palette_to_u32_lut(&palette)[2];
+        assert!(sharp.iter().any(|&px| px != 0 && px != c1 && px != c2));
     }
 }

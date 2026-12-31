@@ -434,6 +434,10 @@ pub struct GameState {
     pub top_slope: Fixed,
     pub bottom_slope: Fixed,
     pub bullet_slope: Fixed,
+    /// Opt-in M8 mouselook: when true player attacks use `mouselook_slope`
+    /// instead of vanilla autoaim. Always false in the default/parity path.
+    pub mouselook_active: bool,
+    pub mouselook_slope: Fixed,
     pub use_thing: Option<MobjId>,
     pub doors: Vec<VerticalDoor>,
     pub plats: Vec<Plat>,
@@ -536,6 +540,8 @@ impl GameState {
             top_slope: 0,
             bottom_slope: 0,
             bullet_slope: 0,
+            mouselook_active: false,
+            mouselook_slope: 0,
             use_thing: None,
             doors: Vec::new(),
             plats: Vec::new(),

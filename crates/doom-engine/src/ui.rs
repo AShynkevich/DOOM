@@ -177,6 +177,12 @@ pub enum UiAction {
     SetSoundChannels(i32),
     /// Toggle allowed relative mouse capture.
     SetMouseCapture(bool),
+    /// M8 opt-in presentation backend/filter and mouselook controls.
+    SetRenderer(bool),
+    SetFilter(i32),
+    SetMouselook(bool),
+    SetMouselookInvert(bool),
+    SetMouselookSensitivity(i32),
     SetDisplayPlayer(usize),
     /// Automap IDDT cheat level changed (0 = normal, 1 = all lines,
     /// 2 = all lines + things).
@@ -4199,7 +4205,7 @@ const SOUND_ITEMS: [MenuItem; 6] = [
     },
 ];
 
-const VIDEO_ITEMS: [MenuItem; 7] = [
+const VIDEO_ITEMS: [MenuItem; 9] = [
     MenuItem {
         status: 2,
         name: "",
@@ -4235,9 +4241,19 @@ const VIDEO_ITEMS: [MenuItem; 7] = [
         name: "",
         alpha: b'g',
     },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'x',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'l',
+    },
 ];
 
-const CONTROLS_ITEMS: [MenuItem; 2] = [
+const CONTROLS_ITEMS: [MenuItem; 5] = [
     MenuItem {
         status: 2,
         name: "",
@@ -4248,7 +4264,25 @@ const CONTROLS_ITEMS: [MenuItem; 2] = [
         name: "",
         alpha: b'c',
     },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'l',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b'i',
+    },
+    MenuItem {
+        status: 2,
+        name: "",
+        alpha: b's',
+    },
 ];
+
+/// Display names for the M8 presentation filters (`FilterMode::index` order).
+pub const FILTER_NAMES: [&str; 6] = ["NEAREST", "SHARP", "CRT", "SCANLINES", "GREEN", "AMBER"];
 
 /// Resolution cycle for the in-game Video settings menu.  Includes common
 /// 16:9, 16:10, ultrawide, Retina-panel (MacBook/iMac) and 4K-8K modes; the
@@ -4383,6 +4417,13 @@ pub struct UiState {
     pub video_max_fps: u32,
     pub video_interpolate: bool,
     pub video_mouse_capture: bool,
+    /// M8 opt-in settings (default: software renderer, nearest filter,
+    /// mouselook off). Never enabled automatically by demos/timedemo.
+    pub video_renderer_gpu: bool,
+    pub video_filter: i32,
+    pub mouselook: bool,
+    pub mouselook_invert: bool,
+    pub mouselook_sensitivity: i32,
     pub automap_active: bool,
     pub automap_view: AutomapView,
     automap_mapped: Vec<bool>,
@@ -4487,6 +4528,11 @@ impl UiState {
             video_max_fps: 120,
             video_interpolate: true,
             video_mouse_capture: true,
+            video_renderer_gpu: false,
+            video_filter: 0,
+            mouselook: false,
+            mouselook_invert: false,
+            mouselook_sensitivity: 5,
             automap_active: false,
             automap_view: AutomapView::default(),
             automap_mapped: Vec::new(),
@@ -4902,6 +4948,18 @@ impl UiState {
                     self.gamma.to_string()
                 },
             ),
+            (
+                "RENDERER",
+                if self.video_renderer_gpu {
+                    "GPU".to_string()
+                } else {
+                    "SOFTWARE".to_string()
+                },
+            ),
+            (
+                "FILTER",
+                FILTER_NAMES[self.video_filter.clamp(0, 5) as usize].to_string(),
+            ),
         ]
     }
 
@@ -4917,6 +4975,15 @@ impl UiState {
                 }
                 .to_string(),
             ),
+            (
+                "MOUSELOOK",
+                if self.mouselook { "ON" } else { "OFF" }.to_string(),
+            ),
+            (
+                "INVERT Y",
+                if self.mouselook_invert { "ON" } else { "OFF" }.to_string(),
+            ),
+            ("LOOK SENSITIVITY", self.mouselook_sensitivity.to_string()),
         ]
     }
 
@@ -5184,7 +5251,7 @@ impl UiState {
             MenuState::Episode | MenuState::Skill => (48, 63),
             MenuState::Options => (60, 37),
             MenuState::Sound => (80, 64),
-            MenuState::Video | MenuState::Controls => (32, 48),
+            MenuState::Video | MenuState::Controls => (32, 30),
             MenuState::ReadThis => (280, 185),
             MenuState::ReadThis2 => (330, 175),
             MenuState::Load | MenuState::Save => (80, 54),
@@ -5613,6 +5680,15 @@ impl UiState {
                 4 => self.cycle_video_max_fps(if choice == 0 { -1 } else { 1 }),
                 5 => self.toggle_video_interpolation(),
                 6 => self.cycle_video_gamma(if choice == 0 { -1 } else { 1 }),
+                7 => {
+                    self.video_renderer_gpu = !self.video_renderer_gpu;
+                    UiAction::SetRenderer(self.video_renderer_gpu)
+                }
+                8 => {
+                    let delta = if choice == 0 { -1 } else { 1 };
+                    self.video_filter = (self.video_filter + delta).rem_euclid(6);
+                    UiAction::SetFilter(self.video_filter)
+                }
                 _ => UiAction::None,
             },
             MenuState::Controls => match self.item_on {
@@ -5622,6 +5698,19 @@ impl UiState {
                     UiAction::None
                 }
                 1 => self.toggle_mouse_capture(),
+                2 => {
+                    self.mouselook = !self.mouselook;
+                    UiAction::SetMouselook(self.mouselook)
+                }
+                3 => {
+                    self.mouselook_invert = !self.mouselook_invert;
+                    UiAction::SetMouselookInvert(self.mouselook_invert)
+                }
+                4 => {
+                    let delta = if choice == 0 { -1 } else { 1 };
+                    self.mouselook_sensitivity = (self.mouselook_sensitivity + delta).clamp(0, 9);
+                    UiAction::SetMouselookSensitivity(self.mouselook_sensitivity)
+                }
                 _ => UiAction::None,
             },
             _ => UiAction::None,
@@ -6865,27 +6954,27 @@ impl UiState {
                 let menu_font = self.menu_font.as_ref().expect("menu font loaded");
                 let title = "VIDEO SETTINGS";
                 let w = menu_font.text_width(title);
-                menu_font.draw(fb, (320 - w) / 2, 18, title);
+                menu_font.draw(fb, (320 - w) / 2, 10, title);
                 for (i, (label, value)) in video_rows.iter().enumerate() {
-                    let ry = 48 + 16 * i as i32;
+                    let ry = 30 + 16 * i as i32;
                     menu_font.draw(fb, 32, ry, label);
                     let vw = menu_font.text_width(value);
                     menu_font.draw(fb, 300 - vw, ry, value);
                 }
-                menu_font.draw(fb, 32, 178, "LEFT RIGHT CHANGE");
+                menu_font.draw(fb, 32, 176, "LEFT RIGHT CHANGE");
             }
             MenuState::Controls => {
                 let menu_font = self.menu_font.as_ref().expect("menu font loaded");
                 let title = "CONTROLS";
                 let w = menu_font.text_width(title);
-                menu_font.draw(fb, (320 - w) / 2, 18, title);
+                menu_font.draw(fb, (320 - w) / 2, 10, title);
                 for (i, (label, value)) in control_rows.iter().enumerate() {
-                    let ry = 48 + 16 * i as i32;
+                    let ry = 30 + 16 * i as i32;
                     menu_font.draw(fb, 32, ry, label);
                     let vw = menu_font.text_width(value);
                     menu_font.draw(fb, 300 - vw, ry, value);
                 }
-                menu_font.draw(fb, 32, 178, "LEFT RIGHT CHANGE");
+                menu_font.draw(fb, 32, 176, "LEFT RIGHT CHANGE");
             }
             MenuState::ReadThis => {
                 self.draw_read_this(fb, resources, false);
@@ -10222,5 +10311,59 @@ mod tests {
         assert!(width > 60 && width < 200);
         font.draw(&mut fb, 32, 48, "Video Settings");
         assert!(fb.pixels.iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn m8_menu_toggles_renderer_filter_and_mouselook() {
+        let mut ui = UiState::new();
+        assert!(!ui.video_renderer_gpu);
+        assert_eq!(ui.video_filter, 0);
+        assert!(!ui.mouselook);
+        assert!(!ui.mouselook_invert);
+        assert_eq!(ui.mouselook_sensitivity, 5);
+
+        ui.setup_menu(MenuState::Video);
+        ui.item_on = 7;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetRenderer(true));
+        assert!(ui.video_renderer_gpu);
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetRenderer(false));
+        ui.item_on = 8;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetFilter(1));
+        assert_eq!(ui.video_filter, 1);
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetFilter(0));
+        assert_eq!(ui.handle_key(UiKey::Left), UiAction::SetFilter(5));
+        assert_eq!(ui.video_filter, 5);
+        assert_eq!(ui.video_setting_rows().len(), 9);
+        assert_eq!(ui.video_setting_rows()[7].1, "SOFTWARE");
+        assert_eq!(ui.video_setting_rows()[8].1, "AMBER");
+
+        ui.setup_menu(MenuState::Controls);
+        ui.item_on = 2;
+        assert_eq!(ui.handle_key(UiKey::Right), UiAction::SetMouselook(true));
+        assert!(ui.mouselook);
+        ui.item_on = 3;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetMouselookInvert(true)
+        );
+        assert!(ui.mouselook_invert);
+        ui.item_on = 4;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetMouselookSensitivity(6)
+        );
+        assert_eq!(ui.mouselook_sensitivity, 6);
+        for _ in 0..10 {
+            ui.handle_key(UiKey::Right);
+        }
+        assert_eq!(ui.mouselook_sensitivity, 9);
+        assert_eq!(ui.control_setting_rows().len(), 5);
+        // Menu letter shortcuts reach the new rows too.
+        ui.handle_key(UiKey::Char(b'L'));
+        assert_eq!(ui.item_on, 2);
+        ui.handle_key(UiKey::Char(b'I'));
+        assert_eq!(ui.item_on, 3);
+        ui.handle_key(UiKey::Char(b'S'));
+        assert_eq!(ui.item_on, 4);
     }
 }

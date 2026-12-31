@@ -191,6 +191,17 @@ pub fn scale_mouse_delta(raw_dx: i32, raw_dy: i32, sensitivity: i32) -> (i32, i3
     (clamp_i32(mouse_x), clamp_i32(mouse_y))
 }
 
+/// Scale raw vertical mouse motion (`raw_dy` positive down) into a signed
+/// BAM pitch delta for opt-in M8 mouselook (positive = look up).
+pub fn scale_look_delta(raw_dy: i32, sensitivity: i32, invert_y: bool) -> i32 {
+    let factor = i64::from(sensitivity.clamp(0, 9)) + 5;
+    let mut delta = -i64::from(raw_dy) * factor * 1_000_000;
+    if invert_y {
+        delta = -delta;
+    }
+    clamp_i32(delta)
+}
+
 fn clamp_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
@@ -327,5 +338,15 @@ mod tests {
         // C treats mouseY as positive up: raw downward motion is negative.
         let (mx, my) = scale_mouse_delta(0, 10, 5);
         assert_eq!((mx, my), (0, -40));
+
+        // Mouselook pitch: raw downward motion looks down (negative BAM);
+        // invert-Y flips it; sensitivity 0..9 scales with the same factor.
+        assert_eq!(scale_look_delta(0, 5, false), 0);
+        assert_eq!(scale_look_delta(2, 5, false), -20_000_000);
+        assert_eq!(scale_look_delta(2, 5, true), 20_000_000);
+        assert_eq!(scale_look_delta(-2, 5, false), 20_000_000);
+        assert_eq!(scale_look_delta(2, 0, false), -10_000_000);
+        assert_eq!(scale_look_delta(2, 9, false), -28_000_000);
+        assert_eq!(scale_look_delta(2, 99, false), -28_000_000);
     }
 }

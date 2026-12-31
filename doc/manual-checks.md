@@ -188,7 +188,7 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 7.2 | macOS paths: `~/Library/Application Support/DOOM/doomrc` and `~/Library/Application Support/DOOM/saves/doomsavN.dsg`; Finder-hidden paths still work | [ ] | [ ] |
 | 7.3 | Windows paths: `%APPDATA%\DOOM\doomrc` and `%LOCALAPPDATA%\DOOM\saves\doomsavN.dsg` (or `%APPDATA%\DOOM\saves` if `LOCALAPPDATA` unset) | [ ] | [ ] |
 | 7.4 | Legacy save priority: place a valid `./doomsav1.dsg` in the current directory; F3/Load slot 1 and `-loadgame 1` load the cwd file instead of the native save-dir file; new saves to slot 1 update that same cwd file (no split-brain with native saves) | [ ] | [ ] |
-| 7.5 | Clean quit writes config (resolution, aspect, fit, fullscreen, volumes, sensitivity, gamma, screenblocks, detail, interpolation, max_fps, capture_mouse, sound channels, key bindings); restart restores them; unknown keys (`sndserver`, etc.) are preserved | [ ] | [ ] |
+| 7.5 | Clean quit writes config (resolution, aspect, fit, fullscreen, volumes, sensitivity, gamma, screenblocks, detail, interpolation, max_fps, capture_mouse, sound channels, key bindings, renderer, filter, mouselook, mouselook_invert, mouselook_sensitivity); restart restores them; unknown keys (`sndserver`, etc.) are preserved | [ ] | [ ] |
 | 7.6 | `-config <path>` uses and writes that file only; missing/corrupt config falls back to defaults with a warning; CRLF `.doomrc` parses | [ ] | [ ] |
 | 7.7 | WAD discovery: `DOOMWADDIR=<dir>` finds `doom.wad` or `DOOM.WAD` case-insensitively on all platforms; `-iwad <file>` accepts uppercase/renamed WAD; `-iwad <dir>` searches that dir first; `main_wads/` next to exe/cwd/data dir is searched before cwd/exe/data dir; `testdata/wads/` is NOT searched implicitly; `custom_wads/` `*.wad` files auto-load sorted like `-file`; missing WAD prints `Error: no WAD found...` and exits 255 | [ ] | [ ] |
 | 7.8 | `-file <pwad>`: shareware rejects with the C message; registered IWAD passes/fails the 23-lump check as appropriate; missing PWAD warns and continues; retail/commercial accepts PWADs | [ ] | [ ] |
@@ -196,7 +196,19 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 7.10 | Response files: `@args.txt` expands flags with quotes for paths with spaces before both interactive and `--render-frame` dispatch; nested files work up to depth 8, deeper fails with `Error:` | [ ] | [ ] |
 | 7.11 | Headless commands (`--wad-info`, `--validate-maps`, `--spawn-preview`, `--map-preview`, `--walk-preview`, `--shoot-preview`, `--monster-preview`, `--play-demo`, `--render-frame`, `--render-demo-frame`, `--render-bench`) never open a window or audio device | [ ] | [ ] |
 
-## 8. Release sign-off
+## 8. Optional M8 GPU, filters, and mouselook
+
+| # | Check | Pass | Fail |
+|---|---|:---:|:---:|
+| 8.1 | Default launch (no M8 flags) uses software renderer + nearest filter + mouselook off; `--play-demo DEMO1` / golden tests report unchanged trace/frame hashes; config shows `renderer software`, `filter nearest`, `mouselook 0` | [ ] | [ ] |
+| 8.2 | `-renderer gpu` (and Video → Renderer toggle) renders the game/title/menus/HUD/wipes/automap correctly across 320x200, 800x600, 1280x720, 1920x1080, 16:10, ultrawide and fullscreen/resize/HiDPI; switching GPU → software at runtime works without crash or stale surface; on a machine with no usable GPU adapter the app logs a fallback warning and continues in software | [ ] | [ ] |
+| 8.3 | Filters: `-filter sharp|bilinear`, `crt`, `scanlines`, `green`, `amber` visibly apply at presentation with both `-renderer software` and `-renderer gpu`; black bars stay black, HUD/menu/wipes remain aligned; `nearest` matches default; `--render-frame --ui` BMP output and `-timedemo` are unaffected by `-filter` | [ ] | [ ] |
+| 8.4 | GPU + filter performance: GPU/filters remain responsive at 60/120 Hz across supported modes on all three OS backends (Metal/Vulkan/DX12/GLES); note any adapter/API used and frame pacing/tearing observations | [ ] | [ ] |
+| 8.5 | Mouselook: Options → Controls `MOUSELOOK` ON, `INVERT Y`, `LOOK SENSITIVITY` (and `-mouselook`, `-mouselook_invert`, `-mouselook_sensitivity`): mouse Y looks up/down with y-shear rendering and direct vertical aim (can shoot high/low without autoaim); `INVERT Y` flips direction; turning OFF resets pitch and restores vanilla autoaim/frame; keyboard still works normally | [ ] | [ ] |
+| 8.6 | Mouselook auto-disable: with mouselook enabled, `-playdemo`, `-record`, `-timedemo`, and a `-net` loopback game ignore mouse Y for pitch (pitch stays 0, vanilla demo/network behaviour); recording/playback traces stay parity-clean | [ ] | [ ] |
+| 8.7 | M8 config/CLI surface: `renderer=software|gpu`, `filter=nearest|sharp|crt|scanlines|green|amber`, `mouselook`, `mouselook_invert`, `mouselook_sensitivity` round-trip through `.doomrc` and `-renderer`/`-filter`/`-mouselook*` CLI overrides (including switching back to software); invalid values are rejected/safe | [ ] | [ ] |
+
+## 9. Release sign-off
 
 - [ ] Linux desktop (X11 session): all sections pass.
 - [ ] Linux desktop (Wayland session): all sections pass; note compositor-specific mouse-capture/fullscreen behavior.

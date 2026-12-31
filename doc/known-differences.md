@@ -105,16 +105,36 @@ These are **not** missing and are covered by tests/parity checks:
 
 ## Rendering and presentation
 
-- **No GPU renderer, shader filters, or mouselook.** The port uses only the
-  8-bit palette-indexed software renderer and vanilla-style input. Optional
-  GPU rendering/presentation, upscaling/CRT filters, and mouselook are future
-  M8 work, off by default and absent from this release.
-- **No vsync.** Presentation uses `softbuffer` with timed frame pacing capped
-  by `-maxfps` (default 120, clamped to the current monitor refresh rate when
-  known; `-maxfps 0` is uncapped). Tearing is possible depending on the
-  compositor/GPU driver; the port does not switch display modes or use
-  exclusive fullscreen. `Alt+Enter` toggles borderless fullscreen on the
-  current monitor.
+- **M8 GPU/filter/mouselook features are opt-in and off by default.** The
+  default path is the 8-bit palette-indexed software renderer + softbuffer +
+  nearest scaling + vanilla input, and keeps the M7 demo traces/320x200 frame
+  hashes bit-identical. `renderer gpu` (wgpu 27) is a GPU **presentation**
+  backend: the software renderer still produces the indexed frame; the GPU
+  performs palette lookup, fit/aspect scaling, and filters in WGSL. It is not
+  a GPU world rasterizer; each frame's indexed buffer is uploaded, and large
+  internal resolutions/filters can cost more CPU/GPU bandwidth than the
+  nearest softbuffer path. If adapter/surface creation fails, the app logs a
+  warning and falls back to software automatically.
+- **Presentation filters are presentation-only.** `filter=nearest|sharp|crt|scanlines|green|amber`
+  (CPU for the software backend, shader for GPU) runs after the indexed frame
+  is complete and is not applied to golden frame hashes, headless
+  `--render-frame` BMP output, or `-timedemo`. Default `nearest` matches the
+  M7 presentation exactly; non-nearest filters intentionally change only what
+  is shown on screen.
+- **Mouselook is a non-vanilla gameplay option.** When enabled, mouse Y drives
+  a clamped +/-22.5-degree pitch (y-shear rendering) and direct vertical aim
+  slope for player hitscan/missiles instead of autoaim, so weapon aim and
+  gameplay differ from C parity. It is automatically disabled for demo
+  playback/recording, `-timedemo`, and network games; the pitch is client-local
+  and not stored in saves. With mouselook off, vanilla autoaim/aim behavior is
+  unchanged.
+- **No vsync on the software backend; GPU uses AutoVsync when available.**
+  Software presentation uses `softbuffer` with timed frame pacing capped by
+  `-maxfps` (default 120, clamped to the current monitor refresh rate when
+  known; `-maxfps 0` is uncapped), so tearing is possible depending on the
+  compositor/GPU driver. The optional GPU backend requests `AutoVsync`.
+  Neither backend switches display modes or uses exclusive fullscreen.
+  `Alt+Enter` toggles borderless fullscreen on the current monitor.
 - **C-oracle frame parity is only 320×200 world frames.** The Docker C oracle
   compares `R_RenderPlayerView` output (walls, flats, sky, masked textures,
   sprites, psprites) at 320×200. Status bar/HUD, menus, automap, melt wipes,
@@ -200,6 +220,6 @@ These are **not** missing and are covered by tests/parity checks:
   are responsible for matching binaries/versions across peers. Save files and
   demo recordings are version-specific (`RDOOMSV2` is self-describing and
   validated; `RDOOMSV1` is read-only compatibility).
-- `doc/rust-port-plan.md` lists the full milestone scope, including the
-  optional post-parity M8 rendering/filter/mouselook work that is not part of
-  this release.
+- `doc/rust-port-plan.md` lists the full milestone scope; M8 GPU
+  presentation, filters, and mouselook are available as opt-in features (off
+  by default, documented above).

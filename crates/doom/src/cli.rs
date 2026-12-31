@@ -16,7 +16,7 @@ use doom_engine::game::{GameMode, MAXPLAYERS, Skill};
 use doom_engine::net::DEFAULT_DOOM_PORT;
 use doom_engine::render::AspectPolicy;
 use doom_platform::FitMode;
-use doom_platform::paths::{AspectMode, Config, InputBindings};
+use doom_platform::paths::{AspectMode, Config, FilterMode, InputBindings, RendererBackend};
 
 /// Requested starting map before the IWAD game mode is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +78,11 @@ pub struct CliArgs {
     pub sfx_volume: Option<i32>,
     pub music_volume: Option<i32>,
     pub interpolate: Option<bool>,
+    pub renderer: Option<RendererBackend>,
+    pub filter: Option<FilterMode>,
+    pub mouselook: Option<bool>,
+    pub mouselook_invert: Option<bool>,
+    pub mouselook_sensitivity: Option<i32>,
     pub play_demo: Option<String>,
     pub timedemo: Option<String>,
     pub nomonsters: bool,
@@ -148,6 +153,11 @@ pub struct RuntimeSettings {
     pub screen_preset: Option<String>,
     pub net: Option<NetOptions>,
     pub capture_mouse: bool,
+    pub renderer: RendererBackend,
+    pub filter: FilterMode,
+    pub mouselook: bool,
+    pub mouselook_invert: bool,
+    pub mouselook_sensitivity: i32,
 }
 
 pub const MIN_RENDER_WIDTH: usize = 64;
@@ -558,6 +568,46 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     });
                 }
                 "nointerpolate" | "no-interpolate" => cli.interpolate = Some(false),
+                "renderer" | "backend" => {
+                    let value = take_value(args, &mut i, inline, "-renderer")?;
+                    cli.renderer = Some(RendererBackend::parse(&value).ok_or_else(|| {
+                        format!("unknown renderer '{value}' (expected software or gpu)")
+                    })?);
+                }
+                "filter" => {
+                    let value = take_value(args, &mut i, inline, "-filter")?;
+                    cli.filter = Some(FilterMode::parse(&value).ok_or_else(|| {
+                        format!(
+                            "unknown filter '{value}' (expected nearest, sharp, crt, scanlines, green, or amber)"
+                        )
+                    })?);
+                }
+                "mouselook" => {
+                    cli.mouselook = Some(match inline {
+                        Some(v) => parse_bool_value(v)
+                            .ok_or_else(|| format!("invalid boolean for -mouselook: '{v}'"))?,
+                        None => true,
+                    });
+                }
+                "nomouselook" | "no-mouselook" => cli.mouselook = Some(false),
+                "mouselook_invert" | "invert_y" | "mouselook-invert" => {
+                    cli.mouselook_invert = Some(match inline {
+                        Some(v) => parse_bool_value(v).ok_or_else(|| {
+                            format!("invalid boolean for -mouselook_invert: '{v}'")
+                        })?,
+                        None => true,
+                    });
+                }
+                "nomouselook_invert" | "no-invert-y" | "no-mouselook-invert" => {
+                    cli.mouselook_invert = Some(false);
+                }
+                "mouselook_sensitivity" | "look_sensitivity" => {
+                    let value = take_value(args, &mut i, inline, "-mouselook_sensitivity")?;
+                    let sensitivity: i32 = value
+                        .parse()
+                        .map_err(|_| format!("invalid mouselook sensitivity '{value}'"))?;
+                    cli.mouselook_sensitivity = Some(sensitivity.clamp(0, 9));
+                }
                 "show_messages" | "messages" => {
                     let value = take_value(args, &mut i, inline, "-show_messages")?;
                     cli.show_messages = Some(
@@ -1009,6 +1059,14 @@ pub fn resolve_settings(
         } else {
             config.capture_mouse
         },
+        renderer: cli.renderer.unwrap_or(config.renderer),
+        filter: cli.filter.unwrap_or(config.filter),
+        mouselook: cli.mouselook.unwrap_or(config.mouselook),
+        mouselook_invert: cli.mouselook_invert.unwrap_or(config.mouselook_invert),
+        mouselook_sensitivity: cli
+            .mouselook_sensitivity
+            .unwrap_or(config.mouselook_sensitivity)
+            .clamp(0, 9),
     })
 }
 
@@ -1031,6 +1089,11 @@ pub fn apply_settings_to_config(settings: &RuntimeSettings, config: &mut Config)
     config.max_fps = settings.max_fps;
     config.interpolate = settings.interpolate;
     config.capture_mouse = settings.capture_mouse;
+    config.renderer = settings.renderer;
+    config.filter = settings.filter;
+    config.mouselook = settings.mouselook;
+    config.mouselook_invert = settings.mouselook_invert;
+    config.mouselook_sensitivity = settings.mouselook_sensitivity.clamp(0, 9);
     let mut bindings = settings.key_bindings.clone();
     bindings.mouseb_fire = settings.mouseb_fire;
     bindings.mouseb_strafe = settings.mouseb_strafe;
@@ -1155,6 +1218,100 @@ mod tests {
         assert_eq!(cli.warp, Some(WarpSpec::Named("MAP01".into())));
         assert_eq!(cli.wad, Some(PathBuf::from("doom.wad")));
         assert_eq!(cli.config, Some(PathBuf::from("custom.cfg")));
+    }
+
+    #[test]
+    fn m8_renderer_filter_and_mouselook_flags_parse_and_resolve() {
+        let defaults = resolve_settings(
+            &parse_args(&args(&[])).unwrap(),
+            &Config::default(),
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!(defaults.renderer, RendererBackend::Software);
+        assert_eq!(defaults.filter, FilterMode::Nearest);
+        assert!(!defaults.mouselook);
+        assert!(!defaults.mouselook_invert);
+        assert_eq!(defaults.mouselook_sensitivity, 5);
+
+        let cli = parse_args(&args(&[
+            "-renderer",
+            "gpu",
+            "-filter=sharp-bilinear",
+            "-mouselook",
+            "-mouselook_invert",
+            "-mouselook_sensitivity",
+            "8",
+        ]))
+        .unwrap();
+        let settings = resolve_settings(&cli, &Config::default(), GameMode::Registered).unwrap();
+        assert_eq!(settings.renderer, RendererBackend::Gpu);
+        assert_eq!(settings.filter, FilterMode::Sharp);
+        assert!(settings.mouselook);
+        assert!(settings.mouselook_invert);
+        assert_eq!(settings.mouselook_sensitivity, 8);
+
+        // Config GPU/Amber defaults can be switched back to software/CRT
+        // (and every filter alias parses) through CLI overrides.
+        for (name, expected) in [
+            ("nearest", FilterMode::Nearest),
+            ("sharp", FilterMode::Sharp),
+            ("crt", FilterMode::Crt),
+            ("scanlines", FilterMode::Scanlines),
+            ("green", FilterMode::Green),
+            ("amber", FilterMode::Amber),
+        ] {
+            let cli = parse_args(&args(&["-filter", name])).unwrap();
+            let settings =
+                resolve_settings(&cli, &Config::default(), GameMode::Registered).unwrap();
+            assert_eq!(settings.filter, expected);
+        }
+        let cli = parse_args(&args(&[
+            "-renderer",
+            "software",
+            "-filter",
+            "crt",
+            "-nomouselook",
+            "-mouselook_invert=0",
+        ]))
+        .unwrap();
+        let settings = resolve_settings(&cli, &Config::default(), GameMode::Registered).unwrap();
+        assert_eq!(settings.renderer, RendererBackend::Software);
+        assert_eq!(settings.filter, FilterMode::Crt);
+        assert!(!settings.mouselook);
+        assert!(!settings.mouselook_invert);
+
+        // Config provides defaults and CLI overrides them; apply round-trips.
+        let config = Config {
+            renderer: RendererBackend::Gpu,
+            filter: FilterMode::Amber,
+            mouselook: true,
+            mouselook_invert: true,
+            mouselook_sensitivity: 3,
+            ..Config::default()
+        };
+        let settings = resolve_settings(
+            &parse_args(&args(&["-filter", "scanlines", "-mouselook=0"])).unwrap(),
+            &config,
+            GameMode::Registered,
+        )
+        .unwrap();
+        assert_eq!(settings.renderer, RendererBackend::Gpu);
+        assert_eq!(settings.filter, FilterMode::Scanlines);
+        assert!(!settings.mouselook);
+        assert!(settings.mouselook_invert);
+        assert_eq!(settings.mouselook_sensitivity, 3);
+        let mut out = Config::default();
+        apply_settings_to_config(&settings, &mut out);
+        assert_eq!(out.renderer, RendererBackend::Gpu);
+        assert_eq!(out.filter, FilterMode::Scanlines);
+        assert!(!out.mouselook);
+        assert!(out.mouselook_invert);
+        assert_eq!(out.mouselook_sensitivity, 3);
+
+        for bad in ["-renderer vulkan", "-filter bogus", "-mouselook=maybe"] {
+            assert!(parse_args(&args(&[bad])).is_err(), "flag {bad}");
+        }
     }
 
     #[test]

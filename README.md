@@ -10,6 +10,9 @@ the reference oracle; `README.TXT` is the original 1997 release note.
 The port adds a cross-platform window/audio/network layer (winit, softbuffer,
 cpal, UDP), true high-resolution and widescreen software rendering, 35 Hz
 simulation with presentation up to 120 Hz, and Rust-Rust UDP multiplayer.
+Optional M8 opt-in features add a wgpu presentation backend, presentation
+filters, and mouselook; the default release path remains the software
+renderer with nearest-neighbor presentation and vanilla input.
 The code is licensed under GPL-2.0-only; see [`LICENSE.TXT`](LICENSE.TXT).
 
 Further reading:
@@ -162,12 +165,15 @@ Volumes) remain in place, and the port adds:
   `3024x1964`, `3456x2234`, 5K/6K/8K, plus the current monitor's exact
   physical resolution inserted automatically for HiDPI/Retina displays),
   Aspect (Widescreen / Classic 4:3 pillarbox), Fit (Fit / Integer / Stretch),
-  Fullscreen, Max FPS (30–240 or Uncapped), Interpolation, and Gamma. Change
-  values with `Left`/`Right` (or `Enter`). The added Options/Video/Controls
-  pages reuse the original Doom `M_*` menu lettering (13 px capitals + 10 px
-  small capitals with STTNUM digits) and hide the status bar behind their
-  extended rows so the text stays readable on all displays.
-- **CONTROLS** — Mouse Sensitivity and Mouse Capture (same toggle as `Alt+M`).
+  Fullscreen, Max FPS (30–240 or Uncapped), Interpolation, Gamma, Renderer
+  (Software / GPU), and Filter (Nearest / Sharp / CRT / Scanlines / Green /
+  Amber). Change values with `Left`/`Right` (or `Enter`). The added
+  Options/Video/Controls pages reuse the original Doom `M_*` menu lettering
+  (13 px capitals + 10 px small capitals with STTNUM digits) and hide the
+  status bar behind their extended rows so the text stays readable on all
+  displays.
+- **CONTROLS** — Mouse Sensitivity, Mouse Capture (same toggle as `Alt+M`),
+  Mouselook (off by default), Invert Y, and Look Sensitivity.
 - **SOUND** (`F4` or Options → Sound) — SFX Volume, Music Volume, and Sound
   Channels (1–8 logical channels).
 
@@ -177,6 +183,37 @@ monitor's logical bounds and the render target can match the panel's physical
 pixels in fullscreen for crisp 1:1 output. Network-specific settings will live
 in a separate menu later; chat macros remain configurable via
 `chatmacro0`–`chatmacro9` in `.doomrc`.
+
+### Optional M8 features (GPU presentation, filters, mouselook)
+
+Everything in M8 is **opt-in and off by default**; the software renderer,
+nearest-neighbor softbuffer presentation, and vanilla controls remain the
+canonical parity path. Default demo traces and 320x200 frame hashes are
+unchanged.
+
+- **GPU presentation backend** — `-renderer gpu` (or Video → Renderer, config
+  `renderer gpu`). The software renderer still produces the palette-indexed
+  frame; wgpu uploads that indexed texture and a 256-entry palette texture and
+  performs palette lookup, fit/aspect scaling, and optional filters in a WGSL
+  shader. It supports every internal resolution/aspect/fit mode and
+  resize/fullscreen/HiDPI. If no usable GPU adapter/surface is available it
+  logs a warning and falls back to software; switch back with `-renderer
+  software` or the in-game Video toggle.
+- **Presentation filters** — `-filter nearest|sharp|crt|scanlines|green|amber`
+  (or Video → Filter, config `filter ...`). Filters run only after the
+  indexed frame is complete (CPU path for the software backend, WGSL shader
+  for GPU): `sharp` is sharp-bilinear, `crt` adds scanlines + an RGB aperture
+  mask, `scanlines` darkens odd rows, and `green`/`amber` are monochrome
+  palette effects. They never change game/UI frames, golden hashes, headless
+  renders, or `-timedemo`.
+- **Mouselook** — `-mouselook` (config `mouselook 1`), `-mouselook_invert`
+  (`mouselook_invert`), and `-mouselook_sensitivity 0-9`
+  (`mouselook_sensitivity`), also in Options → Controls. Mouse Y controls
+  camera pitch (+/-22.5°, rendered with y-shear) and direct vertical aim slope
+  instead of vanilla autoaim; **this changes gameplay and is not a
+  vanilla-parity mode**. Autoaim is untouched when off. Mouselook is
+  automatically disabled for demo playback/recording, `-timedemo`, and
+  network games, and pitch resets on toggle-off/new game/load.
 
 ### Release package (build + archive)
 
@@ -364,6 +401,11 @@ depth limit 8).
 | `-detail <0-2>` | Detail level (0 normal, 1/2 low-detail; F5 toggles) |
 | `-maxfps <0-1000>` | Presentation rate cap (default 120, capped by monitor refresh; 0 = uncapped) |
 | `-interpolate[=bool]` / `-nointerpolate` | Enable/disable presentation-only camera and sector-height interpolation (enabled by default) |
+| `-renderer <software\|gpu>` | M8 presentation backend (default `software`; `gpu` uses wgpu palette/filter shader presentation, falls back to software if unavailable) |
+| `-filter <nearest\|sharp\|crt\|scanlines\|green\|amber>` | M8 presentation-only post-process filter (default `nearest`; aliases: `sharp-bilinear`, `gameboy`, `palette-green`, `palette-amber`) |
+| `-mouselook[=bool]` / `-nomouselook` | M8 opt-in free-look/pitch mouse control (default off; auto-disabled for demos/recording/netplay and `-timedemo`) |
+| `-mouselook_invert[=bool]` / `-nomouselook_invert` | Invert mouselook Y (alias `-invert_y`; default off) |
+| `-mouselook_sensitivity <0-9>` | Mouselook vertical sensitivity (default 5, clamped; alias `-look_sensitivity`) |
 | `-show_messages <bool>` | Show pickup/status messages |
 | `-mouse_sensitivity <0-9>` | Mouse sensitivity (clamped) |
 | `-sfx_volume <0-15>` / `-music_volume <0-15>` | Sound/music volume (clamped; music is a dummy backend as in C) |
@@ -474,12 +516,14 @@ Recognized keys: `mouse_sensitivity`, `sfx_volume`, `music_volume`,
 `key_speed`, `use_mouse`, `mouseb_fire`, `mouseb_strafe`, `mouseb_forward`,
 `screenblocks`, `detaillevel`, `snd_channels`, `usegamma` (0–4), and the
 port's `screen_width`, `screen_height`, `fullscreen`, `fit`, `aspect`,
-`widen`, `max_fps`, `interpolate`, `capture_mouse`.
+`widen`, `max_fps`, `interpolate`, `capture_mouse`, `renderer` (default
+`software`), `filter` (default `nearest`), `mouselook` (default off),
+`mouselook_invert` (default off), and `mouselook_sensitivity` (default 5).
 
 Defaults: 320×200, `fit`, `widescreen`, windowed, `max_fps` 120,
-`interpolate` on, `capture_mouse` on, `screenblocks` 9, `detaillevel` 0,
-mouse sensitivity 5, SFX/music volume 8, `snd_channels` 3, gamma 0, arrows +
-C key/mouse bindings.
+`interpolate` on, `capture_mouse` on, `renderer` software, `filter` nearest,
+mouselook off, `screenblocks` 9, `detaillevel` 0, mouse sensitivity 5,
+SFX/music volume 8, `snd_channels` 3, gamma 0, arrows + C key/mouse bindings.
 
 ### Saves
 

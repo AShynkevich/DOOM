@@ -490,6 +490,117 @@ impl fmt::Display for AspectMode {
     }
 }
 
+/// Presentation backend selected by `-renderer` / `renderer` config.
+/// `Software` (softbuffer + CPU palette/upscale) is the faithful default;
+/// `Gpu` uploads the palette-indexed frame and performs palette lookup/upscale
+/// and presentation filters in a wgpu shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RendererBackend {
+    #[default]
+    Software,
+    Gpu,
+}
+
+impl RendererBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "software" | "sw" | "softbuffer" | "cpu" | "0" => Some(Self::Software),
+            "gpu" | "wgpu" | "hardware" | "accelerated" | "1" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RendererBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Presentation-only post-process filter (`-filter` / `filter` config).
+/// Filters never touch the indexed render buffer or simulation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    /// Exact nearest-neighbor sampling (default; matches M7 presentation).
+    #[default]
+    Nearest,
+    /// Sharp-bilinear upscale: crisp source pixels with antialiased edges.
+    Sharp,
+    /// Sharp-bilinear plus CRT scanlines and subtle aperture mask.
+    Crt,
+    /// Nearest-neighbor plus scanline darkening.
+    Scanlines,
+    /// Nearest-neighbor with green monochrome palette effect.
+    Green,
+    /// Nearest-neighbor with amber monochrome palette effect.
+    Amber,
+}
+
+impl FilterMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearest => "nearest",
+            Self::Sharp => "sharp",
+            Self::Crt => "crt",
+            Self::Scanlines => "scanlines",
+            Self::Green => "green",
+            Self::Amber => "amber",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', ' '], "-")
+            .as_str()
+        {
+            "nearest" | "none" | "off" | "point" | "pixel" | "0" => Some(Self::Nearest),
+            "sharp" | "sharp-bilinear" | "bilinear" | "upscale" | "1" => Some(Self::Sharp),
+            "crt" | "crt-scanlines" | "2" => Some(Self::Crt),
+            "scanlines" | "scanline" | "3" => Some(Self::Scanlines),
+            "green" | "gameboy" | "gb" | "palette-green" | "4" => Some(Self::Green),
+            "amber" | "palette-amber" | "5" => Some(Self::Amber),
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Nearest => 0,
+            Self::Sharp => 1,
+            Self::Crt => 2,
+            Self::Scanlines => 3,
+            Self::Green => 4,
+            Self::Amber => 5,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Sharp,
+            2 => Self::Crt,
+            3 => Self::Scanlines,
+            4 => Self::Green,
+            5 => Self::Amber,
+            _ => Self::Nearest,
+        }
+    }
+}
+
+impl fmt::Display for FilterMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Keyboard/mouse bindings with the original Linux Doom `.doomrc` defaults
 /// (`m_misc.c` `defaults[]`, `NORMALUNIX` section).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,6 +673,13 @@ pub struct Config {
     pub max_fps: u32,
     pub interpolate: bool,
     pub capture_mouse: bool,
+    /// Opt-in M8 presentation/controls settings (off/software/nearest by
+    /// default so the M7 parity path is unchanged).
+    pub renderer: RendererBackend,
+    pub filter: FilterMode,
+    pub mouselook: bool,
+    pub mouselook_invert: bool,
+    pub mouselook_sensitivity: i32,
     // Original C default key bindings (Doom key codes, `u8`).
     pub key_right: u8,
     pub key_left: u8,
@@ -607,6 +725,11 @@ impl Default for Config {
             // `-nointerpolate` / `interpolate 0`.
             interpolate: true,
             capture_mouse: true,
+            renderer: RendererBackend::Software,
+            filter: FilterMode::Nearest,
+            mouselook: false,
+            mouselook_invert: false,
+            mouselook_sensitivity: 5,
             key_right: bindings.key_right,
             key_left: bindings.key_left,
             key_up: bindings.key_up,
@@ -792,6 +915,17 @@ impl Config {
             "max_fps" | "maxfps" => parse_u32(value).map(|v| self.max_fps = v).is_some(),
             "interpolate" => parse_bool(value).map(|v| self.interpolate = v).is_some(),
             "capture_mouse" => parse_bool(value).map(|v| self.capture_mouse = v).is_some(),
+            "renderer" => RendererBackend::parse(value)
+                .map(|v| self.renderer = v)
+                .is_some(),
+            "filter" => FilterMode::parse(value).map(|v| self.filter = v).is_some(),
+            "mouselook" => parse_bool(value).map(|v| self.mouselook = v).is_some(),
+            "mouselook_invert" | "invert_y" => parse_bool(value)
+                .map(|v| self.mouselook_invert = v)
+                .is_some(),
+            "mouselook_sensitivity" => parse_int(value)
+                .map(|v| self.mouselook_sensitivity = v.clamp(0, 9))
+                .is_some(),
             "key_right" => parse_key_code(value).map(|v| self.key_right = v).is_some(),
             "key_left" => parse_key_code(value).map(|v| self.key_left = v).is_some(),
             "key_up" => parse_key_code(value).map(|v| self.key_up = v).is_some(),
@@ -896,6 +1030,14 @@ impl Config {
         push("max_fps", &self.max_fps.to_string());
         push("interpolate", format_bool(self.interpolate));
         push("capture_mouse", format_bool(self.capture_mouse));
+        push("renderer", self.renderer.as_str());
+        push("filter", self.filter.as_str());
+        push("mouselook", format_bool(self.mouselook));
+        push("mouselook_invert", format_bool(self.mouselook_invert));
+        push(
+            "mouselook_sensitivity",
+            &self.mouselook_sensitivity.to_string(),
+        );
         for (key, value) in &self.extras {
             push(key, value);
         }
@@ -1890,6 +2032,77 @@ chatmacro2\t\t\"I need health!\"
         assert_eq!(AspectMode::parse("classic"), Some(AspectMode::Pillarbox43));
         for invalid in ["", "widescreenish", "4:4", "2", "letterbox", "pillar"] {
             assert_eq!(AspectMode::parse(invalid), None, "aspect={invalid:?}");
+        }
+
+        assert_eq!(RendererBackend::parse(" GPU "), Some(RendererBackend::Gpu));
+        assert_eq!(
+            RendererBackend::parse("software"),
+            Some(RendererBackend::Software)
+        );
+        assert_eq!(RendererBackend::parse("metal"), None);
+        assert_eq!(FilterMode::parse("sharp-bilinear"), Some(FilterMode::Sharp));
+        assert_eq!(FilterMode::parse("CRT"), Some(FilterMode::Crt));
+        assert_eq!(FilterMode::parse("scanlines"), Some(FilterMode::Scanlines));
+        assert_eq!(FilterMode::parse("gameboy"), Some(FilterMode::Green));
+        assert_eq!(FilterMode::parse("amber"), Some(FilterMode::Amber));
+        assert_eq!(FilterMode::parse("bogus"), None);
+        for (i, mode) in [
+            FilterMode::Nearest,
+            FilterMode::Sharp,
+            FilterMode::Crt,
+            FilterMode::Scanlines,
+            FilterMode::Green,
+            FilterMode::Amber,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(mode.index(), i as i32);
+            assert_eq!(FilterMode::from_index(i as i32), mode);
+        }
+        let defaults = Config::default();
+        assert_eq!(defaults.renderer, RendererBackend::Software);
+        assert_eq!(defaults.filter, FilterMode::Nearest);
+        assert!(!defaults.mouselook);
+        assert!(!defaults.mouselook_invert);
+        assert_eq!(defaults.mouselook_sensitivity, 5);
+        let parsed = Config::parse(
+            "renderer gpu\nfilter crt\nmouselook on\nmouselook_invert 1\nmouselook_sensitivity 9\n",
+        );
+        assert_eq!(parsed.renderer, RendererBackend::Gpu);
+        assert_eq!(parsed.filter, FilterMode::Crt);
+        assert!(parsed.mouselook);
+        assert!(parsed.mouselook_invert);
+        assert_eq!(parsed.mouselook_sensitivity, 9);
+        let reparsed = Config::parse(&parsed.to_text());
+        assert_eq!(reparsed, parsed);
+        let clamped = Config::parse("mouselook_sensitivity 99\n");
+        assert_eq!(clamped.mouselook_sensitivity, 9);
+        // Every M8 backend/filter and mouselook toggle round-trips through
+        // config text and parses back to the same typed value.
+        for renderer in [RendererBackend::Software, RendererBackend::Gpu] {
+            for filter in [
+                FilterMode::Nearest,
+                FilterMode::Sharp,
+                FilterMode::Crt,
+                FilterMode::Scanlines,
+                FilterMode::Green,
+                FilterMode::Amber,
+            ] {
+                for (mouselook, invert) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let cfg = Config {
+                        renderer,
+                        filter,
+                        mouselook,
+                        mouselook_invert: invert,
+                        mouselook_sensitivity: 7,
+                        ..Config::default()
+                    };
+                    assert_eq!(Config::parse(&cfg.to_text()), cfg);
+                }
+            }
         }
 
         // Invalid known keys are preserved as unknown extras without changing

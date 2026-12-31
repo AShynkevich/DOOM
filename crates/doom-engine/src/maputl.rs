@@ -5,7 +5,7 @@
 use doom_core::angle::{ANG90, ANG180, ANG270, Angle, fine_cosine, fine_sine, slope_div};
 use doom_core::bbox::{BBox, BOXBOTTOM, BOXLEFT, BOXRIGHT, BOXTOP};
 use doom_core::fixed::{FRACBITS, FRACUNIT, Fixed, fixed_div, fixed_mul};
-use doom_core::tables::{ANGLETOFINESHIFT, TANTOANGLE};
+use doom_core::tables::{ANGLETOFINESHIFT, FINETANGENT, TANTOANGLE};
 
 use crate::ids::{LineId, MobjId};
 use crate::level::{Level, SlopeType, point_on_line_side};
@@ -224,6 +224,24 @@ pub const ANGLE_TO_FINE_SHIFT: u32 = ANGLETOFINESHIFT;
 /// 45 degrees in BAM units, handy for tests/callers.
 pub const ANG45: Angle = 0x2000_0000;
 
+/// Clamp for optional M8 mouselook pitch (+/- 22.5 degrees) so the y-shear
+/// keeps the horizon on-screen and aiming stays playable.
+pub const MAX_LOOK_PITCH: i32 = 0x1000_0000;
+
+/// Convert a signed BAM camera pitch (positive = look up) to a fixed-point
+/// vertical aim slope using Doom's original `finetangent` table. Pitch 0 maps
+/// to exactly 0 (the vanilla autoaim path is used when mouselook is off).
+pub fn pitch_to_slope(pitch_angle: i32) -> Fixed {
+    let clamped = pitch_angle.clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
+    let fine = clamped >> ANGLETOFINESHIFT;
+    if fine == 0 {
+        return 0;
+    }
+    let index = (doom_core::tables::FINEANGLES / 4) as i32 + fine;
+    let index = index.clamp(0, FINETANGENT.len() as i32 - 1) as usize;
+    FINETANGENT[index]
+}
+
 /// 24 map units in fixed point (step-up limit in `P_TryMove`).
 pub const MAX_STEP_UP: Fixed = 24 * FRACUNIT;
 
@@ -233,6 +251,21 @@ pub const FRAC_SHIFT: u32 = FRACBITS;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_to_slope_is_signed_and_clamped() {
+        assert_eq!(pitch_to_slope(0), 0);
+        assert!(pitch_to_slope(MAX_LOOK_PITCH / 2) > 0);
+        assert!(pitch_to_slope(-MAX_LOOK_PITCH / 2) < 0);
+        let up = pitch_to_slope(MAX_LOOK_PITCH);
+        let down = pitch_to_slope(-MAX_LOOK_PITCH);
+        assert!(up > FRACUNIT / 3 && up < FRACUNIT / 2);
+        assert!(down < -FRACUNIT / 3 && down > -FRACUNIT / 2);
+        assert!((up.wrapping_add(down)).abs() < FRACUNIT / 50);
+        assert_eq!(pitch_to_slope(MAX_LOOK_PITCH * 4), up);
+        assert_eq!(pitch_to_slope(-MAX_LOOK_PITCH * 4), down);
+        assert_eq!(pitch_to_slope(1), 0); // sub-fine quantized to level
+    }
 
     #[test]
     fn aprox_distance_matches_reference() {

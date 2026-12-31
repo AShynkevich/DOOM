@@ -315,6 +315,11 @@ impl GameState {
     }
 
     fn player_bullet_slope(&mut self, mo: MobjId) {
+        if self.mouselook_active {
+            self.bullet_slope = self.mouselook_slope;
+            self.line_target = None;
+            return;
+        }
         let mut an = self.mobjs[mo.index()].angle;
         self.bullet_slope = self.aim_line_attack(mo, an, 16 * 64 * FRACUNIT);
         if self.line_target.is_none() {
@@ -350,7 +355,12 @@ impl GameState {
         let mut angle = self.mobjs[mo.index()].angle;
         angle = angle
             .wrapping_add(((self.rng.p_random() - self.rng.p_random()).wrapping_shl(18)) as u32);
-        let slope = self.aim_line_attack(mo, angle, MELEERANGE);
+        let slope = if self.mouselook_active {
+            self.line_target = None;
+            self.mouselook_slope
+        } else {
+            self.aim_line_attack(mo, angle, MELEERANGE)
+        };
         self.line_attack(mo, angle, MELEERANGE, slope, damage);
         if let Some(target_id) = self.line_target {
             self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_PUNCH);
@@ -370,7 +380,12 @@ impl GameState {
         let mut angle = self.mobjs[mo.index()].angle;
         angle = angle
             .wrapping_add(((self.rng.p_random() - self.rng.p_random()).wrapping_shl(18)) as u32);
-        let slope = self.aim_line_attack(mo, angle, MELEERANGE + 1);
+        let slope = if self.mouselook_active {
+            self.line_target = None;
+            self.mouselook_slope
+        } else {
+            self.aim_line_attack(mo, angle, MELEERANGE + 1)
+        };
         self.line_attack(mo, angle, MELEERANGE + 1, slope, damage);
         let Some(target_id) = self.line_target else {
             self.start_sound(Some(SoundOrigin::Mobj(mo)), SFX_SAWFUL);

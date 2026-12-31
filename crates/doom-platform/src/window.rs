@@ -77,6 +77,8 @@ pub struct WindowOptions {
     pub title: String,
     pub fullscreen: bool,
     pub max_fps: u32,
+    /// M8 presentation backend; software (default) or opt-in GPU.
+    pub renderer: crate::paths::RendererBackend,
 }
 
 impl Default for WindowOptions {
@@ -87,6 +89,7 @@ impl Default for WindowOptions {
             title: "DOOM".to_string(),
             fullscreen: false,
             max_fps: MAX_RENDER_FPS,
+            renderer: crate::paths::RendererBackend::Software,
         }
     }
 }
@@ -320,6 +323,7 @@ struct WindowApp<'a, H: AppHandler> {
     title: String,
     fullscreen: bool,
     max_fps: u32,
+    renderer: crate::paths::RendererBackend,
     active: Option<Active>,
     next_frame: Option<Instant>,
     error: Option<PlatformError>,
@@ -404,7 +408,13 @@ impl<H: AppHandler> WindowApp<'_, H> {
                 .create_window(attributes)
                 .map_err(|err| PlatformError::Window(err.to_string()))?,
         );
-        let presenter = Presenter::new(window.clone())?;
+        let presenter = match Presenter::new_with_backend(window.clone(), self.renderer) {
+            Ok(presenter) => presenter,
+            Err(err) => {
+                eprintln!("DOOM: GPU renderer unavailable ({err}); falling back to software");
+                Presenter::new(window.clone())?
+            }
+        };
         let monitor_mhz = window
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz());
@@ -776,6 +786,7 @@ pub fn run_window_with_options<H: AppHandler>(
         title: options.title,
         fullscreen: options.fullscreen,
         max_fps: options.max_fps,
+        renderer: options.renderer,
         active: None,
         next_frame: None,
         error: None,

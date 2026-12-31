@@ -227,6 +227,11 @@ impl GameState {
                 if thing_bottom > self.aim_slope {
                     return true;
                 }
+                if self.mouselook_active {
+                    // Track the actually-hit target for melee sounds/aiming
+                    // without altering the vanilla autoaim path.
+                    self.line_target = Some(thing_id);
+                }
                 let frac = intercept
                     .frac
                     .wrapping_sub(fixed_div(10 * FRACUNIT, self.attack_range));
@@ -365,20 +370,26 @@ impl GameState {
             let s = &self.mobjs[source.index()];
             (s.x, s.y, s.z, s.angle)
         };
-        let mut an = base_angle;
-        let mut slope = self.aim_line_attack(source, an, 16 * 64 * FRACUNIT);
-        if self.line_target.is_none() {
-            an = an.wrapping_add(1 << 26);
-            slope = self.aim_line_attack(source, an, 16 * 64 * FRACUNIT);
+        let (an, slope) = if self.mouselook_active {
+            self.line_target = None;
+            (base_angle, self.mouselook_slope)
+        } else {
+            let mut an = base_angle;
+            let mut slope = self.aim_line_attack(source, an, 16 * 64 * FRACUNIT);
             if self.line_target.is_none() {
-                an = an.wrapping_sub(2 << 26);
+                an = an.wrapping_add(1 << 26);
                 slope = self.aim_line_attack(source, an, 16 * 64 * FRACUNIT);
+                if self.line_target.is_none() {
+                    an = an.wrapping_sub(2 << 26);
+                    slope = self.aim_line_attack(source, an, 16 * 64 * FRACUNIT);
+                }
+                if self.line_target.is_none() {
+                    an = base_angle;
+                    slope = 0;
+                }
             }
-            if self.line_target.is_none() {
-                an = base_angle;
-                slope = 0;
-            }
-        }
+            (an, slope)
+        };
         let z = sz.wrapping_add(4 * 8 * FRACUNIT);
         let th = self.spawn_mobj(sx, sy, z, mobj_type).ok()?;
         let see_sound = self.mobjs[th.index()].info().see_sound;

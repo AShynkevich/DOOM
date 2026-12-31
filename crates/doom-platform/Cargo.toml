@@ -12,3 +12,8 @@ workspace = true
 winit = "0.30"
 softbuffer = "0.4"
 cpal = "0.18.2"
+wgpu = "27.0.1"
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "27.0.3", features = ["wgsl-in"] }

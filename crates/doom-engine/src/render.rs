@@ -22,7 +22,7 @@ use crate::game::{GameMode, GameState, Mobj};
 use crate::gfx::{Framebuffer, Patch, Post, SBARHEIGHT, SCREENHEIGHT, SCREENWIDTH};
 use crate::ids::{SectorId, SegId};
 use crate::level::{Level, point_on_side};
-use crate::maputl::point_to_angle2;
+use crate::maputl::{MAX_LOOK_PITCH, pitch_to_slope, point_to_angle2};
 use crate::resources::{
     MAX_TEXTURE_HEIGHT, MAX_TEXTURE_PATCHES, MAX_TEXTURE_PIXELS, MAX_TEXTURE_WIDTH, Resources,
 };
@@ -334,6 +334,15 @@ pub struct Renderer {
     pub centery: i32,
     pub centerxfrac: Fixed,
     pub centeryfrac: Fixed,
+    /// Unpitched view centre (base value before optional M8 mouselook shear).
+    base_centery: i32,
+    base_centeryfrac: Fixed,
+    /// Vertical focal length in pixels (fixed point), used by pitch y-shear.
+    vertical_focal: Fixed,
+    /// Optional M8 mouselook camera pitch (signed BAM, positive = up).
+    view_pitch: i32,
+    /// Screen-space vertical shear in pixels applied for `view_pitch`.
+    pitch_shift: i32,
     pub projection: Fixed,
     pub pspritescale: Fixed,
     pub pspritescale_v: Fixed,
@@ -442,6 +451,7 @@ fn abs_i32(v: i32) -> i32 {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn fixed_scale_from_angle(
     visangle: u32,
     viewangle: u32,
@@ -449,6 +459,7 @@ fn fixed_scale_from_angle(
     rw_distance: Fixed,
     projection: Fixed,
     detailshift: i32,
+    render_scale: Fixed,
 ) -> Fixed {
     let anglea = ANG90.wrapping_add(visangle.wrapping_sub(viewangle));
     let angleb = ANG90.wrapping_add(visangle.wrapping_sub(normalangle));
@@ -456,11 +467,18 @@ fn fixed_scale_from_angle(
     let sineb = FINESINE[(angleb >> ANGLETOFINESHIFT) as usize];
     let num = fixed_mul(projection, sineb).wrapping_shl(detailshift as u32);
     let den = fixed_mul(rw_distance, sinea);
+    // C clamps wall scale to 256..64*FRACUNIT at the 320-wide reference
+    // projection. High-res targets scale projection by `render_scale`, so the
+    // bounds must scale too; otherwise close walls hit the 64x cap while the
+    // player is still far away and their texture/top/bottom mapping visibly
+    // recedes or tears.
+    let max_scale = (64i64 * i64::from(render_scale)).min(i64::from(i32::MAX)) as Fixed;
+    let min_scale = ((i64::from(render_scale) * 256) >> FRACBITS).max(1) as Fixed;
     if den > (num >> 16) {
         let scale = fixed_div(num, den);
-        scale.clamp(256, 64 * FRACUNIT)
+        scale.clamp(min_scale, max_scale)
     } else {
-        64 * FRACUNIT
+        max_scale
     }
 }
 
@@ -898,6 +916,11 @@ impl Renderer {
             centery: 0,
             centerxfrac: 0,
             centeryfrac: 0,
+            base_centery: 0,
+            base_centeryfrac: 0,
+            vertical_focal: 0,
+            view_pitch: 0,
+            pitch_shift: 0,
             projection: 0,
             pspritescale: 0,
             pspritescale_v: 0,
@@ -1107,10 +1130,12 @@ impl Renderer {
         self.scaledviewwidth = base_view_target + extra_view;
         self.viewheight = Self::scale_dim(base_height, scale_y);
         self.viewwidth = self.scaledviewwidth >> self.detailshift.max(0);
-        self.centery = self.viewheight / 2;
+        self.base_centery = self.viewheight / 2;
+        self.base_centeryfrac = self.base_centery << FRACBITS;
+        self.centery = self.base_centery;
         self.centerx = self.viewwidth / 2;
         self.centerxfrac = self.centerx << FRACBITS;
-        self.centeryfrac = self.centery << FRACBITS;
+        self.centeryfrac = self.base_centeryfrac;
 
         let base_vw = base_scaled >> self.detailshift.max(0);
         let base_projection = (base_vw.max(1) << FRACBITS) / 2;
@@ -1144,16 +1169,18 @@ impl Renderer {
         }
 
         self.yslope = vec![0; self.viewheight.max(0) as usize];
-        let vertical_focal = fixed_mul(
+        self.vertical_focal = fixed_mul(
             self.projection
                 .wrapping_shl(self.detailshift.clamp(0, 2) as u32),
             vertical_ratio,
         );
+        let vertical_focal = self.vertical_focal;
         for i in 0..self.viewheight as usize {
             let dy = ((i as i32 - self.viewheight / 2) << FRACBITS).wrapping_add(FRACUNIT / 2);
             let dy = abs_i32(dy);
             self.yslope[i] = fixed_div(vertical_focal, dy);
         }
+        self.recompute_pitch_shift();
         self.distscale = vec![0; self.viewwidth.max(0) as usize];
         for i in 0..self.viewwidth as usize {
             let angle = (self.xtoviewangle[i] >> ANGLETOFINESHIFT) as usize;
@@ -1710,12 +1737,39 @@ impl Renderer {
             .map_or(level.sectors[sector.index()].ceiling_height, |h| h.ceiling)
     }
 
+    /// Set optional M8 mouselook camera pitch (signed BAM, positive = up).
+    /// Pitch 0 reproduces the exact vanilla view centre.
+    pub fn set_view_pitch(&mut self, pitch_angle: i32) {
+        let clamped = pitch_angle.clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
+        if clamped != self.view_pitch {
+            self.view_pitch = clamped;
+            self.recompute_pitch_shift();
+        }
+    }
+
+    pub fn view_pitch(&self) -> i32 {
+        self.view_pitch
+    }
+
+    fn recompute_pitch_shift(&mut self) {
+        let slope = pitch_to_slope(self.view_pitch);
+        let shift = if slope == 0 {
+            0
+        } else {
+            fixed_mul(self.vertical_focal, slope) >> FRACBITS
+        };
+        self.pitch_shift = shift;
+        self.centery = self.base_centery.wrapping_add(shift);
+        self.centeryfrac = self.base_centeryfrac.wrapping_add(shift << FRACBITS);
+    }
+
     fn setup_frame(
         &mut self,
         state: &GameState,
         player_index: usize,
         override_pose: Option<ViewPose>,
     ) {
+        self.recompute_pitch_shift();
         let player = &state.players[player_index];
         self.viewplayer = player_index;
         if let Some(pose) = override_pose {
@@ -2298,6 +2352,7 @@ impl Renderer {
             self.rw_distance,
             self.projection,
             self.detailshift,
+            self.scale_x,
         );
         self.rw_scale = rw_scale;
         let mut ds = DrawSeg {
@@ -2323,6 +2378,7 @@ impl Renderer {
                 self.rw_distance,
                 self.projection,
                 self.detailshift,
+                self.scale_x,
             );
             ds.scalestep = (ds.scale2 - rw_scale) / (stop - start);
             self.rw_scalestep = ds.scalestep;
@@ -2914,8 +2970,18 @@ impl Renderer {
             return;
         }
         let yu = y as usize;
+        let yslope = if self.pitch_shift == 0 {
+            self.yslope[yu]
+        } else {
+            // Vertical mouselook shear: the horizon moved by pitch_shift, so
+            // each screen row's distance is based on its offset from the
+            // shifted view centre.
+            let dy = ((y - self.centery) << FRACBITS).wrapping_add(FRACUNIT / 2);
+            let dy = abs_i32(dy);
+            fixed_div(self.vertical_focal, dy)
+        };
         let (distance, xstep, ystep) = if self.planeheight != self.cachedheight[yu] {
-            let distance = fixed_mul(self.planeheight, self.yslope[yu]);
+            let distance = fixed_mul(self.planeheight, yslope);
             self.cachedheight[yu] = self.planeheight;
             self.cacheddistance[yu] = distance;
             let xs = fixed_mul(distance, self.basexscale);
@@ -3738,5 +3804,80 @@ mod tests {
         assert_eq!(renderer.visplanes.len(), MAXVISPLANES);
         // Clear (non-overlapping) region still reuses the plane when full.
         assert_eq!(renderer.check_plane(0, 200, 210), Some(0));
+    }
+
+    #[test]
+    fn wall_scale_clamps_scale_with_high_resolution_projection() {
+        let angle = 0u32;
+        let classic_projection = 160 * FRACUNIT;
+        let distance = 16 * FRACUNIT; // player radius at wall contact
+        let classic = fixed_scale_from_angle(
+            angle,
+            angle,
+            angle,
+            distance,
+            classic_projection,
+            0,
+            FRACUNIT,
+        );
+        assert_eq!(classic, 10 * FRACUNIT);
+        // At 3840x2400 (scale_x = 10), a wall at contact must still scale up
+        // to 100x instead of being clamped to the 320-wide 64x cap.
+        let high = fixed_scale_from_angle(
+            angle,
+            angle,
+            angle,
+            distance,
+            classic_projection * 10,
+            0,
+            10 * FRACUNIT,
+        );
+        assert_eq!(high, 100 * FRACUNIT);
+        // The safety clamp still applies at the same relative world distance
+        // in classic and high-res modes (tiny 1-unit distance would be 160x
+        // classic, clamped to 64x; 1600x high-res, clamped to 640x).
+        let one_unit = fixed_scale_from_angle(
+            angle,
+            angle,
+            angle,
+            FRACUNIT,
+            classic_projection,
+            0,
+            FRACUNIT,
+        );
+        assert_eq!(one_unit, 64 * FRACUNIT);
+        let one_unit_high = fixed_scale_from_angle(
+            angle,
+            angle,
+            angle,
+            FRACUNIT,
+            classic_projection * 10,
+            0,
+            10 * FRACUNIT,
+        );
+        assert_eq!(one_unit_high, 640 * FRACUNIT);
+        // Lower clamp scales identically for grazing-angle segments:
+        // normalangle = ANG90 gives angleb = 0 and a near-zero sineb.
+        let grazing_normal = doom_core::angle::ANG90;
+        let classic_far = fixed_scale_from_angle(
+            angle,
+            angle,
+            grazing_normal,
+            distance,
+            classic_projection,
+            0,
+            FRACUNIT,
+        );
+        let high_far = fixed_scale_from_angle(
+            angle,
+            angle,
+            grazing_normal,
+            distance,
+            classic_projection * 10,
+            0,
+            10 * FRACUNIT,
+        );
+        assert_eq!(classic_far, 256);
+        assert_eq!(high_far, 2560);
     }
 }
