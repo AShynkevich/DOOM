@@ -41,8 +41,38 @@ fn workspace_version(root: &Path) -> Result<String, String> {
     Err("could not find [workspace.package] version in Cargo.toml".into())
 }
 
-fn platform_tag() -> String {
-    format!("{}-{}", env::consts::OS, env::consts::ARCH)
+/// Normalize a Rust target triple to the archive platform suffix
+/// (`linux-x86_64`, `windows-x86_64`, `macos-aarch64`, ...). Without a target
+/// use the host OS/architecture naming.
+fn platform_tag_for_target(target: Option<&str>) -> String {
+    let Some(target) = target else {
+        return format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    };
+    let os = if target.contains("windows") {
+        "windows"
+    } else if target.contains("apple-darwin") {
+        "macos"
+    } else if target.contains("linux") {
+        "linux"
+    } else if target.contains("freebsd") {
+        "freebsd"
+    } else {
+        env::consts::OS
+    };
+    let arch = target
+        .split('-')
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(env::consts::ARCH);
+    format!("{os}-{arch}")
+}
+
+fn executable_name(target: Option<&str>) -> &'static str {
+    if cfg!(windows) || target.is_some_and(|target| target.contains("windows")) {
+        "doom.exe"
+    } else {
+        "doom"
+    }
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {
@@ -167,15 +197,17 @@ impl ZipWriter {
 
 fn usage() {
     println!(
-        "Usage: cargo package-doom [--no-build] [--output-dir DIR]\n\
+        "Usage: cargo package-doom [--no-build] [--target TRIPLE] [--output-dir DIR]\n\
          Builds the release binary and writes dist/doom-<version>-<platform>.zip\n\
-         with the binary plus empty main_wads/ and custom_wads/ folders and docs."
+         with the binary plus empty main_wads/ and custom_wads/ folders and docs.\n\
+         --target builds/packages a specific Rust target triple (e.g. aarch64-apple-darwin)."
     );
 }
 
 fn run() -> Result<(), String> {
     let root = workspace_root();
     let mut build = true;
+    let mut target: Option<String> = None;
     let mut output_dir = PathBuf::from("dist");
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -187,6 +219,12 @@ fn run() -> Result<(), String> {
                         .ok_or_else(|| "missing value for --output-dir".to_string())?,
                 );
             }
+            "--target" => {
+                target = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --target".to_string())?,
+                );
+            }
             "--help" | "-h" => {
                 usage();
                 return Ok(());
@@ -194,6 +232,8 @@ fn run() -> Result<(), String> {
             other => {
                 if let Some(value) = other.strip_prefix("--output-dir=") {
                     output_dir = PathBuf::from(value);
+                } else if let Some(value) = other.strip_prefix("--target=") {
+                    target = Some(value.to_string());
                 } else {
                     return Err(format!("unknown argument '{other}' (try --help)"));
                 }
@@ -208,8 +248,12 @@ fn run() -> Result<(), String> {
             .or_else(|| find_executable("cargo"))
             .ok_or_else(|| "cargo not found; install Rust or add cargo to PATH".to_string())?;
         println!("Building release binary (cargo build --release -p doom --locked)");
-        let status = Command::new(&cargo)
-            .args(["build", "--release", "-p", "doom", "--locked"])
+        let mut cmd = Command::new(&cargo);
+        cmd.args(["build", "--release", "-p", "doom", "--locked"]);
+        if let Some(target) = &target {
+            cmd.args(["--target", target]);
+        }
+        let status = cmd
             .current_dir(&root)
             .status()
             .map_err(|e| format!("failed to run cargo: {e}"))?;
@@ -218,13 +262,20 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let exe_name = if cfg!(windows) { "doom.exe" } else { "doom" };
-    let binary = root.join("target").join("release").join(exe_name);
+    let exe_name = executable_name(target.as_deref());
+    let binary = match &target {
+        Some(target) => root
+            .join("target")
+            .join(target)
+            .join("release")
+            .join(exe_name),
+        None => root.join("target").join("release").join(exe_name),
+    };
     if !binary.is_file() {
         return Err(format!("release binary not found: {}", binary.display()));
     }
     let version = workspace_version(&root)?;
-    let tag = platform_tag();
+    let tag = platform_tag_for_target(target.as_deref());
     let base_name = format!("doom-{version}-{tag}");
     let out_dir = if output_dir.is_absolute() {
         output_dir
@@ -292,6 +343,28 @@ mod tests {
     fn crc32_matches_reference_vector() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn target_triples_map_to_archive_platform_tags() {
+        assert_eq!(
+            platform_tag_for_target(Some("x86_64-unknown-linux-gnu")),
+            "linux-x86_64"
+        );
+        assert_eq!(
+            platform_tag_for_target(Some("x86_64-pc-windows-msvc")),
+            "windows-x86_64"
+        );
+        assert_eq!(
+            platform_tag_for_target(Some("x86_64-apple-darwin")),
+            "macos-x86_64"
+        );
+        assert_eq!(
+            platform_tag_for_target(Some("aarch64-apple-darwin")),
+            "macos-aarch64"
+        );
+        assert_eq!(executable_name(Some("x86_64-pc-windows-msvc")), "doom.exe");
+        assert_eq!(executable_name(Some("aarch64-apple-darwin")), "doom");
     }
 
     fn read_u16(data: &[u8], pos: usize) -> u16 {

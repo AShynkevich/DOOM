@@ -255,6 +255,32 @@ doom-<version>-<platform>/
 Extract the archive anywhere and place your WADs into `main_wads/` and
 `custom_wads/` beside the executable. The archive never bundles WAD files.
 
+### GitHub Releases (automated)
+
+`.github/workflows/release.yml` builds release archives for every supported
+platform and publishes them as a GitHub Release:
+
+- `doom-<version>-linux-x86_64.zip`
+- `doom-<version>-windows-x86_64.zip`
+- `doom-<version>-macos-x86_64.zip` (Intel)
+- `doom-<version>-macos-aarch64.zip` (Apple Silicon, cross-compiled on the
+  reliable Intel macOS runner)
+- `SHA256SUMS.txt`
+
+Create a release either by pushing a version tag matching `Cargo.toml`
+(`[workspace.package] version`):
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+or manually from GitHub Actions → **Release** → **Run workflow** with
+`tag = v0.1.0`. The workflow builds each archive with
+`cargo package-doom --target <triple>`, verifies the tag matches the workspace
+version, and creates or updates the GitHub Release with all archives and
+checksums. WADs are never uploaded.
+
 ### Verification commands
 
 ```sh
