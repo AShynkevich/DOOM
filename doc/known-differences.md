@@ -169,11 +169,11 @@ These are **not** missing and are covered by tests/parity checks:
   missing `e3m2` typo) or fail with "This is not the registered version.".
   Retail/commercial IWADs have no such check. A missing PWAD prints the C
   warning and continues. As in C, `-file` appends PWADs after the IWAD.
-- **IWAD naming is case-sensitive where the filesystem is.** Interactive
-  probing uses the original lowercase names (`doom.wad`, etc.) in each search
-  directory. On Linux, pass an uppercase `DOOM.WAD` explicitly with
-  `-iwad`/path or use a lowercase name/symlink; macOS/Windows resolve case
-  insensitively. Headless commands and tests scan case-insensitively.
+- **IWAD probing is case-insensitive on all platforms.** Interactive,
+  headless, and test discovery match the original probe names
+  (`doom2f.wad`, `doom2.wad`, `plutonia.wad`, `tnt.wad`, `doomu.wad`,
+  `doom.wad`, `doom1.wad`) in C priority order but ignore filename case, so
+  an uppercase `DOOM.WAD` is found on Linux as well.
 - **Unsupported C runtime files.** `sndserver`, `mousedev`, `mousetype`, and
   other legacy `.doomrc` keys are preserved as unknown entries but unused.
   Config paths use native per-OS directories (with Linux `~/.doomrc` and cwd

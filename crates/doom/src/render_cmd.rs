@@ -119,6 +119,16 @@ fn parse_options(args: &[String]) -> Result<(Vec<String>, FrameOptions), String>
                 "ui" | "hud" => {
                     opts.ui = true;
                 }
+                "mode" => {
+                    let value = take_value()?;
+                    opts.ui = match value.to_ascii_lowercase().as_str() {
+                        "world" => false,
+                        "ui" | "hud" => true,
+                        other => {
+                            return Err(format!("unknown benchmark mode '{other}' (world|ui)"));
+                        }
+                    };
+                }
                 "tic" | "tics" => {
                     opts.tic = take_value()?
                         .parse()

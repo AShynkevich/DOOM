@@ -121,11 +121,9 @@ Asset discovery details:
   `DOOM.WAD` DEMO1–DEMO3 (E1M5 / E2M2 / E3M5). Use registered `DOOM.WAD` for
   the full golden suite; WAD-independent tests still run without it.
 - **Interactive IWAD probing** follows the original C `IdentifyVersion` order
-  using lowercase probe names: `doom2f.wad`, `doom2.wad`, `plutonia.wad`,
-  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad`. macOS and Windows resolve
-  these case-insensitively; on case-sensitive Linux an uppercase `DOOM.WAD`
-  should be passed with `-iwad testdata/wads/DOOM.WAD` (or given a lowercase
-  `doom.wad` name/symlink).
+  using the probe names `doom2f.wad`, `doom2.wad`, `plutonia.wad`, `tnt.wad`,
+  `doomu.wad`, `doom.wad`, `doom1.wad`, matched case-insensitively on all
+  platforms (so `DOOM.WAD` is found on Linux too).
 - **Headless convenience commands** (`--wad-info`, previews, `--render-frame`,
   etc.) with no WAD argument scan `$DOOMWADDIR`, the current directory,
   `testdata/wads/` in the current directory, the executable directory, and the
