@@ -497,9 +497,10 @@ impl DoomSession {
     /// Replace the internal render target (Video settings menu). Keeps the
     /// simulation untouched and updates the framebuffer/renderer/wipe state.
     pub fn set_target(&mut self, target: RenderTarget) {
+        let (width, height) = crate::cli::clamp_dimensions(target.width, target.height);
         let target = RenderTarget {
-            width: target.width.clamp(64, 3840),
-            height: target.height.clamp(48, 2160),
+            width,
+            height,
             aspect: target.aspect,
         };
         self.target = target;
@@ -2500,6 +2501,15 @@ impl DoomApp {
             }
             self.last_fullscreen = control.is_fullscreen();
             self.session.ui.video_fullscreen = self.last_fullscreen;
+            // Feed the current monitor's physical resolution to the Video
+            // menu so Retina/HiDPI displays can be selected at native pixels.
+            let native = control
+                .monitor_size()
+                .map(|(w, h)| (w as usize, h as usize));
+            if native.is_some() && self.session.ui.native_resolution != native {
+                self.session.ui.native_resolution = native;
+                self.frame_dirty = true;
+            }
         }
     }
 
@@ -2702,7 +2712,11 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
     wads.add_file(&wad_path)
         .map_err(|e| format!("failed to load {}: {e}", wad_path.display()))?;
     let game_mode = detect_game_mode(Some(&wad_path), &wads);
-    for pwad in &cli.pwads {
+    // Auto-load PWAD mods/extensions from custom_wads/ (sorted), then any
+    // explicit -file PWADs on top.
+    let mut pwads = crate::find_custom_wads();
+    pwads.extend(cli.pwads.iter().cloned());
+    for pwad in &pwads {
         if let Err(err) = wads.add_file(pwad) {
             // C W_AddFile prints a warning and continues when a -file PWAD
             // cannot be opened (d_main.c/w_wad.c).
@@ -2710,12 +2724,12 @@ pub fn run_interactive(args: &[String]) -> Result<(), String> {
             let _ = err;
         }
     }
-    crate::cli::validate_modified_game(game_mode, &wads, !cli.pwads.is_empty())?;
+    crate::cli::validate_modified_game(game_mode, &wads, !pwads.is_empty())?;
 
     let mut settings = resolve_settings(&cli, &config, game_mode)?;
     if let Some(demo_name) = &settings.timedemo {
         drop(wads);
-        return run_timedemo(&wad_path, &cli.pwads, demo_name);
+        return run_timedemo(&wad_path, &pwads, demo_name);
     }
     let loadgame = if settings.play_demo.is_none() {
         settings.loadgame.clone()

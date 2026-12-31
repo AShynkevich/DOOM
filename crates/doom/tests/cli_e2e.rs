@@ -120,7 +120,13 @@ fn timedemo_reports_c_error_and_exits_255() {
     }
     let bin = env!("CARGO_BIN_EXE_doom");
     let out = Command::new(bin)
-        .args(["-timedemo", "DEMO1", "-nodraw"])
+        .args([
+            "-timedemo",
+            "DEMO1",
+            "-nodraw",
+            "-iwad",
+            wad.to_str().unwrap(),
+        ])
         .output()
         .expect("run timedemo");
     let stderr = String::from_utf8_lossy(&out.stderr);

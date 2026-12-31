@@ -291,6 +291,14 @@ impl AppControl {
         })
     }
 
+    /// Physical resolution of the monitor the window is currently on, for
+    /// HiDPI/Retina native-resolution selection. `None` when no monitor can
+    /// be queried or the size is zero.
+    pub fn monitor_size(&self) -> Option<(u32, u32)> {
+        let size = self.window.as_ref()?.current_monitor()?.size();
+        (size.width > 0 && size.height > 0).then_some((size.width, size.height))
+    }
+
     fn take_exit(&mut self) -> bool {
         std::mem::take(&mut self.exit_requested)
     }
@@ -318,6 +326,44 @@ struct WindowApp<'a, H: AppHandler> {
     modifiers: ModifiersState,
 }
 
+/// Keep a requested initial window size inside the monitor's logical bounds.
+/// `initial_width`/`initial_height` are logical pixels; on Retina/HiDPI
+/// monitors the fullscreen physical resolution is `monitor_physical / scale`;
+/// scaling the initial window down proportionally at 90% of the monitor keeps
+/// high-resolution targets (e.g. 1920x1080 on a 14" Retina panel) from opening
+/// larger than the screen.
+fn fit_initial_window_to_monitor(
+    width: u32,
+    height: u32,
+    monitor_size: Option<(u32, u32)>,
+    scale_factor: f64,
+) -> (u32, u32) {
+    let Some((mon_w, mon_h)) = monitor_size else {
+        return (width.max(1), height.max(1));
+    };
+    if width == 0 || height == 0 || mon_w == 0 || mon_h == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let max_w = (f64::from(mon_w) / scale * 0.9).floor().max(1.0) as u32;
+    let max_h = (f64::from(mon_h) / scale * 0.9).floor().max(1.0) as u32;
+    let factor = (f64::from(max_w) / f64::from(width))
+        .min(f64::from(max_h) / f64::from(height))
+        .min(1.0);
+    if factor >= 1.0 {
+        (width, height)
+    } else {
+        (
+            ((f64::from(width) * factor).round() as u32).clamp(1, max_w),
+            ((f64::from(height) * factor).round() as u32).clamp(1, max_h),
+        )
+    }
+}
+
 impl<H: AppHandler> WindowApp<'_, H> {
     fn emit(&mut self, event: PlatformEvent, event_loop: &ActiveEventLoop) {
         let Some(active) = self.active.as_mut() else {
@@ -330,9 +376,25 @@ impl<H: AppHandler> WindowApp<'_, H> {
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let monitor_size = monitor.as_ref().map(|monitor| {
+            let size = monitor.size();
+            (size.width, size.height)
+        });
+        let scale_factor = monitor
+            .as_ref()
+            .map_or(1.0, |monitor| monitor.scale_factor());
+        let (initial_width, initial_height) = fit_initial_window_to_monitor(
+            self.initial_width,
+            self.initial_height,
+            monitor_size,
+            scale_factor,
+        );
         let mut attributes = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(self.initial_width, self.initial_height))
+            .with_inner_size(LogicalSize::new(initial_width, initial_height))
             .with_resizable(true);
         if self.fullscreen {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -851,5 +913,43 @@ mod tests {
         assert_eq!(frame_interval(60), Some(Duration::from_nanos(16_666_666)));
         assert_eq!(frame_interval(0), None);
         assert_eq!(frame_interval(u32::MAX), Some(Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn initial_window_fits_retina_and_non_retina_monitors() {
+        // A 14" MacBook Retina panel is 3024x1964 physical at 2x scale =>
+        // 1512x982 logical; a requested 1920x1080 logical window must shrink
+        // proportionally to fit within ~90% of the screen.
+        let (w, h) = fit_initial_window_to_monitor(1920, 1080, Some((3024, 1964)), 2.0);
+        assert_eq!((w, h), (1360, 765));
+        assert!(w <= 1360 && h <= 883);
+        // A normal 1x 1920x1080 monitor keeps a default 800x600 window.
+        assert_eq!(
+            fit_initial_window_to_monitor(800, 600, Some((1920, 1080)), 1.0),
+            (800, 600)
+        );
+        // A 1366x768 laptop scales a 1920x1080 target down to 90% bounds,
+        // preserving the 16:9 aspect (height-bound at 691 => width 1228).
+        let (w, h) = fit_initial_window_to_monitor(1920, 1080, Some((1366, 768)), 1.0);
+        assert!(w <= 1229 && h <= 691);
+        assert_eq!((w, h), (1228, 691));
+        // 4K scaled 200% on Windows behaves like a 1920x1080 logical monitor.
+        assert_eq!(
+            fit_initial_window_to_monitor(1280, 720, Some((3840, 2160)), 2.0),
+            (1280, 720)
+        );
+        // Unknown/degenerate monitor info leaves the request untouched.
+        assert_eq!(
+            fit_initial_window_to_monitor(800, 600, None, 2.0),
+            (800, 600)
+        );
+        assert_eq!(
+            fit_initial_window_to_monitor(800, 600, Some((0, 0)), 2.0),
+            (800, 600)
+        );
+        assert_eq!(
+            fit_initial_window_to_monitor(800, 600, Some((3024, 1964)), 0.0),
+            (800, 600)
+        );
     }
 }

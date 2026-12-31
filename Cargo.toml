@@ -5,6 +5,7 @@ members = [
     "crates/doom-core",
     "crates/doom-engine",
     "crates/doom-platform",
+    "tools/package",
 ]
 
 [workspace.package]

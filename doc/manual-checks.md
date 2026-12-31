@@ -32,6 +32,8 @@ Conventions:
 | 0.7 | `cargo test -p doom-engine --lib sound::` passes (sndserv golden PCM; no WAD needed) | [ ] | [ ] |
 | 0.8 | `shasum -a 256 tests/golden/audio_mixer.pcm` (macOS) or `sha256sum tests/golden/audio_mixer.pcm` (Linux) equals `570ece2d3978831dec26ca5831325b672e523c1ebd79b74f2a05454ed7626cde` | [ ] | [ ] |
 | 0.9 | `doom --wad-info testdata/wads/DOOM.WAD` and `doom --validate-maps testdata/wads/DOOM.WAD` succeed | [ ] | [ ] |
+| 0.10 | `cargo package-doom` produces `dist/doom-<version>-<platform>.zip`; extracting it yields `doom(.exe)` plus empty `main_wads/` and `custom_wads/` folders and README/LICENSE files (no WAD binaries inside) | [ ] | [ ] |
+| 0.11 | Put `DOOM.WAD` in extracted `main_wads/`, launch `doom(.exe)` with no `-iwad`/`DOOMWADDIR`; it starts (no `testdata/wads/` fallback). Put a PWAD mod as `*.wad` in `custom_wads/`; launch logs/loads it like `-file` in filename order | [ ] | [ ] |
 
 ## 1. Interactive smoke and controls
 
@@ -52,7 +54,7 @@ Run: `doom -nosound -iwad testdata/wads/DOOM.WAD` (title/demo loop) and
 | 1.10 | `Tab` automap: explored lines draw, player arrow moves/rotates; `F` follow, `G` grid, `0` big map, `M` mark, `C` clear marks, `-`/`=` zoom, `IDDT` reveal all work; movement keys still drive the player while following | [ ] | [ ] |
 | 1.11 | `F11` cycles gamma through 5 levels with the gamma message and visible palette change; `F12` in single-player shows the spy-mode-only message (multiplayer cycling is checked in section 5) | [ ] | [ ] |
 | 1.12 | Save smoke: `F2` → slot 1 → confirm, change state, `F3` → slot 1 restores; `F6` quick-saves and `F9` quick-loads without a dialog (full checks in section 2) | [ ] | [ ] |
-| 1.13 | In-game settings: `Esc` → Options → `VIDEO` (or shortcut `V`) shows Resolution/Aspect/Fit/Fullscreen/Max FPS/Interpolation/Gamma; Left/Right changes each value live (render target resizes, aspect/FPS/interpolation/gamma visibly update), no gameplay/demo desync; values survive clean restart in `.doomrc` | [ ] | [ ] |
+| 1.13 | In-game settings: `Esc` → Options → `VIDEO` (or shortcut `V`) shows Resolution/Aspect/Fit/Fullscreen/Max FPS/Interpolation/Gamma; added menu lettering matches vanilla `M_*` small-caps styling (13 px word-initial capitals + 10 px small capitals, 1 px dark outline; STTNUM numbers) with no mixed-size letters or HUD bleed-through behind Options/Video/Controls; Left/Right changes each value live (render target resizes, aspect/FPS/interpolation/gamma visibly update), no gameplay/demo desync; values survive clean restart in `.doomrc` | [ ] | [ ] |
 | 1.14 | In-game settings: Options → `CONTROLS` (shortcut `C`) changes Mouse Sensitivity and toggles Mouse Capture (same behavior as `Alt+M`); Backspace returns to Options | [ ] | [ ] |
 | 1.15 | In-game settings: `F4`/Options → Sound shows SFX Volume, Music Volume, and Sound Channels sliders; changing channels 1–8 applies live without crashes and persists as `snd_channels` | [ ] | [ ] |
 
@@ -78,7 +80,7 @@ Run: `doom -nosound -iwad testdata/wads/DOOM.WAD` (title/demo loop) and
 | 3.1 | On a 60 Hz display: `-maxfps 60`, `-maxfps 120`, `-maxfps 0` — motion is smooth, game speed is 35 Hz normal (doors/lifts/weapon timing unchanged), no speed-up | [ ] | [ ] |
 | 3.2 | On a 120 Hz (or 90/144 Hz) display: `-maxfps 120` renders smoothly above 35 Hz without speeding up simulation; `-nointerpolate` shows repeated 35 Hz poses, default interpolation smooths camera/doors | [ ] | [ ] |
 | 3.3 | Monitor refresh cap: on a 60 Hz monitor `-maxfps 120` presents at ≤60 Hz (no busy-spin/CPU burn); `-maxfps 0` is uncapped | [ ] | [ ] |
-| 3.4 | HiDPI/Retina scaling: macOS 2× Retina, Windows 125%/150%/200% display scaling, Linux 2× — image is sharp nearest-neighbor with no blur, correct aspect, cursor coordinates match mouse aim | [ ] | [ ] |
+| 3.4 | HiDPI/Retina scaling: macOS 2× Retina, Windows 125%/150%/200% display scaling, Linux 2× — initial window fits inside monitor logical bounds (e.g. 1920x1080 target on a 14" 3024x1964/2× Retina), image is sharp nearest-neighbor with no blur, correct aspect, cursor coordinates match mouse aim; Video → Resolution contains the monitor's physical native mode (e.g. 3024x1964) and fullscreen at that mode renders 1:1 | [ ] | [ ] |
 | 3.5 | Window resize: drag-resize while switching between 4:3, 16:9, and tall/narrow aspect; image stays aspect-correct (`-fit fit`), integer scaling (`-fit integer`), or fills (`-fit stretch`) with black bars where expected | [ ] | [ ] |
 | 3.6 | Minimize/restore and focus loss (Alt+Tab): single-player rendering pauses, no runaway catch-up or time jump on resume, held keys are dropped, mouse capture releases and re-grabs correctly | [ ] | [ ] |
 | 3.7 | Multi-monitor: move window to a 60 Hz secondary monitor and restart (or toggle fullscreen there); refresh cap follows the current monitor; fullscreen starts on the current monitor without distorting aspect | [ ] | [ ] |
@@ -168,7 +170,7 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 6.2 | `1280x720`, `1920x1080` 16:9 widescreen: extra horizontal view is real level geometry (not stretched 4:3); sky tiles seamlessly; flats/walls/sprites align; psprites/weapon stay anchored correctly; no fisheye/distortion | [ ] | [ ] |
 | 6.3 | `1440x900` (and `1280x800`) 16:10 widescreen: same checks as 16:9; sky/flat/HUD alignment correct | [ ] | [ ] |
 | 6.4 | Ultrawide `2560x1080` and `3440x1440` (and `2560x1080` 21:9): widescreen FOV extends without clipping HUD/status bar; status bar anchored bottom and centered; side flanks beside status bar are filled with the tiled border flat (not bare black); tiled border correct when `screenblocks < 11` | [ ] | [ ] |
-| 6.5 | Portrait/odd sizes (`1080x1920`, `641x479`): clamped within 64×48…3840×2160; aspect/fit bars correct, no panic/garbage, HUD remains usable | [ ] | [ ] |
+| 6.5 | Portrait/odd sizes (`1080x1920`, `641x479`): clamped within 64×48…7680×4320; aspect/fit bars correct, no panic/garbage, HUD remains usable | [ ] | [ ] |
 | 6.6 | `-aspect widescreen` vs `-aspect pillarbox`: pillarbox keeps 4:3 framing centered with bars on wide targets; widescreen fills; menus/title/intermission/finale centered and readable | [ ] | [ ] |
 | 6.7 | `-fit fit`, `-fit integer`, `-fit stretch`: fit preserves aspect with bars; integer prefers whole-pixel multiples (falls back when too small); stretch fills window ignoring aspect; `-windowed` resize works with all three | [ ] | [ ] |
 | 6.8 | `screenblocks` 3, 9, 11 and `detail 0/1/2`: reduced viewport bordered with tiled flat (not bare black), status bar anchored bottom with widescreen side flanks also tiled flat; low-detail double-width rendering fills viewport without gaps | [ ] | [ ] |
@@ -176,6 +178,7 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 6.10 | `--render-frame --ui` BMP dimensions match requested presets (including 2560×1080); no cropping/black bars where widescreen world should fill and no bare black flanks beside the status bar in widescreen modes | [ ] | [ ] |
 | 6.11 | `--render-bench` completes without a window/audio device and prints timing results for `--mode world` and `--mode ui`; frame time increases with resolution as expected | [ ] | [ ] |
 | 6.12 | Simulation invariance: `doom --play-demo DEMO1 testdata/wads/DOOM.WAD` still reports `1710 tics` and `0x4b3424fda1ec42ae`; `-timedemo DEMO1 -nodraw` still reports 1710 gametics; `cargo test -p doom --lib high_resolution_and_aspect_never_change_simulation` and `cargo test -p doom-engine --test render high_res_presets_and_widescreen_fov_match_pillarbox_center` pass | [ ] | [ ] |
+| 6.13 | Retina/native modes: `-preset 3024x1964`, `-preset 3456x2234`, `-preset 5k`, `-preset 6k`, `-preset 8k` and `-res 3072x1920` accepted; Video resolution cycle includes built-in Retina modes plus current monitor physical size inserted in ascending area order and deduplicated when already present; `set_target` clamps to 64×48…7680×4320 | [ ] | [ ] |
 
 ## 7. Platform paths and configuration
 
@@ -187,7 +190,7 @@ doom --play-demo DEMO1 testdata/wads/DOOM.WAD
 | 7.4 | Legacy save priority: place a valid `./doomsav1.dsg` in the current directory; F3/Load slot 1 and `-loadgame 1` load the cwd file instead of the native save-dir file; new saves to slot 1 update that same cwd file (no split-brain with native saves) | [ ] | [ ] |
 | 7.5 | Clean quit writes config (resolution, aspect, fit, fullscreen, volumes, sensitivity, gamma, screenblocks, detail, interpolation, max_fps, capture_mouse, sound channels, key bindings); restart restores them; unknown keys (`sndserver`, etc.) are preserved | [ ] | [ ] |
 | 7.6 | `-config <path>` uses and writes that file only; missing/corrupt config falls back to defaults with a warning; CRLF `.doomrc` parses | [ ] | [ ] |
-| 7.7 | WAD discovery: `DOOMWADDIR=<dir>` finds `doom.wad` or `DOOM.WAD` case-insensitively on Linux/macOS/Windows; `-iwad <file>` accepts uppercase/renamed WAD; `-iwad <dir>` searches that dir first; per-OS data dir is searched; missing WAD prints `Error: no WAD found...` and exits 255 | [ ] | [ ] |
+| 7.7 | WAD discovery: `DOOMWADDIR=<dir>` finds `doom.wad` or `DOOM.WAD` case-insensitively on all platforms; `-iwad <file>` accepts uppercase/renamed WAD; `-iwad <dir>` searches that dir first; `main_wads/` next to exe/cwd/data dir is searched before cwd/exe/data dir; `testdata/wads/` is NOT searched implicitly; `custom_wads/` `*.wad` files auto-load sorted like `-file`; missing WAD prints `Error: no WAD found...` and exits 255 | [ ] | [ ] |
 | 7.8 | `-file <pwad>`: shareware rejects with the C message; registered IWAD passes/fails the 23-lump check as appropriate; missing PWAD warns and continues; retail/commercial accepts PWADs | [ ] | [ ] |
 | 7.9 | CLI errors: unknown flag, missing value, `-skill 9`, `-screenblocks 12`, `-width 0`, `-net` conflicts, invalid `-timer`/`-port`/`-dup` print `Error: ...` and exit 255 | [ ] | [ ] |
 | 7.10 | Response files: `@args.txt` expands flags with quotes for paths with spaces before both interactive and `--render-frame` dispatch; nested files work up to depth 8, deeper fails with `Error:` | [ ] | [ ] |

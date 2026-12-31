@@ -35,20 +35,21 @@ testdata/
   (DEMO1–3: E1M5 / E2M2 / E3M5). Registered `DOOM.WAD` is required for the C
   oracle and for the demo/render golden expectations; other IWADs can have
   different DEMO lumps/maps. See `tools/oracle/README.md`.
-- **Interactive window**: the original C `IdentifyVersion` probe order is used
-  inside each WAD search directory with lowercase names — `doom2f.wad`,
-  `doom2.wad`, `plutonia.wad`, `tnt.wad`, `doomu.wad`, `doom.wad`,
-  `doom1.wad`. macOS and Windows resolve these case-insensitively; on
-  case-sensitive Linux pass an uppercase `DOOM.WAD` explicitly with
-  `-iwad testdata/wads/DOOM.WAD` (or give it a lowercase `doom.wad`
-  name/symlink).
-- **Headless commands and oracle scripts**: headless commands without an
-  explicit WAD path scan `testdata/wads/` case-insensitively; the oracle
-  wrapper `tools/oracle/oracle.sh` prefers `testdata/wads/DOOM.WAD`, then
-  `testdata/wads/doom.wad`, or takes a host `WAD=/path/to/DOOM.WAD` override.
-  The container copies the selected file to lowercase `doom.wad` because the C
-  oracle probe is lowercase/case-sensitive. Demo `.lmp` files extracted or
-  recorded under `testdata/demos/` are gitignored.
+- **Interactive/headless runtime**: use `-iwad` explicitly or place IWADs in
+  `main_wads/` folders (next to the executable, current directory, or per-OS
+  data dir). The original C `IdentifyVersion` probe order is used inside each
+  search directory (`doom2f.wad`, `doom2.wad`, `plutonia.wad`, `tnt.wad`,
+  `doomu.wad`, `doom.wad`, `doom1.wad`), matched case-insensitively on all
+  platforms. Runtime no longer falls back to `testdata/wads/`; that folder is
+  for Cargo tests/the oracle. Put PWAD mods/extensions as `*.wad` in
+  `custom_wads/` folders (same search bases) and they are auto-loaded in
+  sorted filename order like `-file` entries.
+- **Oracle scripts**: the oracle wrapper `tools/oracle/oracle.sh` prefers
+  `testdata/wads/DOOM.WAD`, then `testdata/wads/doom.wad`, or takes a host
+  `WAD=/path/to/DOOM.WAD` override. The container copies the selected file to
+  lowercase `doom.wad` because the C oracle probe is lowercase/case-sensitive.
+  Demo `.lmp` files extracted or recorded under `testdata/demos/` are
+  gitignored.
 - **No binaries in git.** `testdata/wads/`, `testdata/demos/`, and
   `testdata/generated/` are for local assets/scratch output only. Golden
   fixtures under `tests/golden/` contain only small derived hashes and

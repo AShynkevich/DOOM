@@ -119,7 +119,8 @@ fn run() -> Result<(), String> {
         let wad_path = match path {
             Some(path) => path,
             None => find_iwad().ok_or_else(|| {
-                "no WAD found; pass a path or set DOOMWADDIR (expected testdata/wads/)".to_string()
+                "no WAD found; pass a path, set DOOMWADDIR, or put an IWAD in main_wads/"
+                    .to_string()
             })?,
         };
         let mut wads = WadDirectory::new();
@@ -181,7 +182,7 @@ pub(crate) fn resolve_iwad_path(explicit: Option<&Path>) -> Result<PathBuf, Stri
         return Err(format!("IWAD not found: {}", path.display()));
     }
     find_iwad().ok_or_else(|| {
-        "no WAD found; pass -iwad <path>, set DOOMWADDIR, or place an IWAD in testdata/wads/"
+        "no WAD found; pass -iwad <path>, set DOOMWADDIR, or place an IWAD in main_wads/"
             .to_string()
     })
 }
@@ -555,8 +556,10 @@ pub(crate) fn print_usage() {
          \x20           [--width W --height H | --preset NAME] [--aspect ...] [--wad <wad>]\n\
          \n\
          Without arguments, opens the native window and searches for an IWAD in\n\
-         DOOMWADDIR, the current directory, the executable directory, the per-OS\n\
-         data directory, or testdata/wads/."
+         DOOMWADDIR, main_wads/ (next to the executable/current directory or\n\
+         per-OS data dir), the current directory, the executable directory, or\n\
+         the per-OS data directory.  WADs in custom_wads/ are auto-loaded like\n\
+         -file mods."
     );
     println!();
 }
@@ -617,28 +620,192 @@ fn is_map_label(name: &LumpName) -> bool {
     }
 }
 
-/// Find an IWAD using the platform search order (`DOOMWADDIR`, cwd,
-/// executable dir, per-OS data dir) plus the repo's `testdata/wads/`
-/// development fallback.
-pub(crate) fn find_iwad() -> Option<PathBuf> {
-    let env = doom_platform::EnvContext::from_process();
-    if let Some(found) = doom_platform::find_iwad_with(None, &env) {
-        return Some(found);
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !dirs.contains(&path) {
+        dirs.push(path);
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        dirs.push(cwd.join("testdata").join("wads"));
+}
+
+/// Directories searched for an IWAD, in priority order:
+/// explicit `DOOMWADDIR`, `main_wads/` next to the executable/cwd/per-OS data
+/// dir, then cwd, executable dir, and per-OS data dir themselves.
+pub(crate) fn main_wad_search_dirs(env: &doom_platform::EnvContext) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = &env.doomwaddir {
+        push_unique_dir(&mut dirs, dir.clone());
     }
-    if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
+    let data_dir = doom_platform::paths::data_dir_for(env);
+    for base in [env.exe_dir.as_ref(), env.cwd.as_ref(), data_dir.as_ref()]
+        .into_iter()
+        .flatten()
     {
-        dirs.push(workspace.join("testdata").join("wads"));
+        push_unique_dir(&mut dirs, base.join("main_wads"));
     }
-    for dir in dirs {
-        if let Some(found) = doom_platform::paths::find_iwad_in_dir(&dir) {
-            return Some(found);
+    for base in [env.cwd.as_ref(), env.exe_dir.as_ref(), data_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        push_unique_dir(&mut dirs, base.clone());
+    }
+    dirs
+}
+
+pub(crate) fn find_iwad_for(env: &doom_platform::EnvContext) -> Option<PathBuf> {
+    let dirs = main_wad_search_dirs(env);
+    doom_platform::paths::find_iwad_in_dirs(dirs.iter().map(PathBuf::as_path))
+}
+
+/// Find an IWAD using [`main_wad_search_dirs`].
+pub(crate) fn find_iwad() -> Option<PathBuf> {
+    find_iwad_for(&doom_platform::EnvContext::from_process())
+}
+
+/// `custom_wads/` directories scanned for auto-loaded PWAD mods/extensions.
+pub(crate) fn custom_wad_search_dirs(env: &doom_platform::EnvContext) -> Vec<PathBuf> {
+    let data_dir = doom_platform::paths::data_dir_for(env);
+    let mut dirs = Vec::new();
+    for base in [env.exe_dir.as_ref(), env.cwd.as_ref(), data_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        push_unique_dir(&mut dirs, base.join("custom_wads"));
+    }
+    dirs
+}
+
+/// Sorted `.wad` files found in the `custom_wads/` directories (deduplicated).
+pub(crate) fn find_custom_wads_for(env: &doom_platform::EnvContext) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in custom_wad_search_dirs(env) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("wad"))
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            let an = a.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            let bn = b.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            an.cmp(&bn).then_with(|| a.cmp(b))
+        });
+        for path in files {
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(key) {
+                out.push(path);
+            }
         }
     }
-    None
+    out
+}
+
+pub(crate) fn find_custom_wads() -> Vec<PathBuf> {
+    find_custom_wads_for(&doom_platform::EnvContext::from_process())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doom_platform::paths::HostOs;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "doom-main-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn iwad_search_uses_main_wads_and_has_no_testdata_fallback() {
+        let root = temp_dir("wad-search");
+        let exe = root.join("exe");
+        let cwd = root.join("cwd");
+        fs::create_dir_all(exe.join("main_wads")).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let env = doom_platform::EnvContext {
+            os: Some(HostOs::Linux),
+            cwd: Some(cwd.clone()),
+            exe_dir: Some(exe.clone()),
+            ..Default::default()
+        };
+
+        // Only testdata/wads (the removed dev fallback) -> not found.
+        fs::create_dir_all(cwd.join("testdata").join("wads")).unwrap();
+        fs::write(cwd.join("testdata").join("wads").join("DOOM.WAD"), b"x").unwrap();
+        assert_eq!(find_iwad_for(&env), None);
+
+        // main_wads next to the executable wins over cwd/testdata and cwd.
+        let exe_iwad = exe.join("main_wads").join("DOOM.WAD");
+        fs::write(&exe_iwad, b"x").unwrap();
+        fs::write(cwd.join("doom1.wad"), b"x").unwrap();
+        assert_eq!(find_iwad_for(&env), Some(exe_iwad.clone()));
+
+        // cwd/main_wads is probed when the executable dir has none.
+        fs::remove_file(&exe_iwad).unwrap();
+        let cwd_main = cwd.join("main_wads");
+        fs::create_dir_all(&cwd_main).unwrap();
+        let cwd_iwad = cwd_main.join("doom2.wad");
+        fs::write(&cwd_iwad, b"x").unwrap();
+        assert_eq!(find_iwad_for(&env), Some(cwd_iwad));
+
+        // DOOMWADDIR still has highest priority.
+        let wad_dir = root.join("waddir");
+        fs::create_dir_all(&wad_dir).unwrap();
+        let override_wad = wad_dir.join("doom.wad");
+        fs::write(&override_wad, b"x").unwrap();
+        let mut env2 = env.clone();
+        env2.doomwaddir = Some(wad_dir);
+        assert_eq!(find_iwad_for(&env2), Some(override_wad));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_wads_scan_wad_files_sorted_and_deduped() {
+        let root = temp_dir("custom-wads");
+        let exe = root.join("exe");
+        let cwd = root.join("cwd");
+        let exe_dir = exe.join("custom_wads");
+        let cwd_dir = cwd.join("custom_wads");
+        fs::create_dir_all(exe_dir.join("folder.wad")).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+        for name in ["b.WAD", "a.wad", "notes.txt"] {
+            fs::write(exe_dir.join(name), b"x").unwrap();
+        }
+        fs::write(cwd_dir.join("c.wad"), b"x").unwrap();
+        let env = doom_platform::EnvContext {
+            os: Some(HostOs::Linux),
+            cwd: Some(cwd.clone()),
+            exe_dir: Some(exe.clone()),
+            ..Default::default()
+        };
+        let found = find_custom_wads_for(&env);
+        assert_eq!(
+            found,
+            vec![
+                exe_dir.join("a.wad"),
+                exe_dir.join("b.WAD"),
+                cwd_dir.join("c.wad"),
+            ]
+        );
+        // Same directory reached as both exe_dir and cwd is scanned once.
+        let mut same = env.clone();
+        same.cwd = Some(exe.clone());
+        let found = find_custom_wads_for(&same);
+        assert_eq!(found, vec![exe_dir.join("a.wad"), exe_dir.join("b.WAD")]);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

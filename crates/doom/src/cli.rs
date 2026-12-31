@@ -151,9 +151,9 @@ pub struct RuntimeSettings {
 }
 
 pub const MIN_RENDER_WIDTH: usize = 64;
-pub const MAX_RENDER_WIDTH: usize = 3840;
+pub const MAX_RENDER_WIDTH: usize = 7680;
 pub const MIN_RENDER_HEIGHT: usize = 48;
-pub const MAX_RENDER_HEIGHT: usize = 2160;
+pub const MAX_RENDER_HEIGHT: usize = 4320;
 
 /// Default demo recording buffer size (`G_RecordDemo`: `maxsize = 0x20000`).
 pub const DEFAULT_MAX_DEMO_BYTES: usize = 0x20000;
@@ -254,10 +254,12 @@ pub fn parse_resolution(text: &str) -> Result<(u32, u32), String> {
 
 /// Parse a `-preset` video resolution name, returning `(width, height)`.
 ///
-/// Canonical presets are `320x200`, `640x400`, `800x600`, `1024x768`,
-/// `1280x720`, `1920x1080`, plus the 16:10 presets `1280x800` and `1440x900`.
-/// Common aliases (`720p`, `1080p`, `wxga`, `wxga+`, `16:10-1280x800`, ...) are
-/// accepted as well.
+/// Canonical presets cover classic 4:3 modes, 16:9/16:10/ultrawide, common
+/// Retina panel resolutions (`2560x1600`, `2880x1800`, `3024x1964`,
+/// `3456x2234`, `5120x2880`, `6016x3384`) and 4K-8K (`3840x2160`,
+/// `3840x2400`, `7680x4320`). Common aliases (`720p`, `1080p`, `1440p`, `4k`,
+/// `5k`, `6k`, `8k`, `qhd`, `uhd`, `wxga`, `wxga+`, `16:10-1280x800`, ...)
+/// are accepted as well.
 pub fn parse_screen_preset(text: &str) -> Result<(u32, u32), String> {
     let normalized = text
         .trim()
@@ -275,13 +277,26 @@ pub fn parse_screen_preset(text: &str) -> Result<(u32, u32), String> {
         "800x600" | "svga" => (800, 600),
         "1024x768" | "xga" => (1024, 768),
         "1280x720" | "720p" | "hd" => (1280, 720),
-        "1920x1080" | "1080p" | "fhd" => (1920, 1080),
         "1280x800" | "wxga" | "16:10" => (1280, 800),
         "1440x900" | "wxga+" => (1440, 900),
+        "1600x1200" | "uxga" => (1600, 1200),
+        "1920x1080" | "1080p" | "fhd" => (1920, 1080),
+        "1920x1200" | "wuxga" => (1920, 1200),
+        "2560x1080" | "uwfhd" | "ultrawide" => (2560, 1080),
+        "2560x1440" | "1440p" | "qhd" => (2560, 1440),
+        "2560x1600" | "wqxga" => (2560, 1600),
+        "2880x1800" => (2880, 1800),
+        "3024x1964" => (3024, 1964),
+        "3456x2234" => (3456, 2234),
+        "3840x2160" | "2160p" | "4k" | "uhd" => (3840, 2160),
+        "3840x2400" => (3840, 2400),
+        "5120x2880" | "5k" => (5120, 2880),
+        "6016x3384" | "6k" => (6016, 3384),
+        "7680x4320" | "8k" => (7680, 4320),
         "16:9" => (1280, 720),
         _ => {
             return Err(format!(
-                "unknown preset '{text}' (expected 320x200, 640x400, 800x600, 1024x768, 1280x720, 1920x1080, 1280x800, or 1440x900)"
+                "unknown preset '{text}' (expected a resolution such as 320x200, 640x400, 800x600, 1024x768, 1280x720, 1920x1080, 2560x1600, 3840x2160, or 7680x4320)"
             ));
         }
     };
@@ -1171,6 +1186,13 @@ mod tests {
             (MAX_RENDER_WIDTH, MAX_RENDER_HEIGHT)
         );
         assert_eq!(settings.aspect, AspectPolicy::Widescreen);
+        // Retina/high-DPI panel sizes beyond the old 4K height cap survive.
+        for (w, h) in [(3024, 1964), (3456, 2234), (6016, 3384), (7680, 4320)] {
+            let cli = parse_args(&args(&["-res", &format!("{w}x{h}")])).unwrap();
+            let settings =
+                resolve_settings(&cli, &Config::default(), GameMode::Commercial).unwrap();
+            assert_eq!((settings.width, settings.height), (w, h));
+        }
     }
 
     #[test]
@@ -1333,11 +1355,30 @@ mod tests {
         assert_eq!(parse_screen_preset("1920x1080").unwrap(), (1920, 1080));
         assert_eq!(parse_screen_preset("1280x800").unwrap(), (1280, 800));
         assert_eq!(parse_screen_preset("1440x900").unwrap(), (1440, 900));
+        assert_eq!(parse_screen_preset("1600x1200").unwrap(), (1600, 1200));
+        assert_eq!(parse_screen_preset("1920x1200").unwrap(), (1920, 1200));
+        assert_eq!(parse_screen_preset("2560x1080").unwrap(), (2560, 1080));
+        assert_eq!(parse_screen_preset("2560x1440").unwrap(), (2560, 1440));
+        assert_eq!(parse_screen_preset("2560x1600").unwrap(), (2560, 1600));
+        assert_eq!(parse_screen_preset("2880x1800").unwrap(), (2880, 1800));
+        assert_eq!(parse_screen_preset("3024x1964").unwrap(), (3024, 1964));
+        assert_eq!(parse_screen_preset("3456x2234").unwrap(), (3456, 2234));
+        assert_eq!(parse_screen_preset("3840x2160").unwrap(), (3840, 2160));
+        assert_eq!(parse_screen_preset("5120x2880").unwrap(), (5120, 2880));
+        assert_eq!(parse_screen_preset("6016x3384").unwrap(), (6016, 3384));
+        assert_eq!(parse_screen_preset("7680x4320").unwrap(), (7680, 4320));
         assert_eq!(parse_screen_preset("16:10").unwrap(), (1280, 800));
         assert_eq!(parse_screen_preset("16:10-1280x800").unwrap(), (1280, 800));
         assert_eq!(parse_screen_preset("16:10_1440x900").unwrap(), (1440, 900));
         assert_eq!(parse_screen_preset("720p").unwrap(), (1280, 720));
         assert_eq!(parse_screen_preset("1080p").unwrap(), (1920, 1080));
+        assert_eq!(parse_screen_preset("1440p").unwrap(), (2560, 1440));
+        assert_eq!(parse_screen_preset("qhd").unwrap(), (2560, 1440));
+        assert_eq!(parse_screen_preset("4k").unwrap(), (3840, 2160));
+        assert_eq!(parse_screen_preset("uhd").unwrap(), (3840, 2160));
+        assert_eq!(parse_screen_preset("5k").unwrap(), (5120, 2880));
+        assert_eq!(parse_screen_preset("6k").unwrap(), (6016, 3384));
+        assert_eq!(parse_screen_preset("8k").unwrap(), (7680, 4320));
         assert_eq!(parse_screen_preset("WXGA").unwrap(), (1280, 800));
         assert_eq!(parse_screen_preset("WXGA+").unwrap(), (1440, 900));
         assert!(parse_screen_preset("999x999").is_err());

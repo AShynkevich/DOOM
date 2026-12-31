@@ -106,6 +106,9 @@ cargo build --release -p doom --locked
   -res 1280x720 -aspect widescreen
 ```
 
+To produce the release archive with `main_wads/` and `custom_wads/` folders, run
+`cargo package-doom` (see [Release package](#release-package-build--archive)).
+
 The universal development command (no manual `cd target` needed) is:
 
 ```sh
@@ -154,17 +157,57 @@ Press `Esc` for the main menu, then choose **Options**. The original Doom
 options (End Game, Messages, Detail, Screen Size, Mouse Sensitivity, Sound
 Volumes) remain in place, and the port adds:
 
-- **VIDEO** — Resolution (`320x200` through `3840x2160`, including 16:9,
-  16:10 and ultrawide modes), Aspect (Widescreen / Pillarbox 4:3), Fit
-  (Fit / Integer / Stretch), Fullscreen, Max FPS (30–240 or Uncapped),
-  Interpolation, and Gamma. Change values with `Left`/`Right` (or `Enter`).
+- **VIDEO** — Resolution (`320x200` through `7680x4320`, including 16:9,
+  16:10, ultrawide, common Retina panel modes such as `2880x1800`,
+  `3024x1964`, `3456x2234`, 5K/6K/8K, plus the current monitor's exact
+  physical resolution inserted automatically for HiDPI/Retina displays),
+  Aspect (Widescreen / Classic 4:3 pillarbox), Fit (Fit / Integer / Stretch),
+  Fullscreen, Max FPS (30–240 or Uncapped), Interpolation, and Gamma. Change
+  values with `Left`/`Right` (or `Enter`). The added Options/Video/Controls
+  pages reuse the original Doom `M_*` menu lettering (13 px capitals + 10 px
+  small capitals with STTNUM digits) and hide the status bar behind their
+  extended rows so the text stays readable on all displays.
 - **CONTROLS** — Mouse Sensitivity and Mouse Capture (same toggle as `Alt+M`).
 - **SOUND** (`F4` or Options → Sound) — SFX Volume, Music Volume, and Sound
   Channels (1–8 logical channels).
 
 All menu settings are applied immediately and saved to `.doomrc` on clean
-exit. Network-specific settings will live in a separate menu later; chat
-macros remain configurable via `chatmacro0`–`chatmacro9` in `.doomrc`.
+exit. On HiDPI/Retina monitors the initial window is sized to fit the current
+monitor's logical bounds and the render target can match the panel's physical
+pixels in fullscreen for crisp 1:1 output. Network-specific settings will live
+in a separate menu later; chat macros remain configurable via
+`chatmacro0`–`chatmacro9` in `.doomrc`.
+
+### Release package (build + archive)
+
+```sh
+# Builds release and writes dist/doom-<version>-<platform>.zip
+cargo package-doom
+# or use an existing target/release binary:
+cargo package-doom --no-build
+# custom output directory:
+cargo package-doom --output-dir dist
+```
+
+`cargo package-doom` is a workspace Cargo alias (defined in
+`.cargo/config.toml`) that runs the `doom-package` tool crate in `tools/package/`.
+It is pure Rust (no Python or external zip utility required) and creates a valid
+ZIP with the directory entries. The archive is named
+`doom-<version>-<platform>.zip` (for example
+`doom-0.1.0-macos-aarch64.zip`) and contains:
+
+```text
+doom-<version>-<platform>/
+  doom(.exe)
+  main_wads/      # empty: put main IWADs here (DOOM.WAD, DOOM2.WAD, ...)
+  custom_wads/    # empty: put PWAD mods/extensions here (*.wad)
+  README.md
+  README.TXT
+  LICENSE.TXT
+```
+
+Extract the archive anywhere and place your WADs into `main_wads/` and
+`custom_wads/` beside the executable. The archive never bundles WAD files.
 
 ### Verification commands
 
@@ -201,7 +244,12 @@ included or committed.
 - `DOOMWADDIR=/path/to/wads` overrides the interactive IWAD search path.
 - `-iwad <file|dir>` selects a specific IWAD file or directory to search before
   the standard locations (a bare `.wad` argument is also accepted).
-- Per-OS data directories are searched too; see
+- **Runtime folders:** the executable looks for IWADs in `main_wads/` (next
+  to the executable, in the current directory, and in the per-OS data dir) and
+  auto-loads every `*.wad` from `custom_wads/` in sorted filename order as
+  `-file`-style mods/extensions. Put main IWADs in `main_wads/`, mods/PWADs in
+  `custom_wads/`. Explicit `-file` PWADs are loaded after the `custom_wads/`
+  files. Per-OS data directories are searched too; see
   [Platform paths and search order](#platform-paths-and-search-order).
 
 Asset discovery details:
@@ -216,17 +264,20 @@ Asset discovery details:
   `doomu.wad`, `doom.wad`, `doom1.wad`, matched case-insensitively on all
   platforms (so `DOOM.WAD` is found on Linux too).
 - **Headless convenience commands** (`--wad-info`, previews, `--render-frame`,
-  etc.) with no WAD argument scan `$DOOMWADDIR`, the current directory,
-  `testdata/wads/` in the current directory, the executable directory, and the
-  repository `testdata/wads/` case-insensitively with the same priority order.
+  etc.) with no WAD argument use the same runtime search order (`$DOOMWADDIR`,
+  `main_wads/` folders, current/executable directory, per-OS data dir); they
+  do not scan `testdata/wads/` implicitly. Pass an explicit path if your IWAD
+  lives elsewhere. Cargo tests and the oracle still use `testdata/wads/` /
+  `DOOM_TEST_WADS` and are unaffected.
 - **Oracle scripts** require a registered WAD. `tools/oracle/oracle.sh`
   prefers `testdata/wads/DOOM.WAD` and falls back to lowercase
   `testdata/wads/doom.wad`; override with `WAD=/path/to/DOOM.WAD`. The wrapper
   bind-mounts the selected file as `/wads/DOOM.WAD` and the container copies it
   to lowercase `doom.wad` because the C probe is case-sensitive.
 - **Never commit WADs or demos.** `.gitignore` excludes `testdata/wads/*.wad`,
-  `testdata/wads/*.WAD`, `testdata/demos/*.lmp`, `testdata/generated/`, and
-  root-level `*.lmp` / `*.dsg` recordings and saves.
+  `testdata/wads/*.WAD`, `testdata/demos/*.lmp`, `testdata/generated/`,
+  `main_wads/`, `custom_wads/`, `dist/`, and root-level `*.lmp` / `*.dsg`
+  recordings and saves.
 
 ## Controls
 
@@ -303,7 +354,7 @@ depth limit 8).
 | `-playdemo <name>` | Play a demo lump (e.g. `DEMO1`) or `.lmp` file; single-player demos only |
 | `-timedemo <name>` | Run a demo synchronously, bypassing rendering/vsync; prints C-style `Error: timed N gametics in M realtics` and exits 255 |
 | `-res <WxH>` / `-resolution <WxH>` | Internal render resolution |
-| `-width <W>` / `-w <W>`, `-height <H>` | Internal render width/height (clamped 64–3840 × 48–2160) |
+| `-width <W>` / `-w <W>`, `-height <H>` | Internal render width/height (clamped 64–7680 × 48–4320; supports Retina/5K/6K/8K panels) |
 | `-preset <name>` | Named resolution preset (see below) |
 | `-2` / `-3` / `-4` | Legacy C screen multipliers, mapped to internal resolutions 640×400 / 960×600 / 1280×800 |
 | `-aspect <widescreen\|pillarbox>` | Widescreen extends horizontal FOV; pillarbox keeps 4:3 framing (aliases: `wide`/`fov`/`extend`, `4:3`/`43`/`classic`/`pillarbox43`) |
@@ -320,10 +371,14 @@ depth limit 8).
 | `-nocapture` | Start with relative mouse capture off |
 
 Resolution presets (`-preset`, case-insensitive; `16:10-` prefix accepted):
-`320x200` (parity baseline), `640x400`, `800x600`, `1024x768`, `1280x720`,
-`1920x1080`, `1280x800`, `1440x900`, plus aliases such as `720p`, `1080p`,
-`16:10`, `wxga`, `wxga+`, `classic`, `svga`, `xga`, `hd`, `fhd`. Unknown
-presets are an error.
+`320x200` (parity baseline), `640x400`, `800x600`, `1024x768`, `1280x800`,
+`1280x720`, `1440x900`, `1600x1200`, `1920x1080`, `1920x1200`, `2560x1080`,
+`2560x1440`, `2560x1600`, `2880x1800`, `3024x1964`, `3456x2234`, `3840x2160`,
+`3840x2400`, `5120x2880`, `6016x3384`, `7680x4320`, plus aliases such as
+`720p`, `1080p`, `1440p`, `4k`, `5k`, `6k`, `8k`, `16:10`, `wxga`, `wxga+`,
+`uxga`, `wuxga`, `wqxga`, `qhd`, `uhd`, `ultrawide`, `classic`, `svga`, `xga`,
+`hd`, `fhd`. Unknown presets are an error; arbitrary `-res WxH` values are
+also accepted within the 64–7680 × 48–4320 clamp.
 
 ### Multiplayer flags
 
@@ -472,14 +527,20 @@ Resolution rules:
   new saves update that legacy file when present, otherwise the native save
   directory is used (atomic temp-file + rename).
 - **IWAD search**: explicit `-iwad <file>` (any filename) or `-iwad <dir>`
-  (searched first); otherwise directories in order `$DOOMWADDIR`, current
-  directory, executable directory, per-OS data directory, probing the C
-  `IdentifyVersion` order `doom2f.wad`, `doom2.wad`, `plutonia.wad`,
-  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad` matched case-insensitively
-  on all platforms (see [IWADs and test assets](#iwads-and-test-assets)).
-- Headless commands without a WAD path additionally check
-  `./testdata/wads/` and the build-time repository `testdata/wads/`
-  case-insensitively.
+  (searched first); otherwise directories in order `$DOOMWADDIR`,
+  `main_wads/` next to the executable / current directory / per-OS data dir,
+  then current directory, executable directory, per-OS data directory. Each
+  directory is probed in the C `IdentifyVersion` order `doom2f.wad`,
+  `doom2.wad`, `plutonia.wad`, `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad`
+  matched case-insensitively on all platforms (see
+  [IWADs and test assets](#iwads-and-test-assets)). There is no implicit
+  `testdata/wads/` fallback.
+- **Custom mods**: `custom_wads/` directories (next to the executable, current
+  directory, per-OS data dir) are scanned for regular `*.wad` files, sorted
+  case-insensitively by filename, and appended to the IWAD in that order
+  (followed by explicit `-file` PWADs). This applies to interactive launches
+  and `-timedemo`; headless preview/render commands remain deterministic and
+  only load the explicitly selected IWAD/PWADs.
 
 ## Exit codes and errors
 

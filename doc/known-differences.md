@@ -123,7 +123,7 @@ These are **not** missing and are covered by tests/parity checks:
   and widescreen modes are likewise verified in Rust tests/manual checks, not
   against C frame hashes.
 - **High-resolution and widescreen are presentation-only.** Internal
-  resolutions up to 3840×2160 and aspect policies (`widescreen` horizontal FOV
+  resolutions up to 7680×4320 and aspect policies (`widescreen` horizontal FOV
   extension or `pillarbox` 4:3 framing), fit modes (`fit`, `integer`,
   `stretch`), interpolation, camera/sector-height smoothing, and native
   automap rasterization never alter simulation tics, RNG, saves, or demo
@@ -131,7 +131,13 @@ These are **not** missing and are covered by tests/parity checks:
   (status bar anchored bottom and centered in widescreen with its side flanks
   filled by the tiled `FLOOR7_2`/`GRNROCK` border flat, tiled border for
   reduced views). Pixel layout at high resolution/widescreen is a port design
-  choice, not C-identical output.
+  choice, not C-identical output. On HiDPI/Retina monitors the Video menu also
+  merges the current monitor's physical resolution (`MonitorHandle::size`)
+  into the resolution cycle for exact native fullscreen output, the initial
+  window is clamped proportionally to 90% of the monitor's logical bounds,
+  and the added Options/Video/Controls labels are composed at runtime from
+  original `M_*` menu patches (caps + small caps, 1 px outline, `STTNUM`
+  digits) with the status bar hidden behind those extended pages.
 - **`-2`/`-3`/`-4` semantics differ.** C used these to size the X11 window
   while rendering internally at 320×200; the port maps them to true internal
   render resolutions 640×400 / 960×600 / 1280×800. 320×200 remains the
@@ -174,7 +180,10 @@ These are **not** missing and are covered by tests/parity checks:
   headless, and test discovery match the original probe names
   (`doom2f.wad`, `doom2.wad`, `plutonia.wad`, `tnt.wad`, `doomu.wad`,
   `doom.wad`, `doom1.wad`) in C priority order but ignore filename case, so
-  an uppercase `DOOM.WAD` is found on Linux as well.
+  an uppercase `DOOM.WAD` is found on Linux as well. The release layout uses
+  `main_wads/` for IWADs and `custom_wads/` for auto-loaded PWAD mods
+  (sorted `*.wad` files); `testdata/wads/` is test/oracle-only, not a runtime
+  fallback.
 - **Unsupported C runtime files.** `sndserver`, `mousedev`, `mousetype`, and
   other legacy `.doomrc` keys are preserved as unknown entries but unused.
   Config paths use native per-OS directories (with Linux `~/.doomrc` and cwd

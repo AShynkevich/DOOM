@@ -1,0 +1,2 @@
+[alias]
+package-doom = "run --release -p doom-package --"

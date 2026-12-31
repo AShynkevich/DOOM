@@ -15,8 +15,14 @@ __pycache__/
 /testdata/wads/*.WAD
 /testdata/demos/*.lmp
 /testdata/generated/
+/dist/
+/main_wads/
+/custom_wads/
 
-# Local demo recordings, savegames, and Cargo config overrides
+# Local demo recordings and savegames
 /*.lmp
 /*.dsg
-/.cargo/
+
+# Local Cargo overrides (tracked .cargo/config.toml defines cargo package-doom)
+/.cargo/*
+!/.cargo/config.toml

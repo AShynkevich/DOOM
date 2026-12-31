@@ -1,0 +1,10 @@
+[package]
+name = "doom-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Release archive packager for the Rust DOOM port"
+
+[lints]
+workspace = true

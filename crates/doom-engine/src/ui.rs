@@ -558,6 +558,339 @@ impl UiFont {
     }
 }
 
+/// Bold red menu lettering assembled at runtime from the original `M_*`
+/// graphics.  Doom's menu labels are pre-rendered in a small-caps style: the
+/// first letter of a word is a full-height (13 px) capital, while the rest of
+/// the word uses 10 px small capitals, all sharing a bright red gradient body
+/// and a 1 px dark-red outline.  Reusing those exact body masks plus the
+/// original outline style lets the port's added settings rows match the
+/// vanilla lettering without hand-drawn glyphs.
+#[derive(Debug, Clone, Default)]
+struct MenuGlyph {
+    width: i32,
+    /// Body top relative to the line's top row (1 for capitals, 4 for small
+    /// capitals, 0 for the status-bar digit patches).
+    top: i32,
+    /// `(x, y, palette index)` relative to the glyph body's top-left.
+    pixels: Vec<(i32, i32, u8)>,
+    /// True when this is an extracted letter body needing the 1 px outline;
+    /// false for complete STTNUM digit patches that include their own shadow.
+    outline: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MenuFont {
+    caps: HashMap<u8, MenuGlyph>,
+    small: HashMap<u8, MenuGlyph>,
+    digits: HashMap<u8, MenuGlyph>,
+}
+
+struct ExtractedComponent {
+    min_x: usize,
+    max_x: usize,
+    min_y: usize,
+    max_y: usize,
+    points: Vec<(usize, usize, u8)>,
+}
+
+/// Original menu labels used as glyph sources (text is only needed to map
+/// components to letters; the real cap/small-cap choice comes from each
+/// component's pixel height).
+const MENU_FONT_SOURCES: &[(&str, &str)] = &[
+    ("M_NGAME", "New Game"),
+    ("M_OPTION", "Options"),
+    ("M_LOADG", "Load game"),
+    ("M_SAVEG", "Save game"),
+    ("M_RDTHIS", "Read This!"),
+    ("M_QUITG", "Quit Game"),
+    ("M_EPI2", "The Shores of Hell"),
+    ("M_EPI3", "Inferno"),
+    ("M_EPI4", "Thy Flesh Consumed"),
+    ("M_JKILL", "I'm too young to die."),
+    ("M_ROUGH", "Hey, not too rough."),
+    ("M_HURT", "Hurt me plenty."),
+    ("M_ULTRA", "Ultra-Violence."),
+    ("M_OPTTTL", "OPTIONS"),
+    ("M_NEWG", "NEW GAME"),
+    ("M_DISOPT", "DISPLAY OPTIONS"),
+    ("M_SGTTL", "SAVE GAME"),
+    ("M_LGTTL", "LOAD GAME"),
+    ("M_DISP", "Display"),
+    ("M_MSENS", "Mouse sensitivity"),
+    ("M_DETAIL", "Graphic Detail:"),
+    ("M_SCRNSZ", "Screen Size"),
+    ("M_SFXVOL", "Sfx Volume"),
+    ("M_MUSVOL", "Music Volume"),
+    ("M_SVOL", "Sound Volume"),
+    ("M_MESSG", "Messages:"),
+    ("M_PAUSE", "Pause"),
+    ("M_ENDGAM", "End Game"),
+    ("M_EPISOD", "Which Episode?"),
+    ("M_SKILL", "Choose Skill Level:"),
+];
+
+/// Horizontal advance of a space in the small-caps menu lettering.
+const MENU_SPACE_ADVANCE: i32 = 8;
+
+impl MenuFont {
+    fn load(resources: &Resources) -> Self {
+        let mut font = Self::default();
+        for (patch_name, text) in MENU_FONT_SOURCES {
+            let Some(patch) = resources
+                .wad
+                .read_lump_by_name(patch_name)
+                .ok()
+                .and_then(|data| Patch::decode(data).ok())
+            else {
+                continue;
+            };
+            for (ch, big, glyph) in Self::extract_components(&patch, text) {
+                let map = if big { &mut font.caps } else { &mut font.small };
+                map.entry(ch).or_insert(glyph);
+            }
+        }
+        for digit in b'0'..=b'9' {
+            let name = format!("STTNUM{}", char::from(digit));
+            let Some(patch) = resources
+                .wad
+                .read_lump_by_name(&name)
+                .ok()
+                .and_then(|data| Patch::decode(data).ok())
+            else {
+                continue;
+            };
+            let mut pixels = Vec::new();
+            for (x, column) in patch.columns.iter().enumerate() {
+                for post in column {
+                    for (i, &pixel) in post.pixels.iter().enumerate() {
+                        let y = post.top_delta + i;
+                        if y < patch.height {
+                            pixels.push((x as i32, y as i32, pixel));
+                        }
+                    }
+                }
+            }
+            font.digits.insert(
+                digit - b'0',
+                MenuGlyph {
+                    width: patch.width as i32,
+                    top: 0,
+                    pixels,
+                    outline: false,
+                },
+            );
+        }
+        font
+    }
+
+    fn extract_components(patch: &Patch, text: &str) -> Vec<(u8, bool, MenuGlyph)> {
+        let w = patch.width;
+        let h = patch.height;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let mut grid: Vec<Option<u8>> = vec![None; w * h];
+        for (x, column) in patch.columns.iter().enumerate() {
+            for post in column {
+                for (i, &pixel) in post.pixels.iter().enumerate() {
+                    let y = post.top_delta + i;
+                    if y < h {
+                        grid[y * w + x] = Some(pixel);
+                    }
+                }
+            }
+        }
+        // The bright red gradient body is palette 176..=189; every outline
+        // pixel is exactly a 1-px neighbourhood of the body.
+        let bright = |p: u8| (176..=189).contains(&p);
+        let mut seen = vec![false; w * h];
+        let mut components: Vec<ExtractedComponent> = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let Some(pixel) = grid[idx] else {
+                    continue;
+                };
+                if seen[idx] || !bright(pixel) {
+                    continue;
+                }
+                let mut stack = vec![(x, y)];
+                seen[idx] = true;
+                let mut points = Vec::new();
+                while let Some((px, py)) = stack.pop() {
+                    let pidx = py * w + px;
+                    let Some(color) = grid[pidx] else {
+                        continue;
+                    };
+                    if !bright(color) {
+                        continue;
+                    }
+                    points.push((px, py, color));
+                    let neighbors = [
+                        (px.wrapping_sub(1), py),
+                        (px + 1, py),
+                        (px, py.wrapping_sub(1)),
+                        (px, py + 1),
+                    ];
+                    for (nx, ny) in neighbors {
+                        if nx < w && ny < h {
+                            let nidx = ny * w + nx;
+                            if !seen[nidx] && grid[nidx].is_some_and(bright) {
+                                seen[nidx] = true;
+                                stack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                let min_x = points.iter().map(|(x, _, _)| *x).min().unwrap_or(0);
+                let max_x = points.iter().map(|(x, _, _)| *x).max().unwrap_or(0);
+                let min_y = points.iter().map(|(_, y, _)| *y).min().unwrap_or(0);
+                let max_y = points.iter().map(|(_, y, _)| *y).max().unwrap_or(0);
+                // Punctuation (periods, commas, apostrophes, hyphens, colon
+                // dots, question marks) is shorter than 10 px; keep only the
+                // letter bodies, in natural left-to-right order.
+                if max_y + 1 >= min_y + 10 {
+                    components.push(ExtractedComponent {
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                        points,
+                    });
+                }
+            }
+        }
+        components.sort_by_key(|component| component.min_x);
+        let letters: Vec<u8> = text
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_uppercase())
+            .collect();
+        if components.len() != letters.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(letters.len());
+        for (ch, component) in letters.into_iter().zip(components) {
+            let height = component.max_y - component.min_y + 1;
+            // 13 px glyphs are capitals; 10 px glyphs are small capitals.
+            // The unusual lowercase-q tail in M_QUITG is 15 px tall and is
+            // treated as a capital too.
+            let big = height >= 12;
+            if !big && height != 10 {
+                return Vec::new();
+            }
+            let top = if big { 1 } else { 4 };
+            let pixels = component
+                .points
+                .into_iter()
+                .map(|(x, y, color)| {
+                    (
+                        (x - component.min_x) as i32,
+                        (y - component.min_y) as i32,
+                        color,
+                    )
+                })
+                .collect();
+            out.push((
+                ch,
+                big,
+                MenuGlyph {
+                    width: (component.max_x - component.min_x + 1) as i32,
+                    top,
+                    pixels,
+                    outline: true,
+                },
+            ));
+        }
+        out
+    }
+
+    fn glyph_for(&self, ch: char, word_start: bool) -> Option<&MenuGlyph> {
+        if let Some(digit) = ch.to_digit(10) {
+            return self.digits.get(&(digit as u8));
+        }
+        let key = ch.to_ascii_uppercase() as u8;
+        let primary = if word_start { &self.caps } else { &self.small };
+        let fallback = if word_start { &self.small } else { &self.caps };
+        primary.get(&key).or_else(|| fallback.get(&key))
+    }
+
+    fn text_width(&self, text: &str) -> i32 {
+        let mut width = 0;
+        let mut word_start = true;
+        for ch in text.chars() {
+            if ch == ' ' {
+                width += MENU_SPACE_ADVANCE;
+                word_start = true;
+                continue;
+            }
+            if let Some(glyph) = self.glyph_for(ch, word_start) {
+                width += glyph.width + 1;
+            } else {
+                width += 8;
+            }
+            word_start = false;
+        }
+        (width - 1).max(0)
+    }
+
+    fn draw(&self, fb: &mut Framebuffer, x: i32, y: i32, text: &str) {
+        let mut cursor = x;
+        let mut word_start = true;
+        let mut placed: Vec<(i32, &MenuGlyph)> = Vec::new();
+        for ch in text.chars() {
+            if ch == ' ' {
+                cursor += MENU_SPACE_ADVANCE;
+                word_start = true;
+                continue;
+            }
+            let Some(glyph) = self.glyph_for(ch, word_start) else {
+                cursor += 8;
+                word_start = false;
+                continue;
+            };
+            placed.push((cursor, glyph));
+            cursor += glyph.width + 1;
+            word_start = false;
+        }
+        // 1 px dark-red outline pass for extracted letter shapes (matching the
+        // original M_* patches' outline radius).
+        for &(gx, glyph) in &placed {
+            if !glyph.outline {
+                continue;
+            }
+            for &(px, py, _) in &glyph.pixels {
+                let bx = gx + px;
+                let by = y + glyph.top + py;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let fx = bx + dx;
+                        let fy = by + dy;
+                        if fx < 0 || fy < 0 || fx as usize >= fb.width || fy as usize >= fb.height {
+                            continue;
+                        }
+                        fb.pixels[fy as usize * fb.width + fx as usize] = 191;
+                    }
+                }
+            }
+        }
+        // Letter/digit body pixels (keep the source red gradient indices).
+        for &(gx, glyph) in &placed {
+            for &(px, py, color) in &glyph.pixels {
+                let fx = gx + px;
+                let fy = y + glyph.top + py;
+                if fx < 0 || fy < 0 || fx as usize >= fb.width || fy as usize >= fb.height {
+                    continue;
+                }
+                fb.pixels[fy as usize * fb.width + fx as usize] = color;
+            }
+        }
+    }
+}
+
 fn draw_glyph(fb: &mut Framebuffer, patch: &Patch, x: i32, y: i32, scale: i32, color: Option<u8>) {
     let s = scale.max(1);
     let x0 = x - patch.left_offset * s;
@@ -3917,8 +4250,11 @@ const CONTROLS_ITEMS: [MenuItem; 2] = [
     },
 ];
 
-/// Resolution cycle for the in-game Video settings menu.
-pub const VIDEO_MODES: [(usize, usize); 11] = [
+/// Resolution cycle for the in-game Video settings menu.  Includes common
+/// 16:9, 16:10, ultrawide, Retina-panel (MacBook/iMac) and 4K-8K modes; the
+/// app also inserts the current monitor's physical resolution dynamically so
+/// Retina/HiDPI displays always get their exact native mode.
+pub const VIDEO_MODES: [(usize, usize); 21] = [
     (320, 200),
     (640, 400),
     (800, 600),
@@ -3926,10 +4262,20 @@ pub const VIDEO_MODES: [(usize, usize); 11] = [
     (1280, 720),
     (1280, 800),
     (1440, 900),
+    (1600, 1200),
     (1920, 1080),
+    (1920, 1200),
     (2560, 1080),
     (2560, 1440),
+    (2560, 1600),
+    (2880, 1800),
+    (3024, 1964),
+    (3456, 2234),
     (3840, 2160),
+    (3840, 2400),
+    (5120, 2880),
+    (6016, 3384),
+    (7680, 4320),
 ];
 
 /// Max-FPS cycle for the in-game Video settings menu (`0` = uncapped).
@@ -4025,6 +4371,9 @@ pub struct UiState {
     pub snd_channels: i32,
     pub video_width: usize,
     pub video_height: usize,
+    /// Physical resolution of the current monitor, populated by the app so
+    /// Retina/HiDPI displays can be selected as an exact native mode.
+    pub native_resolution: Option<(usize, usize)>,
     /// Aspect policy for the render/Video menu (`false` = widescreen,
     /// `true` = 4:3 pillarbox framing).
     pub video_pillarbox: bool,
@@ -4070,6 +4419,7 @@ pub struct UiState {
     pub demosequence: i32,
     pub page_tics: i32,
     font: Option<UiFont>,
+    menu_font: Option<MenuFont>,
     patches: PatchCache,
     current_message: Option<String>,
     message_tics: i32,
@@ -4130,6 +4480,7 @@ impl UiState {
             snd_channels: 3,
             video_width: 320,
             video_height: 200,
+            native_resolution: None,
             video_pillarbox: false,
             video_fit: 0,
             video_fullscreen: false,
@@ -4164,6 +4515,7 @@ impl UiState {
             demosequence: -1,
             page_tics: 0,
             font: None,
+            menu_font: None,
             patches: PatchCache::new(),
             current_message: None,
             message_tics: 0,
@@ -4407,24 +4759,38 @@ impl UiState {
         self.pending_wipe_y = None;
     }
 
+    fn resolution_modes(&self) -> Vec<(usize, usize)> {
+        let mut modes: Vec<(usize, usize)> = VIDEO_MODES.to_vec();
+        if let Some((w, h)) = self.native_resolution
+            && w > 0
+            && h > 0
+            && !modes.contains(&(w, h))
+        {
+            modes.push((w, h));
+        }
+        modes.sort_by_key(|&(w, h)| (w.saturating_mul(h), w, h));
+        modes
+    }
+
     fn cycle_video_resolution(&mut self, direction: i32) -> UiAction {
-        let len = VIDEO_MODES.len() as i32;
+        let modes = self.resolution_modes();
+        let len = modes.len() as i32;
         let current = (self.video_width, self.video_height);
         let current_area = self.video_width.saturating_mul(self.video_height);
-        let index = if let Some(i) = VIDEO_MODES.iter().position(|&m| m == current) {
+        let index = if let Some(i) = modes.iter().position(|&m| m == current) {
             (i as i32 + if direction < 0 { -1 } else { 1 }).rem_euclid(len) as usize
         } else if direction < 0 {
-            VIDEO_MODES
+            modes
                 .iter()
                 .rposition(|&(w, h)| w.saturating_mul(h) < current_area)
-                .unwrap_or(VIDEO_MODES.len() - 1)
+                .unwrap_or(modes.len() - 1)
         } else {
-            VIDEO_MODES
+            modes
                 .iter()
                 .position(|&(w, h)| w.saturating_mul(h) > current_area)
                 .unwrap_or(0)
         };
-        let (width, height) = VIDEO_MODES[index];
+        let (width, height) = modes[index];
         self.video_width = width;
         self.video_height = height;
         UiAction::SetResolution { width, height }
@@ -4498,12 +4864,12 @@ impl UiState {
         vec![
             (
                 "RESOLUTION",
-                format!("{}x{}", self.video_width, self.video_height),
+                format!("{}X{}", self.video_width, self.video_height),
             ),
             (
                 "ASPECT",
                 if self.video_pillarbox {
-                    "PILLARBOX".to_string()
+                    "CLASSIC".to_string()
                 } else {
                     "WIDESCREEN".to_string()
                 },
@@ -4818,7 +5184,7 @@ impl UiState {
             MenuState::Episode | MenuState::Skill => (48, 63),
             MenuState::Options => (60, 37),
             MenuState::Sound => (80, 64),
-            MenuState::Video | MenuState::Controls => (48, 48),
+            MenuState::Video | MenuState::Controls => (32, 48),
             MenuState::ReadThis => (280, 185),
             MenuState::ReadThis2 => (330, 175),
             MenuState::Load | MenuState::Save => (80, 54),
@@ -6416,6 +6782,12 @@ impl UiState {
         font.draw_text_wrapped(fb, 20, 20, 280, text, Some(COLOR_WHITE));
     }
 
+    fn ensure_menu_font(&mut self, resources: &Resources) {
+        if self.menu_font.is_none() {
+            self.menu_font = Some(MenuFont::load(resources));
+        }
+    }
+
     fn draw_menu(&mut self, fb: &mut Framebuffer, _state: &GameState, resources: &Resources) {
         if self.menu == MenuState::Message {
             self.draw_dialog(fb, resources);
@@ -6432,6 +6804,12 @@ impl UiState {
         } else {
             Vec::new()
         };
+        if matches!(
+            menu,
+            MenuState::Options | MenuState::Sound | MenuState::Video | MenuState::Controls
+        ) {
+            self.ensure_menu_font(resources);
+        }
         // Menu-specific title graphics / helper widgets.
         match menu {
             MenuState::Main => {
@@ -6462,12 +6840,11 @@ impl UiState {
                 self.draw_thermo(fb, resources, 60, 37 + 16 * 6, 10, self.mouse_sensitivity);
                 let scrn_dot = (self.screenblocks - 3).clamp(0, 8);
                 self.draw_thermo(fb, resources, 60, 37 + 16 * 4, 9, scrn_dot);
-                // Modern port settings submenus appended to Options.
-                let font = self
-                    .font
-                    .get_or_insert_with(|| UiFont::from_resources(resources));
-                font.draw_text_scaled(fb, 60, 37 + 16 * 8, "VIDEO", 2);
-                font.draw_text_scaled(fb, 60, 37 + 16 * 9, "CONTROLS", 2);
+                // Modern port settings submenus appended to Options, drawn
+                // with the same bold red lettering as the vanilla labels.
+                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
+                menu_font.draw(fb, 60, 37 + 16 * 8, "VIDEO");
+                menu_font.draw(fb, 60, 37 + 16 * 9, "CONTROLS");
             }
             MenuState::Sound => {
                 self.patches.draw(fb, resources, "M_SVOL", 60, 38);
@@ -6481,40 +6858,34 @@ impl UiState {
                     8,
                     (self.snd_channels - 1).clamp(0, 7),
                 );
-                let font = self
-                    .font
-                    .get_or_insert_with(|| UiFont::from_resources(resources));
-                font.draw_text_scaled(fb, 80, 64 + 16 * 4, "SOUND CHANNELS", 2);
+                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
+                menu_font.draw(fb, 80, 64 + 16 * 4, "SOUND CHANNELS");
             }
             MenuState::Video => {
-                let font = self
-                    .font
-                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
                 let title = "VIDEO SETTINGS";
-                let w = font.text_width(title) * 2;
-                font.draw_text_scaled(fb, (320 - w) / 2, 18, title, 2);
+                let w = menu_font.text_width(title);
+                menu_font.draw(fb, (320 - w) / 2, 18, title);
                 for (i, (label, value)) in video_rows.iter().enumerate() {
                     let ry = 48 + 16 * i as i32;
-                    font.draw_text(fb, 48, ry + 4, label);
-                    let vw = font.text_width(value);
-                    font.draw_text(fb, 296 - vw, ry + 4, value);
+                    menu_font.draw(fb, 32, ry, label);
+                    let vw = menu_font.text_width(value);
+                    menu_font.draw(fb, 300 - vw, ry, value);
                 }
-                font.draw_text(fb, 48, 184, "LEFT/RIGHT: CHANGE");
+                menu_font.draw(fb, 32, 178, "LEFT RIGHT CHANGE");
             }
             MenuState::Controls => {
-                let font = self
-                    .font
-                    .get_or_insert_with(|| UiFont::from_resources(resources));
+                let menu_font = self.menu_font.as_ref().expect("menu font loaded");
                 let title = "CONTROLS";
-                let w = font.text_width(title) * 2;
-                font.draw_text_scaled(fb, (320 - w) / 2, 18, title, 2);
+                let w = menu_font.text_width(title);
+                menu_font.draw(fb, (320 - w) / 2, 18, title);
                 for (i, (label, value)) in control_rows.iter().enumerate() {
                     let ry = 48 + 16 * i as i32;
-                    font.draw_text(fb, 48, ry + 4, label);
-                    let vw = font.text_width(value);
-                    font.draw_text(fb, 296 - vw, ry + 4, value);
+                    menu_font.draw(fb, 32, ry, label);
+                    let vw = menu_font.text_width(value);
+                    menu_font.draw(fb, 300 - vw, ry, value);
                 }
-                font.draw_text(fb, 48, 184, "LEFT/RIGHT: CHANGE");
+                menu_font.draw(fb, 32, 178, "LEFT RIGHT CHANGE");
             }
             MenuState::ReadThis => {
                 self.draw_read_this(fb, resources, false);
@@ -6667,7 +7038,15 @@ impl UiState {
                         .get_or_insert_with(|| UiFont::from_resources(resources));
                     font.draw_hu_text_line(fb, HU_INPUTX, HU_INPUTY, &bytes, true);
                 }
-                if self.screenblocks != 11 || self.automap_active {
+                // The port's extended Options/Video/Controls pages use rows
+                // down to the bottom of the 320x200 screen; hide the status
+                // bar while they are open so the lettering stays legible
+                // (vanilla menus keep their original HUD backdrop).
+                let hide_sbar = matches!(
+                    self.menu,
+                    MenuState::Options | MenuState::Video | MenuState::Controls
+                );
+                if !hide_sbar && (self.screenblocks != 11 || self.automap_active) {
                     draw_status_bar_with(fb, state, resources, &mut self.patches, 0, SBAR_Y);
                 }
                 if self.automap_active {
@@ -9757,5 +10136,91 @@ mod tests {
             );
         }
         let _ = &mut state;
+    }
+    #[test]
+    fn native_monitor_resolution_is_inserted_in_video_cycle() {
+        let mut ui = UiState::new();
+        // A physical panel size not already in the static table is merged in
+        // sorted-by-area order for Retina/HiDPI displays.
+        ui.native_resolution = Some((3072, 1920));
+        ui.video_width = 2880;
+        ui.video_height = 1800;
+        ui.setup_menu(MenuState::Video);
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetResolution {
+                width: 3072,
+                height: 1920
+            }
+        );
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetResolution {
+                width: 3024,
+                height: 1964
+            }
+        );
+        assert_eq!(
+            ui.handle_key(UiKey::Left),
+            UiAction::SetResolution {
+                width: 3072,
+                height: 1920
+            }
+        );
+        // The native resolution is deduplicated when it already matches a
+        // built-in Retina mode.
+        ui.native_resolution = Some((3840, 2160));
+        ui.video_width = 3456;
+        ui.video_height = 2234;
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetResolution {
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert_eq!(
+            ui.handle_key(UiKey::Right),
+            UiAction::SetResolution {
+                width: 3840,
+                height: 2400
+            }
+        );
+    }
+
+    #[test]
+    fn menu_font_uses_vanilla_cap_and_small_cap_letters() {
+        let Some((_wad, resources)) = load_resources() else {
+            return;
+        };
+        let font = MenuFont::load(&resources);
+        // Word starters use 13 px capitals; remaining letters use 10 px small
+        // capitals lifted from the same original M_* patches.
+        for ch in b"ACFGILMORSUVW" {
+            let glyph = font
+                .caps
+                .get(ch)
+                .unwrap_or_else(|| panic!("missing cap glyph {}", *ch as char));
+            let height = glyph.pixels.iter().map(|p| p.1).max().unwrap_or(-1) + 1;
+            assert_eq!(glyph.top, 1, "cap top for {}", *ch as char);
+            assert_eq!(height, 13, "cap height for {}", *ch as char);
+            assert!(glyph.outline);
+        }
+        for ch in b"ACDEFGHILMNOPRSTUVWXY" {
+            let glyph = font
+                .small
+                .get(ch)
+                .unwrap_or_else(|| panic!("missing small-cap glyph {}", *ch as char));
+            let height = glyph.pixels.iter().map(|p| p.1).max().unwrap_or(-1) + 1;
+            assert_eq!(glyph.top, 4, "small-cap top for {}", *ch as char);
+            assert_eq!(height, 10, "small-cap height for {}", *ch as char);
+            assert!(glyph.outline);
+        }
+        assert_eq!(font.digits.len(), 10);
+        let mut fb = Framebuffer::new(320, 200);
+        let width = font.text_width("Video Settings");
+        assert!(width > 60 && width < 200);
+        font.draw(&mut fb, 32, 48, "Video Settings");
+        assert!(fb.pixels.iter().any(|&p| p != 0));
     }
 }
