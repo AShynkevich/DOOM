@@ -4257,4 +4257,90 @@ mod tests {
         assert_eq!(peer0.state.leveltime, peer2.state.leveltime);
         assert_eq!(peer0.state.gameplay_hash(), peer2.state.gameplay_hash());
     }
+
+    #[test]
+    fn loopback_network_save_broadcast_writes_local_descriptions() {
+        let Some((wads, mode)) = load_test_wad() else {
+            return;
+        };
+        if wads.check_num_for_name("E1M1").is_none() {
+            return;
+        }
+        let p1 = free_udp_port();
+        let p2 = free_udp_port();
+        if p1 == p2 {
+            return;
+        }
+        let ports = [p1, p2];
+        let dir1 = temp_test_dir("netsave1");
+        let dir2 = temp_test_dir("netsave2");
+        let env1 = doom_platform::EnvContext {
+            home: Some(dir1.clone()),
+            cwd: Some(dir1.clone()),
+            ..Default::default()
+        };
+        let env2 = doom_platform::EnvContext {
+            home: Some(dir2.clone()),
+            cwd: Some(dir2.clone()),
+            ..Default::default()
+        };
+        let make_settings =
+            |player: usize, port: u16, env: doom_platform::EnvContext| SessionSettings {
+                target: RenderTarget::classic(),
+                screenblocks: 11,
+                start_map: Some("E1M1".into()),
+                save_env: Some(env),
+                net: Some(net_options(player, &ports, port, 1, None)),
+                ..SessionSettings::default()
+            };
+        let rx1 = spawn_net_session(wads.clone(), mode, make_settings(0, p1, env1.clone()));
+        let rx2 = spawn_net_session(wads.clone(), mode, make_settings(1, p2, env2.clone()));
+        let mut s1 = recv_net_session(rx1).expect("player 1 session");
+        let mut s2 = recv_net_session(rx2).expect("player 2 session");
+        for _ in 0..40 {
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            std::thread::yield_now();
+        }
+        assert_eq!(s1.state.gametic, s2.state.gametic);
+
+        // Initiating peer asks for a save; the BTS_SAVEGAME special button is
+        // broadcast through the lockstep command stream and both peers write
+        // their own local file on the following tic.
+        s1.apply_ui_action(UiAction::SaveGame {
+            slot: 2,
+            description: "NET TEST".to_string(),
+        });
+        let path1 = doom_platform::save_slot_path(2, &env1);
+        let path2 = doom_platform::save_slot_path(2, &env2);
+        let mut guard = 0usize;
+        while guard < 2000 {
+            s1.tick_tics(1);
+            s2.tick_tics(1);
+            if path1.is_file() && path2.is_file() {
+                break;
+            }
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            guard += 1;
+        }
+        assert!(guard < 2000, "network save files were not written");
+        let data1 = std::fs::read(&path1).expect("peer 1 save");
+        let data2 = std::fs::read(&path2).expect("peer 2 save");
+        let meta1 = load_save_meta(&data1).expect("peer 1 meta");
+        let meta2 = load_save_meta(&data2).expect("peer 2 meta");
+        assert_eq!(meta1.description, "NET TEST");
+        assert_eq!(meta2.description, "NET GAME");
+        assert_eq!(meta1.time, meta2.time);
+        let resources = Resources::load(&wads).expect("resources");
+        let loaded1 = GameState::load_save(&wads, resources, &data1).expect("load peer 1");
+        let resources = Resources::load(&wads).expect("resources");
+        let loaded2 = GameState::load_save(&wads, resources, &data2).expect("load peer 2");
+        assert_eq!(loaded1.gameplay_hash(), loaded2.gameplay_hash());
+        assert_eq!(loaded1.leveltime, loaded2.leveltime);
+        assert!(loaded1.leveltime > 0);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }
