@@ -16,15 +16,25 @@ use doom_core::fixed::{FRACUNIT, Fixed, fixed_mul};
 use doom_core::info::{
     MOBJ_INFO, MT_BABY, MT_BRUISER, MT_CHAINGUY, MT_CYBORG, MT_FATSO, MT_HEAD, MT_KNIGHT, MT_PAIN,
     MT_PLAYER, MT_POSSESSED, MT_SERGEANT, MT_SHOTGUY, MT_SKULL, MT_SPIDER, MT_TROOP, MT_UNDEAD,
-    MT_VILE, MobjTypeId, S_NULL, SPR_NAMES, STATES, StateId,
+    MT_VILE, MobjTypeId, S_BOS2_ATK2, S_BOSS_ATK2, S_BSPI_ATK2, S_CPOS_ATK2, S_CPOS_ATK3,
+    S_CPOS_ATK4, S_CYBER_ATK2, S_CYBER_ATK4, S_CYBER_ATK6, S_FATT_ATK2, S_FATT_ATK5, S_FATT_ATK8,
+    S_HEAD_ATK2, S_NULL, S_PAIN_ATK3, S_PLAY_ATK1, S_POSS_ATK2, S_SARG_ATK2, S_SKEL_FIST2,
+    S_SKEL_FIST4, S_SKEL_MISS2, S_SKULL_ATK2, S_SPID_ATK2, S_SPID_ATK3, S_SPOS_ATK2, S_TROO_ATK3,
+    S_VILE_ATK2, SPR_NAMES, STATES, StateId,
 };
 use doom_core::sounds::{
     MUS_BUNNY, MUS_DM2INT, MUS_DM2TTL, MUS_EVIL, MUS_INTER, MUS_INTRO, MUS_READ_M, MUS_VICTOR,
-    SFX_BAREXP, SFX_OOF, SFX_PISTOL, SFX_PLDETH, SFX_PSTOP, SFX_SGCOCK, SFX_SLOP, SFX_STNMOV,
-    SFX_SWTCHN, SFX_SWTCHX, SfxId,
+    SFX_BAREXP, SFX_CLAW, SFX_DSHTGN, SFX_FIRSHT, SFX_OOF, SFX_PISTOL, SFX_PLASMA, SFX_PLDETH,
+    SFX_PSTOP, SFX_RADIO, SFX_RLAUNC, SFX_SGCOCK, SFX_SGTATK, SFX_SHOTGN, SFX_SKEATK, SFX_SKEPCH,
+    SFX_SKESWG, SFX_SKLATK, SFX_SLOP, SFX_STNMOV, SFX_SWTCHN, SFX_SWTCHX, SFX_TINK, SFX_VILATK,
+    SfxId,
 };
 use doom_core::wad::WadDirectory;
 
+use crate::chat::{
+    self, ChatState, DESTINATION_KEYS, HU_BROADCAST, HU_INPUTTOGGLE, HU_INPUTX, HU_INPUTY,
+    HU_MSGTIMEOUT, HUSTR_MSGU, KEY_ENTER, KEY_ESCAPE, KEY_LALT, KEY_RALT, KEY_RSHIFT,
+};
 use crate::game::{AM_NOAMMO, CF_GODMODE, GameMode, GameState, MAXPLAYERS, NUMAMMO, Player, Skill};
 use crate::gfx::{Framebuffer, Patch, SBARHEIGHT, SCREENHEIGHT, SCREENWIDTH, draw_patch};
 use crate::items::WEAPON_INFO;
@@ -569,8 +579,14 @@ fn fill_logical(fb: &mut Framebuffer, color: u8) {
     fb.fill_rect(0, 0, w, h, color);
 }
 
-/// Deterministic melt screen wipe (a column-based `f_wipe.c` melt with its
-/// own tiny LCG so simulation RNG is never touched).
+/// Deterministic melt screen wipe (a column-based `f_wipe.c` melt).
+///
+/// At the classic 320x200 resolution this reproduces `wipe_initMelt` /
+/// `wipe_doMelt` exactly (two-pixel column pairs, C `dy` ramp, target reveal
+/// and old-screen row scroll).  `start_with_rng` / `start_buffers_with_rng`
+/// consume the same `M_Random` draws as the C oracle; the legacy `start` /
+/// `start_buffers` methods use a private LCG with the identical draw pattern
+/// so old deterministic tests and `draw_wipe` leave simulation RNG untouched.
 #[derive(Debug, Clone)]
 pub struct WipeState {
     width: usize,
@@ -580,11 +596,11 @@ pub struct WipeState {
     /// falling melt columns (`wipe_doMelt`'s second copy loop).
     start: Vec<u8>,
     target: Vec<u8>,
+    /// Per two-pixel column vertical position (only `width / 2` entries).
     column_y: Vec<i32>,
     active: bool,
     done: bool,
     ticks_elapsed: u32,
-    rng: u32,
 }
 
 impl Default for WipeState {
@@ -599,7 +615,6 @@ impl Default for WipeState {
             active: false,
             done: true,
             ticks_elapsed: 0,
-            rng: 0x1234_5678,
         }
     }
 }
@@ -613,13 +628,8 @@ impl WipeState {
         *self = Self::default();
     }
 
-    fn next_rand(&mut self) -> u32 {
-        // Numerical Recipes LCG, independent of doom-core/game RNG.
-        self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.rng >> 16) & 0xff
-    }
-
-    /// Begin a wipe from `prev` (old screen) to `target` (new screen).
+    /// Begin a wipe from `prev` (old screen) to `target` (new screen) using
+    /// the deterministic private LCG (legacy helper, no simulation RNG).
     pub fn start(&mut self, prev: &Framebuffer, target: &Framebuffer) {
         self.start_buffers(
             prev.width.min(target.width),
@@ -629,8 +639,57 @@ impl WipeState {
         );
     }
 
-    /// Begin a wipe from raw pixel buffers of identical dimensions.
+    /// Begin a wipe from raw pixel buffers using `M_Random` exactly like
+    /// `f_wipe.c` (`width` draws at logical 320 width; high-resolution
+    /// targets still draw only the logical 320-width column table).
+    pub fn start_with_rng(
+        &mut self,
+        prev: &Framebuffer,
+        target: &Framebuffer,
+        rng: &mut doom_core::rng::RandomState,
+    ) {
+        self.start_buffers_with_rng(
+            prev.width.min(target.width),
+            prev.height.min(target.height),
+            &prev.pixels,
+            &target.pixels,
+            rng,
+        );
+    }
+
+    /// Begin a wipe from raw pixel buffers with the deterministic private LCG.
     pub fn start_buffers(&mut self, width: usize, height: usize, prev: &[u8], target: &[u8]) {
+        let mut seed = 0x1234_5678u32;
+        self.start_prepare(width, height, prev, target, &mut || {
+            // Numerical Recipes LCG, independent of doom-core/game RNG.
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) & 0xff) as i32
+        });
+    }
+
+    /// Begin a wipe from raw pixel buffers consuming `M_Random` draws exactly
+    /// like C `wipe_initMelt`: `logical_width` draws (`logical_width` is the
+    /// target width capped at the 320 logical screen width so high-resolution
+    /// presentation never changes simulation RNG).
+    pub fn start_buffers_with_rng(
+        &mut self,
+        width: usize,
+        height: usize,
+        prev: &[u8],
+        target: &[u8],
+        rng: &mut doom_core::rng::RandomState,
+    ) {
+        self.start_prepare(width, height, prev, target, &mut || rng.m_random());
+    }
+
+    fn start_prepare<F: FnMut() -> i32>(
+        &mut self,
+        width: usize,
+        height: usize,
+        prev: &[u8],
+        target: &[u8],
+        next_rand: &mut F,
+    ) {
         self.width = width;
         self.height = height;
         let len = width.saturating_mul(height);
@@ -642,26 +701,45 @@ impl WipeState {
         self.start[..copy_len].copy_from_slice(&prev[..copy_len]);
         let copy_len = len.min(target.len());
         self.target[..copy_len].copy_from_slice(&target[..copy_len]);
-        self.column_y = vec![0; width];
-        self.rng = 0x1234_5678;
+        self.column_y.clear();
         self.ticks_elapsed = 0;
         if width == 0 || height == 0 {
             self.active = false;
             self.done = true;
             return;
         }
-        // Same initialization shape as f_wipe.c's melt columns.
-        let r = (self.next_rand() % 16) as i32;
-        self.column_y[0] = -r;
-        for i in 1..width {
-            let r = (self.next_rand() % 3) as i32 - 1;
-            let mut y = self.column_y[i - 1] + r;
-            if y > 0 {
-                y = 0;
-            } else if y == -16 {
-                y = -15;
+        let pair_cols = width / 2;
+        self.column_y = vec![0; pair_cols];
+        // C `wipe_initMelt` allocates and fills `width` column positions with
+        // one `M_Random` draw each, then `wipe_doMelt` only uses width/2 of
+        // them.  High-res presentation still consumes the logical 320-width
+        // sequence so simulation RNG is resolution independent.
+        let logical_width = width.min(SCREENWIDTH);
+        let mut y_full = vec![0i32; logical_width];
+        if logical_width > 0 {
+            y_full[0] = -(next_rand() % 16);
+            for i in 1..logical_width {
+                let r = (next_rand() % 3) - 1;
+                let mut y = y_full[i - 1] + r;
+                if y > 0 {
+                    y = 0;
+                } else if y == -16 {
+                    y = -15;
+                }
+                y_full[i] = y;
             }
-            self.column_y[i] = y;
+        }
+        if pair_cols > 0 && logical_width > 0 {
+            if pair_cols <= logical_width {
+                self.column_y[..pair_cols].copy_from_slice(&y_full[..pair_cols]);
+            } else {
+                // Horizontal presentation scale for high-resolution targets.
+                let logical_pairs = (logical_width / 2).max(1);
+                for (i, slot) in self.column_y.iter_mut().enumerate() {
+                    let idx = ((i * logical_pairs) / pair_cols).min(logical_width - 1);
+                    *slot = y_full[idx];
+                }
+            }
         }
         self.active = true;
         self.done = false;
@@ -703,6 +781,7 @@ impl WipeState {
         }
         let w = self.width;
         let h = self.height;
+        let pair_cols = w / 2;
         // Scale the melt step for high-resolution buffers so the wipe keeps
         // roughly the classic ~1 second duration instead of taking ~4x longer.
         let row_scale = if h > 200 { ((h + 100) / 200).max(1) } else { 1 };
@@ -711,29 +790,47 @@ impl WipeState {
                 break;
             }
             let mut any_work = false;
-            for i in 0..w {
+            for i in 0..pair_cols {
                 let y = self.column_y[i];
                 if y < 0 {
                     self.column_y[i] = y + 1;
                     any_work = true;
                 } else if (y as usize) < h {
                     let yy = y as usize;
-                    let yy_scaled = yy / row_scale;
-                    let dy_scaled = if yy_scaled < 16 { yy_scaled + 1 } else { 8 };
-                    let dy = (dy_scaled * row_scale).min(h - yy).max(1);
-                    // Reveal target rows from the top of this column...
+                    let dy = if h > 200 {
+                        let yy_scaled = yy / row_scale;
+                        let dy_scaled = if yy_scaled < 16 { yy_scaled + 1 } else { 8 };
+                        (dy_scaled * row_scale).min(h - yy).max(1)
+                    } else {
+                        // Exact f_wipe.c `wipe_doMelt` step.
+                        let dy = if yy < 16 { yy + 1 } else { 8 };
+                        if yy + dy >= h { h - yy } else { dy }
+                    };
+                    let x = i * 2;
+                    let has_pair = x + 1 < w;
+                    // Reveal target pair rows from the top of this column...
                     for row in yy..yy + dy {
-                        let idx = row * w + i;
-                        self.buffer[idx] = self.target[idx];
+                        let idx = row * w + x;
+                        let target0 = self.target[idx];
+                        self.buffer[idx] = target0;
+                        if has_pair {
+                            let target1 = self.target[idx + 1];
+                            self.buffer[idx + 1] = target1;
+                        }
                     }
                     let new_y = yy + dy;
-                    // ...and scroll the old screen down below the melt so
-                    // the remaining rows keep showing the previous screen
+                    // ...and scroll old start pair rows down below the melt
+                    // so the remainder keeps showing the previous screen
                     // shifted by `new_y` (f_wipe.c `wipe_doMelt`).
                     for row in new_y..h {
-                        let dst = row * w + i;
-                        let src = (row - new_y) * w + i;
-                        self.buffer[dst] = self.start[src];
+                        let dst = row * w + x;
+                        let src = (row - new_y) * w + x;
+                        let start0 = self.start[src];
+                        self.buffer[dst] = start0;
+                        if has_pair {
+                            let start1 = self.start[src + 1];
+                            self.buffer[dst + 1] = start1;
+                        }
                     }
                     self.column_y[i] = new_y as i32;
                     any_work = true;
@@ -992,7 +1089,7 @@ impl FinaleState {
             }
             self.cast_state = info.see_state;
             self.cast_frames = 0;
-        } else if self.cast_state == doom_core::info::S_PLAY_ATK1 {
+        } else if self.cast_state == S_PLAY_ATK1 {
             // "Oh, gross hack!" -- player attack state jumps back to see.
             self.cast_attacking = false;
             self.cast_frames = 0;
@@ -1000,6 +1097,12 @@ impl FinaleState {
         } else {
             self.cast_state = cur.next_state;
             self.cast_frames += 1;
+            // Sound hacks (`F_CastTicker` switch on the new state).  Not
+            // played for actor switches, the player attack stop branch, or
+            // death/see transitions outside this normal advance branch.
+            if let Some(attack_sfx) = cast_attack_sound(self.cast_state) {
+                sfx = Some(attack_sfx);
+            }
         }
 
         if self.cast_frames == 12 {
@@ -1035,6 +1138,32 @@ impl FinaleState {
         }
         sfx
     }
+}
+
+/// Sound hack table from `F_CastTicker` (`f_finale.c`): the sound played
+/// when the cast advances into `state`.
+pub fn cast_attack_sound(state: StateId) -> Option<SfxId> {
+    let sfx = match state {
+        S_PLAY_ATK1 => SFX_DSHTGN,
+        S_POSS_ATK2 => SFX_PISTOL,
+        S_SPOS_ATK2 => SFX_SHOTGN,
+        S_VILE_ATK2 => SFX_VILATK,
+        S_SKEL_FIST2 => SFX_SKESWG,
+        S_SKEL_FIST4 => SFX_SKEPCH,
+        S_SKEL_MISS2 => SFX_SKEATK,
+        S_FATT_ATK8 | S_FATT_ATK5 | S_FATT_ATK2 => SFX_FIRSHT,
+        S_CPOS_ATK2 | S_CPOS_ATK3 | S_CPOS_ATK4 => SFX_SHOTGN,
+        S_TROO_ATK3 => SFX_CLAW,
+        S_SARG_ATK2 => SFX_SGTATK,
+        S_BOSS_ATK2 | S_BOS2_ATK2 | S_HEAD_ATK2 => SFX_FIRSHT,
+        S_SKULL_ATK2 => SFX_SKLATK,
+        S_SPID_ATK2 | S_SPID_ATK3 => SFX_SHOTGN,
+        S_BSPI_ATK2 => SFX_PLASMA,
+        S_CYBER_ATK2 | S_CYBER_ATK4 | S_CYBER_ATK6 => SFX_RLAUNC,
+        S_PAIN_ATK3 => SFX_SKLATK,
+        _ => return None,
+    };
+    Some(sfx)
 }
 
 // Finale texts (d_englsh.h).
@@ -1472,9 +1601,11 @@ fn finale_flat_name(episode: i32, map: i32, mode: GameMode) -> &'static str {
 }
 
 /// Advance finale text reveal / stage transition (one 35 Hz tic).  This is
-/// the stand-alone helper; `UiState::tick` additionally drives music wipes,
-/// commercial button skipping and cast sound effects.
-pub fn tick_finale(finale: &mut FinaleState, state: &GameState) {
+/// the stand-alone helper; `UiState::tick` additionally drives music wipes
+/// and commercial button skipping.  Returns the cast see/attack sound when
+/// `FinaleState::tick_cast` produces one (callers that own a sound queue
+/// should play it); text/art stages return `None`.
+pub fn tick_finale(finale: &mut FinaleState, state: &GameState) -> Option<SfxId> {
     if finale.episode == 0 {
         let (ep, map) = current_episode_map(state);
         finale.episode = ep;
@@ -1482,18 +1613,18 @@ pub fn tick_finale(finale: &mut FinaleState, state: &GameState) {
     }
     finale.count = finale.count.wrapping_add(1);
     if finale.stage == FINALE_STAGE_CAST {
-        let _ = finale.tick_cast();
-        return;
+        return finale.tick_cast();
     }
     if state.game_mode.is_commercial() {
         // Commercial finale stays on the text stage until skipped by input.
-        return;
+        return None;
     }
     let text = finale_text(finale.episode, finale.map, state.game_mode);
     if finale.stage == 0 && finale.count > (text.len() as i32) * TEXTSPEED + TEXTWAIT {
         finale.count = 0;
         finale.stage = FINALE_STAGE_ART;
     }
+    None
 }
 
 fn current_episode_map(state: &GameState) -> (i32, i32) {
@@ -2297,13 +2428,59 @@ pub fn draw_status_bar_at(
     draw_status_bar_with(fb, state, resources, &mut cache, x, y);
 }
 
+impl UiFont {
+    /// Exact `HUlib_drawTextLine`: uppercase glyphs, 4px advance for spaces /
+    /// out-of-range bytes, stop before a glyph that would cross x=320, and
+    /// optionally draw the `_` input cursor.
+    fn draw_hu_text_line(
+        &self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        bytes: &[u8],
+        drawcursor: bool,
+    ) {
+        let mut cx = x;
+        for &b in bytes {
+            let c = b.to_ascii_uppercase();
+            if c != b' ' && (HU_FONTSTART..=HU_FONTEND).contains(&c) {
+                if let Some(patch) = self.glyph_for(c) {
+                    let w = patch.width as i32;
+                    if cx + w > SCREENWIDTH as i32 {
+                        break;
+                    }
+                    draw_glyph(fb, patch, cx, y, 1, None);
+                    cx += w;
+                } else {
+                    cx += CHAR_ADVANCE_SPACE;
+                    if cx >= SCREENWIDTH as i32 {
+                        break;
+                    }
+                }
+            } else {
+                cx += CHAR_ADVANCE_SPACE;
+                if cx >= SCREENWIDTH as i32 {
+                    break;
+                }
+            }
+        }
+        if drawcursor {
+            let w = self.glyph_width(b'_');
+            if cx + w <= SCREENWIDTH as i32
+                && let Some(patch) = self.glyph_for(b'_')
+            {
+                draw_glyph(fb, patch, cx, y, 1, None);
+            }
+        }
+    }
+}
+
 fn draw_messages_with(fb: &mut Framebuffer, text: &str, font: &UiFont) {
     if text.is_empty() {
         return;
     }
-    // HU_Drawer draws messages from the top-left corner.  Wrap long cheat /
-    // pickup strings within the logical screen width.
-    font.draw_text_wrapped(fb, 0, 0, SCREENWIDTH as i32 - 4, text, None);
+    // HU_Drawer draws SText lines from the top-left corner, clipped at 320.
+    font.draw_hu_text_line(fb, 0, 0, text.as_bytes(), false);
 }
 
 /// Draw the console player's pending message near the top-left (standalone
@@ -3743,6 +3920,12 @@ pub struct UiState {
     patches: PatchCache,
     current_message: Option<String>,
     message_tics: i32,
+    /// `HU_Ticker` message protection flags.
+    pub message_nottobefuckedwith: bool,
+    pub message_dontfuckwithme: bool,
+    last_message_line: String,
+    /// Multiplayer chat state (`hu_stuff.c`).
+    pub chat: ChatState,
     dialog: Option<UiDialog>,
     pending_action: UiAction,
     pending_sounds: Vec<SfxId>,
@@ -3821,6 +4004,10 @@ impl UiState {
             patches: PatchCache::new(),
             current_message: None,
             message_tics: 0,
+            message_nottobefuckedwith: false,
+            message_dontfuckwithme: false,
+            last_message_line: String::new(),
+            chat: ChatState::new(),
             dialog: None,
             pending_action: UiAction::None,
             pending_sounds: Vec::new(),
@@ -3944,6 +4131,34 @@ impl UiState {
         self.wipe_pending = false;
     }
 
+    /// Begin a logical/target wipe consuming `M_Random` like `f_wipe.c`
+    /// (`wipe_initMelt`); presentational high-res sizes still consume the
+    /// logical 320-width draw sequence.
+    pub fn start_wipe_with_rng(
+        &mut self,
+        prev: &Framebuffer,
+        target: &Framebuffer,
+        rng: &mut doom_core::rng::RandomState,
+    ) {
+        self.wipe.start_with_rng(prev, target, rng);
+        self.wipe_pending = false;
+    }
+
+    /// Same as [`UiState::start_external_wipe`] but with exact `M_Random`
+    /// consumption (`WipeState::start_buffers_with_rng`).
+    pub fn start_external_wipe_with_rng(
+        &mut self,
+        width: usize,
+        height: usize,
+        prev: &[u8],
+        target: &[u8],
+        rng: &mut doom_core::rng::RandomState,
+    ) {
+        self.wipe
+            .start_buffers_with_rng(width, height, prev, target, rng);
+        self.wipe_pending = false;
+    }
+
     /// Release held automap-pan/input directions (key up / focus loss).
     pub fn handle_key_release(&mut self, key: KeyInput) {
         match key {
@@ -3996,8 +4211,204 @@ impl UiState {
     }
 
     pub fn show_message(&mut self, text: &str) {
-        self.current_message = Some(text.to_string());
+        let line = chat::stext_line(None, text);
+        self.last_message_line = line.clone();
+        self.current_message = Some(line);
         self.message_tics = MSG_TIMEOUT;
+    }
+
+    /// `HU_Ticker` local-message display (`HUlib_addMessageToSText` for a
+    /// single-line SText widget, capped at 80 bytes, timed for
+    /// `HU_MSGTIMEOUT`).
+    fn add_stext_message(&mut self, prefix: Option<&str>, msg: &str) {
+        let line = chat::stext_line(prefix, msg);
+        self.last_message_line = line.clone();
+        self.current_message = Some(line);
+        self.message_tics = HU_MSGTIMEOUT;
+    }
+
+    fn add_stext_line(&mut self, line: String) {
+        self.last_message_line = line.clone();
+        self.current_message = Some(line);
+        self.message_tics = HU_MSGTIMEOUT;
+    }
+
+    fn refresh_stext_message(&mut self) {
+        if !self.last_message_line.is_empty() {
+            self.current_message = Some(self.last_message_line.clone());
+        }
+        self.message_tics = HU_MSGTIMEOUT;
+    }
+
+    /// True while the local chat input line is open (`chat_on`).
+    pub fn chat_open(&self) -> bool {
+        self.chat.chat_on
+    }
+
+    /// `HU_dequeueChatChar`: next queued chat byte for `G_BuildTiccmd`
+    /// (`ticcmd.chat_char`), or 0 when empty.
+    pub fn chat_dequeue_char(&mut self) -> u8 {
+        self.chat.dequeue_char()
+    }
+
+    /// Queue a chat byte as if produced locally (`HU_queueChatChar`);
+    /// overflow sets the console player's message to `[Message unsent]`.
+    pub fn chat_queue_char(&mut self, state: &mut GameState, c: u8) {
+        self.push_chat_char(state, c);
+    }
+
+    fn push_chat_char(&mut self, state: &mut GameState, c: u8) {
+        if !self.chat.queue_char(c) {
+            let cp = state.console_player.min(MAXPLAYERS - 1);
+            state.players[cp].message = Some(HUSTR_MSGU.to_string());
+        }
+    }
+
+    /// Replace all ten chat macros (config / `chat_macros[]`).
+    pub fn set_chat_macros<T: Into<String>>(&mut self, macros: [T; 10]) {
+        self.chat.set_macros(macros);
+    }
+
+    /// Replace one chat macro (`0..=9`, Alt+digit while chat is open).
+    pub fn set_chat_macro(&mut self, index: usize, text: impl Into<String>) {
+        self.chat.set_macro(index, text);
+    }
+
+    pub fn chat_macros(&self) -> &[String; 10] {
+        self.chat.macros()
+    }
+
+    /// Local chat input line text (without a cursor).
+    pub fn chat_input_text(&self) -> &str {
+        self.chat.buffer.text()
+    }
+
+    pub fn chat_lastmessage(&self) -> &str {
+        &self.chat.lastmessage
+    }
+
+    /// `HU_Responder` key-down.  `key` is a Doom key code (`KEY_*`/ASCII,
+    /// letters lowercase from the platform translator); `shift`/`alt` are
+    /// the live modifier states and are OR'd with modifiers tracked by
+    /// `chat_key_down`/`chat_key_up` for KEY_RSHIFT/KEY_RALT (0xb6/0xb8).
+    /// Returns true when the key was eaten by chat and must not reach
+    /// `UiState::handle_key` or gameplay bindings.  Non-Level screens and
+    /// modifier keys always return false.  Escape closes an open chat line
+    /// and returns false (C `HU_Responder`/`HUlib_keyInIText` semantics).
+    pub fn chat_key_down(
+        &mut self,
+        state: &mut GameState,
+        key: u8,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
+        if key == KEY_RSHIFT {
+            self.chat.shift_down = true;
+            return false;
+        }
+        if key == KEY_RALT || key == KEY_LALT {
+            self.chat.alt_down = true;
+            return false;
+        }
+        let shift = shift || self.chat.shift_down;
+        let alt = alt || self.chat.alt_down;
+        if self.screen != GameScreen::Level {
+            return false;
+        }
+        self.chat_responder(state, key, shift, alt)
+    }
+
+    /// Release modifier tracking for `HU_Responder`'s `shiftdown`/`altdown`.
+    /// Always returns false (key-up events are never eaten by C chat).
+    pub fn chat_key_up(&mut self, key: u8) -> bool {
+        if key == KEY_RSHIFT {
+            self.chat.shift_down = false;
+        }
+        if key == KEY_RALT || key == KEY_LALT {
+            self.chat.alt_down = false;
+        }
+        false
+    }
+
+    /// Drop tracked shift/alt state (focus loss / input reset).
+    pub fn chat_clear_modifiers(&mut self) {
+        self.chat.shift_down = false;
+        self.chat.alt_down = false;
+    }
+
+    fn chat_responder(&mut self, state: &mut GameState, key: u8, shift: bool, alt: bool) -> bool {
+        let console = state.console_player.min(MAXPLAYERS - 1);
+        if !self.chat.chat_on {
+            if key == KEY_ENTER {
+                // HU_MSGREFRESH: show/refresh the last SText line.
+                self.refresh_stext_message();
+                return true;
+            }
+            if state.netgame && key.eq_ignore_ascii_case(&HU_INPUTTOGGLE) {
+                self.chat.chat_on = true;
+                self.chat.buffer.reset();
+                self.push_chat_char(state, HU_BROADCAST);
+                return true;
+            }
+            if state.netgame && state.player_in_game.iter().filter(|&&on| on).count() > 2 {
+                for i in 0..MAXPLAYERS {
+                    if !key.eq_ignore_ascii_case(&DESTINATION_KEYS[i]) {
+                        continue;
+                    }
+                    if state.player_in_game[i] && i != console {
+                        self.chat.chat_on = true;
+                        self.chat.buffer.reset();
+                        self.push_chat_char(state, (i as u8) + 1);
+                        return true;
+                    } else if i == console {
+                        self.chat.num_nobrainers = self.chat.num_nobrainers.wrapping_add(1);
+                        let msg = chat::talk_to_self_message(self.chat.num_nobrainers);
+                        state.players[console].message = Some(msg.to_string());
+                    }
+                    break;
+                }
+            }
+            return false;
+        }
+
+        // chat_on
+        if alt {
+            if !key.is_ascii_digit() {
+                return false;
+            }
+            let idx = usize::from(key - b'0');
+            let macromessage = self.chat.macros[idx].clone();
+            // Kill last message with Enter, send macro bytes, finish Enter.
+            self.push_chat_char(state, KEY_ENTER);
+            for b in macromessage.bytes() {
+                self.push_chat_char(state, b);
+            }
+            self.push_chat_char(state, KEY_ENTER);
+            self.chat.chat_on = false;
+            self.chat.lastmessage = macromessage.clone();
+            state.players[console].message = Some(macromessage);
+            return true;
+        }
+
+        let mut c = key;
+        if shift || c.is_ascii_lowercase() {
+            c = chat::shiftxform_char(c);
+        }
+        let eatkey = self.chat.buffer.key_in(c);
+        if eatkey {
+            self.push_chat_char(state, c);
+        }
+        if c == KEY_ENTER {
+            self.chat.chat_on = false;
+            if !self.chat.buffer.is_empty() {
+                let msg = self.chat.buffer.text().to_string();
+                self.chat.lastmessage = msg.clone();
+                state.players[console].message = Some(msg);
+            }
+        } else if c == KEY_ESCAPE {
+            self.chat.chat_on = false;
+        }
+        eatkey
     }
 
     fn save_text_width(&self, text: &str) -> i32 {
@@ -4253,6 +4664,8 @@ impl UiState {
             GameScreen::Level => {
                 self.automap_active = false;
                 self.level_exit_handled = false;
+                // P_SetupLevel -> HU_Start: close chat and reset input lines.
+                self.chat.reset_for_level();
             }
             GameScreen::Intermission => {
                 self.automap_active = false;
@@ -5409,19 +5822,51 @@ impl UiState {
             self.skull_anim_counter = 8;
         }
 
-        // Message timeout and pickup message capture (`HU_Ticker`).
-        if self.message_tics > 0 {
-            self.message_tics -= 1;
-            if self.message_tics == 0 {
-                self.current_message = None;
+        // `HU_Ticker` runs only in GS_LEVEL (G_Ticker's GS_LEVEL case).
+        if self.screen == GameScreen::Level {
+            // Tick down message counter if a message is up.
+            if self.message_tics > 0 {
+                self.message_tics -= 1;
+                if self.message_tics == 0 {
+                    self.current_message = None;
+                    self.message_nottobefuckedwith = false;
+                }
             }
-        }
-        if self.screen == GameScreen::Level && self.show_messages {
             let cp = state.console_player.min(MAXPLAYERS - 1);
-            let msg = state.players[cp].message.take();
-            if let Some(msg) = msg.filter(|m| !m.is_empty()) {
-                self.current_message = Some(msg);
-                self.message_tics = MSG_TIMEOUT;
+            let can_capture = (self.show_messages || self.message_dontfuckwithme)
+                && state.players[cp]
+                    .message
+                    .as_ref()
+                    .is_some_and(|m| !m.is_empty())
+                && (!self.message_nottobefuckedwith || self.message_dontfuckwithme);
+            if can_capture && let Some(msg) = state.players[cp].message.take() {
+                self.add_stext_message(None, &msg);
+                self.message_nottobefuckedwith = self.message_dontfuckwithme;
+                self.message_dontfuckwithme = false;
+            }
+
+            // Check for incoming chat characters (`HU_Ticker`, netgame only).
+            if state.netgame {
+                for i in 0..MAXPLAYERS {
+                    if !state.player_in_game[i] || i == cp {
+                        continue;
+                    }
+                    let c = state.players[i].cmd.chat_char;
+                    if c == 0 {
+                        continue;
+                    }
+                    if let Some(received) = self.chat.process_remote_char(i, cp, c) {
+                        self.add_stext_line(received.line);
+                        self.message_nottobefuckedwith = true;
+                        let sfx = if state.game_mode == GameMode::Commercial {
+                            SFX_RADIO
+                        } else {
+                            SFX_TINK
+                        };
+                        self.queue_sound(sfx);
+                    }
+                    state.players[i].cmd.chat_char = 0;
+                }
             }
         }
 
@@ -5494,9 +5939,12 @@ impl UiState {
     }
 
     /// Advance the current finale state (also available as the free
-    /// [`tick_finale`] function).
+    /// [`tick_finale`] function).  Cast attack/see sounds are queued for the
+    /// app's pending-sound drain.
     pub fn tick_finale(&mut self, state: &GameState) {
-        tick_finale(&mut self.finale, state);
+        if let Some(sfx) = tick_finale(&mut self.finale, state) {
+            self.queue_sound(sfx);
+        }
     }
 
     pub fn start_wipe(&mut self, prev: &Framebuffer, target: &Framebuffer) {
@@ -5756,7 +6204,7 @@ impl UiState {
                 }
                 let cp = state.console_player.min(MAXPLAYERS - 1);
                 let msg = self.current_message.clone().or_else(|| {
-                    if self.show_messages {
+                    if self.show_messages && !self.message_nottobefuckedwith {
                         state.players[cp].message.clone()
                     } else {
                         None
@@ -5767,6 +6215,14 @@ impl UiState {
                         .font
                         .get_or_insert_with(|| UiFont::from_resources(resources));
                     draw_messages_with(fb, &msg, font);
+                }
+                if self.chat.chat_on {
+                    // HUlib_drawIText: `(HU_INPUTX, HU_INPUTY)` with cursor.
+                    let bytes = self.chat.buffer.as_bytes().to_vec();
+                    let font = self
+                        .font
+                        .get_or_insert_with(|| UiFont::from_resources(resources));
+                    font.draw_hu_text_line(fb, HU_INPUTX, HU_INPUTY, &bytes, true);
                 }
                 if self.screenblocks != 11 || self.automap_active {
                     draw_status_bar_with(fb, state, resources, &mut self.patches, 0, SBAR_Y);
@@ -5852,6 +6308,7 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::KEY_BACKSPACE;
     use std::env;
     use std::path::{Path, PathBuf};
 
@@ -6261,7 +6718,7 @@ mod tests {
         assert!(fin_fb.pixels.iter().any(|&p| p != 0));
         let mut guard = 0;
         while finale.stage == 0 && guard < 5000 {
-            tick_finale(&mut finale, &state);
+            let _ = tick_finale(&mut finale, &state);
             guard += 1;
         }
         assert_eq!(finale.stage, 1);
@@ -7887,5 +8344,834 @@ mod tests {
         assert!(fb_title.pixels.iter().any(|&p| p != 0));
         assert!(fb_credit.pixels.iter().any(|&p| p != 0));
         assert_ne!(fb_title.pixels, fb_credit.pixels);
+    }
+
+    // -----------------------------------------------------------------------
+    // M7: C-exact melt wipe, cast attack sounds, chat
+    // -----------------------------------------------------------------------
+
+    fn c_melt_init(
+        prev: &[u8],
+        target: &[u8],
+        width: usize,
+        height: usize,
+        rng: &mut doom_core::rng::RandomState,
+    ) -> (Vec<i32>, Vec<u16>, Vec<u16>) {
+        let half = width / 2;
+        let mut y = vec![0i32; width];
+        y[0] = -(rng.m_random() % 16);
+        for i in 1..width {
+            let r = (rng.m_random() % 3) - 1;
+            y[i] = y[i - 1] + r;
+            if y[i] > 0 {
+                y[i] = 0;
+            } else if y[i] == -16 {
+                y[i] = -15;
+            }
+        }
+        let mut start_col = vec![0u16; half * height];
+        let mut end_col = vec![0u16; half * height];
+        for row in 0..height {
+            for x in 0..half {
+                let idx = row * width + x * 2;
+                start_col[x * height + row] = u16::from_le_bytes([prev[idx], prev[idx + 1]]);
+                end_col[x * height + row] = u16::from_le_bytes([target[idx], target[idx + 1]]);
+            }
+        }
+        (y, start_col, end_col)
+    }
+
+    fn c_melt_screen_bytes(scr: &[u16], width: usize, height: usize) -> Vec<u8> {
+        let half = width / 2;
+        let mut out = vec![0u8; width * height];
+        for row in 0..height {
+            for x in 0..half {
+                let idx = row * width + x * 2;
+                let pair = scr[row * half + x].to_le_bytes();
+                out[idx] = pair[0];
+                out[idx + 1] = pair[1];
+            }
+        }
+        out
+    }
+
+    fn c_melt_step(
+        y: &mut [i32],
+        start_col: &[u16],
+        end_col: &[u16],
+        scr: &mut [u16],
+        width: usize,
+        height: usize,
+    ) -> bool {
+        let half = width / 2;
+        let mut done = true;
+        for i in 0..half {
+            if y[i] < 0 {
+                y[i] += 1;
+                done = false;
+            } else if (y[i] as usize) < height {
+                let yy = y[i] as usize;
+                let mut dy = if y[i] < 16 { y[i] + 1 } else { 8 };
+                if yy + dy as usize >= height {
+                    dy = (height - yy) as i32;
+                }
+                for j in 0..dy as usize {
+                    scr[(yy + j) * half + i] = end_col[i * height + yy + j];
+                }
+                y[i] += dy;
+                let new_y = y[i] as usize;
+                for j in 0..height - new_y {
+                    scr[(new_y + j) * half + i] = start_col[i * height + j];
+                }
+                done = false;
+            }
+        }
+        done
+    }
+
+    #[test]
+    fn wipe_320x200_matches_c_reference_and_consumes_320_m_random_draws() {
+        let width = 320usize;
+        let height = 200usize;
+        let mut prev = Framebuffer::new(width, height);
+        let mut target = Framebuffer::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                prev.pixels[idx] = ((x * 7 + y * 13 + 11) & 0xff) as u8;
+                target.pixels[idx] = ((x * 3 + y * 5 + 91) & 0xff) as u8;
+            }
+        }
+        let mut rng = doom_core::rng::RandomState::new();
+        for _ in 0..7 {
+            let _ = rng.m_random();
+        }
+        let start_index = rng.rnd_index();
+        let mut ref_rng = rng;
+        let mut wipe = WipeState::new();
+        wipe.start_with_rng(&prev, &target, &mut rng);
+        let mut expected_rng = ref_rng;
+        for _ in 0..320 {
+            let _ = expected_rng.m_random();
+        }
+        assert_eq!(rng.rnd_index(), expected_rng.rnd_index());
+        assert_eq!(rng.rnd_index(), start_index.wrapping_add(320u16 as u8));
+        assert_eq!(
+            rng.rnd_index(),
+            start_index.wrapping_add(64),
+            "320 mod 256 = 64; wrong C wipe draw count"
+        );
+        assert_eq!(rng, expected_rng);
+
+        let (mut y, start_col, end_col) =
+            c_melt_init(&prev.pixels, &target.pixels, width, height, &mut ref_rng);
+        assert_eq!(ref_rng, expected_rng);
+        let half = width / 2;
+        let mut scr = vec![0u16; half * height];
+        for row in 0..height {
+            for x in 0..half {
+                let idx = row * width + x * 2;
+                scr[row * half + x] = u16::from_le_bytes([prev.pixels[idx], prev.pixels[idx + 1]]);
+            }
+        }
+        assert_eq!(wipe.buffer(), prev.pixels.as_slice());
+        assert!(!wipe.step(0));
+        assert_eq!(wipe.buffer(), prev.pixels.as_slice());
+
+        let mut ticks = 0;
+        loop {
+            let ref_done = c_melt_step(&mut y, &start_col, &end_col, &mut scr, width, height);
+            let wipe_done = wipe.step(1);
+            ticks += 1;
+            assert_eq!(wipe_done, ref_done, "done mismatch at tick {ticks}");
+            assert_eq!(
+                wipe.buffer(),
+                c_melt_screen_bytes(&scr, width, height).as_slice(),
+                "buffer mismatch at tick {ticks}"
+            );
+            if ref_done {
+                break;
+            }
+            assert!(ticks < 200, "C wipe did not finish");
+        }
+        assert!(wipe.is_done());
+        assert!(!wipe.is_active());
+        assert_eq!(wipe.buffer(), target.pixels.as_slice());
+        assert_eq!(wipe.ticks_elapsed() as i32, ticks);
+    }
+
+    #[test]
+    fn wipe_high_res_uses_logical_320_rng_draws_and_finishes() {
+        let width = 1280usize;
+        let height = 720usize;
+        let mut prev = Framebuffer::new(width, height);
+        let mut target = Framebuffer::new(width, height);
+        prev.fill_rect(0, 0, width as i32, height as i32, 3);
+        target.fill_rect(0, 0, width as i32, height as i32, 9);
+        let mut rng = doom_core::rng::RandomState::new();
+        let mut wipe = WipeState::new();
+        wipe.start_with_rng(&prev, &target, &mut rng);
+        let mut expected = doom_core::rng::RandomState::new();
+        for _ in 0..320 {
+            let _ = expected.m_random();
+        }
+        assert_eq!(rng, expected);
+        assert_eq!(rng.rnd_index(), 64);
+        let mut ticks = 0;
+        while !wipe.step(1) {
+            ticks += 1;
+            assert!(ticks < 300, "high-res wipe took too long");
+        }
+        assert_eq!(wipe.buffer(), target.pixels.as_slice());
+
+        // Raw-buffer entry point consumes the same logical-width draws.
+        let mut rng2 = doom_core::rng::RandomState::new();
+        let mut wipe2 = WipeState::new();
+        wipe2.start_buffers_with_rng(width, height, &prev.pixels, &target.pixels, &mut rng2);
+        assert_eq!(rng2.rnd_index(), 64);
+        while !wipe2.step(1) {}
+        assert_eq!(wipe2.buffer(), target.pixels.as_slice());
+    }
+
+    fn predecessor_state(target: StateId) -> Option<StateId> {
+        (0..STATES.len() as StateId).find(|&s| {
+            let st = STATES[s];
+            s != S_PLAY_ATK1 && s != S_NULL && st.tics != -1 && st.next_state == target
+        })
+    }
+
+    #[test]
+    fn cast_attack_sound_table_matches_c() {
+        let cases: &[(StateId, SfxId)] = &[
+            (S_PLAY_ATK1, SFX_DSHTGN),
+            (S_POSS_ATK2, SFX_PISTOL),
+            (S_SPOS_ATK2, SFX_SHOTGN),
+            (S_VILE_ATK2, SFX_VILATK),
+            (S_SKEL_FIST2, SFX_SKESWG),
+            (S_SKEL_FIST4, SFX_SKEPCH),
+            (S_SKEL_MISS2, SFX_SKEATK),
+            (S_FATT_ATK8, SFX_FIRSHT),
+            (S_FATT_ATK5, SFX_FIRSHT),
+            (S_FATT_ATK2, SFX_FIRSHT),
+            (S_CPOS_ATK2, SFX_SHOTGN),
+            (S_CPOS_ATK3, SFX_SHOTGN),
+            (S_CPOS_ATK4, SFX_SHOTGN),
+            (S_TROO_ATK3, SFX_CLAW),
+            (S_SARG_ATK2, SFX_SGTATK),
+            (S_BOSS_ATK2, SFX_FIRSHT),
+            (S_BOS2_ATK2, SFX_FIRSHT),
+            (S_HEAD_ATK2, SFX_FIRSHT),
+            (S_SKULL_ATK2, SFX_SKLATK),
+            (S_SPID_ATK2, SFX_SHOTGN),
+            (S_SPID_ATK3, SFX_SHOTGN),
+            (S_BSPI_ATK2, SFX_PLASMA),
+            (S_CYBER_ATK2, SFX_RLAUNC),
+            (S_CYBER_ATK4, SFX_RLAUNC),
+            (S_CYBER_ATK6, SFX_RLAUNC),
+            (S_PAIN_ATK3, SFX_SKLATK),
+        ];
+        for &(state, sfx) in cases {
+            assert_eq!(cast_attack_sound(state), Some(sfx), "state {state}");
+        }
+        assert_eq!(cast_attack_sound(S_NULL), None);
+        assert_eq!(cast_attack_sound(doom_core::info::S_PLAY_RUN1), None);
+    }
+
+    #[test]
+    fn cast_ticker_plays_attack_sounds_only_on_normal_advances() {
+        let cases: &[(StateId, SfxId)] = &[
+            (S_PLAY_ATK1, SFX_DSHTGN),
+            (S_POSS_ATK2, SFX_PISTOL),
+            (S_SPOS_ATK2, SFX_SHOTGN),
+            (S_VILE_ATK2, SFX_VILATK),
+            (S_SKEL_FIST2, SFX_SKESWG),
+            (S_SKEL_FIST4, SFX_SKEPCH),
+            (S_SKEL_MISS2, SFX_SKEATK),
+            (S_FATT_ATK8, SFX_FIRSHT),
+            (S_FATT_ATK5, SFX_FIRSHT),
+            (S_FATT_ATK2, SFX_FIRSHT),
+            (S_CPOS_ATK2, SFX_SHOTGN),
+            (S_CPOS_ATK3, SFX_SHOTGN),
+            (S_CPOS_ATK4, SFX_SHOTGN),
+            (S_TROO_ATK3, SFX_CLAW),
+            (S_SARG_ATK2, SFX_SGTATK),
+            (S_BOSS_ATK2, SFX_FIRSHT),
+            (S_BOS2_ATK2, SFX_FIRSHT),
+            (S_HEAD_ATK2, SFX_FIRSHT),
+            (S_SKULL_ATK2, SFX_SKLATK),
+            (S_SPID_ATK2, SFX_SHOTGN),
+            (S_SPID_ATK3, SFX_SHOTGN),
+            (S_BSPI_ATK2, SFX_PLASMA),
+            (S_CYBER_ATK2, SFX_RLAUNC),
+            (S_CYBER_ATK4, SFX_RLAUNC),
+            (S_CYBER_ATK6, SFX_RLAUNC),
+            (S_PAIN_ATK3, SFX_SKLATK),
+        ];
+        for &(target, expected) in cases {
+            let prev = predecessor_state(target)
+                .unwrap_or_else(|| panic!("no predecessor state for {target}"));
+            let mut finale = FinaleState::new(1, 30);
+            finale.start_cast();
+            finale.cast_frames = 0;
+            finale.cast_attacking = false;
+            finale.cast_death = false;
+            finale.cast_state = prev;
+            finale.cast_tics = 1;
+            let sfx = finale.tick_cast();
+            assert_eq!(finale.cast_state, target, "target {target}");
+            assert_eq!(sfx, Some(expected), "target {target}");
+        }
+
+        // S_PLAY_ATK1 stopattack branch does not emit its attack sound.
+        let mut finale = FinaleState::new(1, 30);
+        finale.start_cast();
+        let actor_see = MOBJ_INFO[finale.cast_type()].see_state;
+        finale.cast_state = S_PLAY_ATK1;
+        finale.cast_tics = 1;
+        finale.cast_frames = 5;
+        assert_eq!(finale.tick_cast(), None);
+        assert_eq!(finale.cast_state, actor_see);
+        assert_eq!(finale.cast_frames, 0);
+
+        // Switching actors plays the next actor's see sound, not an attack
+        // sound from the table.
+        let mut finale = FinaleState::new(1, 30);
+        finale.start_cast();
+        finale.cast_num = 0;
+        finale.cast_state = S_NULL; // tics == -1 / nextstate == S_NULL
+        finale.cast_tics = 1;
+        let next_num = 1usize % CAST_ORDER.len();
+        let expected_see = MOBJ_INFO[CAST_ORDER[next_num].1].see_sound;
+        assert_ne!(expected_see, 0);
+        assert_eq!(finale.tick_cast(), Some(expected_see));
+        assert_eq!(finale.cast_num, next_num);
+
+        // Free tick_finale surfaces cast sounds; UiState::tick_finale queues.
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let state = fresh_state(&wad, GameMode::Commercial);
+        let prev = predecessor_state(S_POSS_ATK2).expect("predecessor");
+        let setup = || {
+            let mut f = FinaleState::new(1, 30);
+            f.start_cast();
+            f.cast_frames = 0;
+            f.cast_attacking = false;
+            f.cast_death = false;
+            f.cast_state = prev;
+            f.cast_tics = 1;
+            f
+        };
+        let mut f = setup();
+        assert_eq!(tick_finale(&mut f, &state), Some(SFX_PISTOL));
+        let mut state = setup_state_for_finale(&wad);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Finale);
+        ui.finale = setup();
+        let _ = ui.take_sounds();
+        ui.tick_finale(&state);
+        assert!(ui.take_sounds().contains(&SFX_PISTOL));
+
+        // Through UiState::tick (GS_FINALE cast ticker): queued sound and
+        // M_Random consumption once the app plays pending UI sounds.
+        ui.finale = setup();
+        let _ = ui.take_sounds();
+        let before = state.rng.rnd_index();
+        ui.tick(&mut state);
+        let sounds = ui.take_sounds();
+        assert!(sounds.contains(&SFX_PISTOL));
+        assert_eq!(state.rng.rnd_index(), before);
+        for sfx in sounds {
+            state.start_sound(None, sfx);
+        }
+        assert_eq!(state.rng.rnd_index(), before.wrapping_add(1));
+    }
+
+    fn setup_state_for_finale(wad: &WadDirectory) -> GameState {
+        fresh_state(wad, GameMode::Commercial)
+    }
+
+    fn active_chat_state(wad: &WadDirectory, mode: GameMode) -> GameState {
+        let mut state = fresh_state(wad, mode);
+        state.netgame = true;
+        state.player_in_game = [true, true, false, false];
+        state
+    }
+
+    fn feed_remote_chat(ui: &mut UiState, state: &mut GameState, player: usize, c: u8) {
+        state.players[player].cmd.chat_char = c;
+        ui.tick(state);
+        if c != 0 && state.player_in_game[player] {
+            assert_eq!(state.players[player].cmd.chat_char, 0);
+        }
+    }
+
+    fn drain_queue(ui: &mut UiState) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let c = ui.chat_dequeue_char();
+            if c == 0 {
+                break;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn chat_key_editing_limits_shift_and_minus_equals() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        let blocks = ui.screenblocks;
+        // Enter with no message is eaten (message refresh).
+        assert!(ui.chat_key_down(&mut state, KEY_ENTER, false, false));
+        assert!(!ui.chat_open());
+
+        // `t` opens broadcast chat in a netgame and queues HU_BROADCAST.
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        assert!(ui.chat_open());
+        assert_eq!(drain_queue(&mut ui), vec![HU_BROADCAST]);
+
+        // Lowercase keys are shifted to uppercase; shiftxform handles symbols.
+        for ch in b"help" {
+            assert!(ui.chat_key_down(&mut state, *ch, false, false));
+        }
+        // '-' and '=' are typed, not screen-size changes.
+        assert!(ui.chat_key_down(&mut state, b'-', false, false));
+        assert!(ui.chat_key_down(&mut state, b'=', false, false));
+        assert!(ui.chat_key_down(&mut state, b'-', true, false)); // '_'
+        assert!(ui.chat_key_down(&mut state, b'=', true, false)); // '+'
+        assert!(ui.chat_key_down(&mut state, b'1', true, false)); // '!'
+        assert_eq!(ui.screenblocks, blocks);
+        assert_eq!(ui.chat_input_text(), "HELP-=_+!");
+        assert_eq!(drain_queue(&mut ui), b"HELP-=_+!".to_vec());
+        ui.handle_key_release(UiKey::Minus);
+
+        // Backspace edits locally and queues KEY_BACKSPACE.
+        assert!(ui.chat_key_down(&mut state, KEY_BACKSPACE, false, false));
+        assert_eq!(ui.chat_input_text(), "HELP-=_+");
+        assert_eq!(drain_queue(&mut ui), vec![KEY_BACKSPACE]);
+
+        // Keys outside 32..=95 (other than backspace/enter) are not eaten.
+        assert!(!ui.chat_key_down(&mut state, b'~', false, false));
+        assert!(!ui.chat_key_down(&mut state, 0xbb, false, false));
+        assert_eq!(ui.chat_input_text(), "HELP-=_+");
+
+        // 80-char cap: extra printable keys are still eaten and queued.
+        while ui.chat_input_text().len() < 80 {
+            assert!(ui.chat_key_down(&mut state, b'x', false, false));
+        }
+        assert_eq!(ui.chat_input_text().len(), 80);
+        let before = ui.chat_input_text().to_string();
+        assert!(ui.chat_key_down(&mut state, b'y', false, false));
+        assert_eq!(ui.chat_input_text(), before);
+        assert_eq!(drain_queue(&mut ui).last(), Some(&b'Y'));
+
+        // Enter sends: closes chat and sets the local player's message.
+        assert!(ui.chat_key_down(&mut state, KEY_ENTER, false, false));
+        assert!(!ui.chat_open());
+        assert_eq!(drain_queue(&mut ui), vec![KEY_ENTER]);
+        assert_eq!(state.players[0].message.as_deref(), Some(before.as_str()));
+        ui.tick(&mut state);
+        assert_eq!(ui.current_message(), Some(before.as_str()));
+
+        // Reopening resets the buffer; Escape closes without eating.
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        assert_eq!(ui.chat_input_text(), "");
+        assert!(ui.chat_key_down(&mut state, b'Q', false, false));
+        assert_eq!(ui.chat_input_text(), "Q");
+        assert!(!ui.chat_key_down(&mut state, KEY_ESCAPE, false, false));
+        assert!(!ui.chat_open());
+        // Escape was not queued; Enter afterward closes normally.
+        assert_eq!(drain_queue(&mut ui), vec![HU_BROADCAST, b'Q']);
+
+        // Shift tracking via key_down/key_up modifier events.
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        let _ = drain_queue(&mut ui);
+        assert!(!ui.chat_key_down(&mut state, KEY_RSHIFT, false, false));
+        assert!(ui.chat_key_down(&mut state, b'-', false, false));
+        assert_eq!(ui.chat_input_text(), "_");
+        assert!(!ui.chat_key_up(KEY_RSHIFT));
+        assert!(ui.chat_key_down(&mut state, b'-', false, false));
+        assert_eq!(ui.chat_input_text(), "_-");
+    }
+
+    #[test]
+    fn chat_macros_queue_enter_macro_enter_and_set_local_message() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        let _ = drain_queue(&mut ui);
+        // Typed text is discarded from the wire by Alt+digit? No: the macro
+        // queues ENTER first (which closes the peer's input), then the macro.
+        assert!(ui.chat_key_down(&mut state, b'j', false, false));
+        assert!(ui.chat_key_down(&mut state, b'4', false, true));
+        assert!(!ui.chat_open());
+        assert_eq!(ui.chat_lastmessage(), "Help!");
+        assert_eq!(state.players[0].message.as_deref(), Some("Help!"));
+        assert_eq!(
+            drain_queue(&mut ui),
+            vec![b'J', KEY_ENTER, b'H', b'e', b'l', b'p', b'!', KEY_ENTER]
+        );
+
+        // Alt+non-digit is ignored and leaves chat open.
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        let _ = drain_queue(&mut ui);
+        assert!(!ui.chat_key_down(&mut state, b'x', false, true));
+        assert!(ui.chat_open());
+
+        // Custom macros (config setter).
+        ui.set_chat_macros([
+            "ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE",
+        ]);
+        ui.set_chat_macro(2, "CUSTOM");
+        assert_eq!(ui.chat_macros()[0], "ZERO");
+        assert_eq!(ui.chat_macros()[2], "CUSTOM");
+        assert!(ui.chat_key_down(&mut state, b'0', false, true));
+        assert_eq!(ui.chat_lastmessage(), "ZERO");
+        assert_eq!(state.players[0].message.as_deref(), Some("ZERO"));
+        let q = drain_queue(&mut ui);
+        assert_eq!(q, vec![KEY_ENTER, b'Z', b'E', b'R', b'O', KEY_ENTER]);
+    }
+
+    #[test]
+    fn chat_talk_to_self_thresholds_and_destination_keys() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        state.player_in_game = [true, true, true, false];
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+
+        for n in 1..=35i32 {
+            assert!(!ui.chat_key_down(&mut state, b'g', false, false));
+            let expected = if n < 3 {
+                "You mumble to yourself"
+            } else if n < 6 {
+                "Who's there?"
+            } else if n < 9 {
+                "You scare yourself"
+            } else if n < 32 {
+                "You start to rave"
+            } else {
+                "You've lost it..."
+            };
+            assert_eq!(state.players[0].message.as_deref(), Some(expected), "n={n}");
+            state.players[0].message = None;
+            assert!(!ui.chat_open());
+        }
+        assert_eq!(ui.chat.num_nobrainers, 35);
+
+        // Active remote destination 'i' (player 1 -> dest 2) opens chat.
+        assert!(ui.chat_key_down(&mut state, b'i', false, false));
+        assert!(ui.chat_open());
+        assert_eq!(drain_queue(&mut ui), vec![2]);
+        assert!(!ui.chat_key_down(&mut state, KEY_ESCAPE, false, false));
+        assert!(!ui.chat_open());
+
+        // Inactive destination 'r' does nothing.
+        assert!(!ui.chat_key_down(&mut state, b'r', false, false));
+        assert!(!ui.chat_open());
+        assert!(drain_queue(&mut ui).is_empty());
+
+        // With only two active players destination keys do nothing, while
+        // 't' still broadcasts in a netgame.
+        state.player_in_game = [true, true, false, false];
+        assert!(!ui.chat_key_down(&mut state, b'i', false, false));
+        assert!(!ui.chat_open());
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        assert!(ui.chat_open());
+        assert_eq!(drain_queue(&mut ui), vec![HU_BROADCAST]);
+
+        // Not in a netgame: 't' is not a chat toggle.
+        state.netgame = false;
+        let mut sp_ui = UiState::new();
+        sp_ui.set_gamestate(GameScreen::Level);
+        assert!(!sp_ui.chat_key_down(&mut state, b't', false, false));
+        assert!(!sp_ui.chat_open());
+    }
+
+    #[test]
+    fn incoming_chat_broadcast_private_sounds_and_mprotect() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        // Commercial chat completion sound is SFX_RADIO and consumes one
+        // M_Random when the app drains UiState pending sounds.
+        let mut state = active_chat_state(&wad, GameMode::Commercial);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        let before = state.rng.rnd_index();
+        feed_remote_chat(&mut ui, &mut state, 1, HU_BROADCAST);
+        assert_eq!(ui.chat.chat_dest[1], HU_BROADCAST);
+        for c in b"hi" {
+            feed_remote_chat(&mut ui, &mut state, 1, *c);
+        }
+        assert_eq!(ui.chat.input_buffers[1].text(), "HI");
+        feed_remote_chat(&mut ui, &mut state, 1, KEY_ENTER);
+        assert_eq!(ui.current_message(), Some("Indigo: HI"));
+        assert_eq!(ui.message_tics, MSG_TIMEOUT);
+        assert!(ui.message_nottobefuckedwith);
+        assert!(ui.chat.input_buffers[1].is_empty());
+        let sounds = ui.take_sounds();
+        assert_eq!(sounds, vec![SFX_RADIO]);
+        assert_eq!(state.rng.rnd_index(), before);
+        for sfx in sounds {
+            state.start_sound(None, sfx);
+        }
+        assert_eq!(state.rng.rnd_index(), before.wrapping_add(1));
+
+        // Non-commercial chat sound is SFX_TINK (no M_Random draw).
+        let mut state2 = active_chat_state(&wad, GameMode::Registered);
+        let mut ui2 = UiState::new();
+        ui2.set_gamestate(GameScreen::Level);
+        ui2.auto_flow = false;
+        let before2 = state2.rng.rnd_index();
+        feed_remote_chat(&mut ui2, &mut state2, 1, 1); // private to console 0
+        for c in b"yo" {
+            feed_remote_chat(&mut ui2, &mut state2, 1, *c);
+        }
+        feed_remote_chat(&mut ui2, &mut state2, 1, KEY_ENTER);
+        assert_eq!(ui2.current_message(), Some("Indigo: YO"));
+        let sounds2 = ui2.take_sounds();
+        assert_eq!(sounds2, vec![SFX_TINK]);
+        for sfx in sounds2 {
+            state2.start_sound(None, sfx);
+        }
+        assert_eq!(state2.rng.rnd_index(), before2);
+
+        // Message addressed to another player assembles but does not display,
+        // and Enter resets the remote buffer.
+        let mut state3 = active_chat_state(&wad, GameMode::Registered);
+        let mut ui3 = UiState::new();
+        ui3.set_gamestate(GameScreen::Level);
+        ui3.auto_flow = false;
+        feed_remote_chat(&mut ui3, &mut state3, 1, 3); // dest player 2
+        for c in b"no" {
+            feed_remote_chat(&mut ui3, &mut state3, 1, *c);
+        }
+        feed_remote_chat(&mut ui3, &mut state3, 1, KEY_ENTER);
+        assert_eq!(ui3.current_message(), None);
+        assert!(ui3.chat.input_buffers[1].is_empty());
+        assert!(ui3.take_sounds().is_empty());
+
+        // Lowercase/backspace/shiftxform in remote assembly.
+        feed_remote_chat(&mut ui3, &mut state3, 1, HU_BROADCAST);
+        feed_remote_chat(&mut ui3, &mut state3, 1, b'a');
+        feed_remote_chat(&mut ui3, &mut state3, 1, b'b');
+        feed_remote_chat(&mut ui3, &mut state3, 1, KEY_BACKSPACE);
+        feed_remote_chat(&mut ui3, &mut state3, 1, b'c');
+        feed_remote_chat(&mut ui3, &mut state3, 1, KEY_ENTER);
+        assert_eq!(ui3.current_message(), Some("Indigo: AC"));
+    }
+
+    #[test]
+    fn chat_protection_blocks_pickups_until_timeout_and_local_show_messages() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        feed_remote_chat(&mut ui, &mut state, 1, HU_BROADCAST);
+        for c in b"hi" {
+            feed_remote_chat(&mut ui, &mut state, 1, *c);
+        }
+        feed_remote_chat(&mut ui, &mut state, 1, KEY_ENTER);
+        let _ = ui.take_sounds();
+        assert_eq!(ui.current_message(), Some("Indigo: HI"));
+        assert!(ui.message_nottobefuckedwith);
+
+        state.players[0].message = Some("Picked up a clip.".to_string());
+        for tick in 0..MSG_TIMEOUT - 1 {
+            ui.tick(&mut state);
+            assert_eq!(
+                ui.current_message(),
+                Some("Indigo: HI"),
+                "protected message replaced at tick {tick}"
+            );
+            assert_eq!(
+                state.players[0].message.as_deref(),
+                Some("Picked up a clip."),
+                "pending pickup consumed while protected at tick {tick}"
+            );
+        }
+        // On the final tick the timer clears protection and captures the
+        // pending pickup (C HU_Ticker order: decrement, then capture).
+        ui.tick(&mut state);
+        assert_eq!(ui.current_message(), Some("Picked up a clip."));
+        assert!(state.players[0].message.is_none());
+        assert!(!ui.message_nottobefuckedwith);
+
+        // show_messages=false defers pickup messages; toggling it on captures.
+        let mut ui2 = UiState::new();
+        ui2.set_gamestate(GameScreen::Level);
+        ui2.auto_flow = false;
+        ui2.show_messages = false;
+        state.players[0].message = Some("Picked up a stimpack.".to_string());
+        ui2.tick(&mut state);
+        assert_eq!(ui2.current_message(), None);
+        assert_eq!(
+            state.players[0].message.as_deref(),
+            Some("Picked up a stimpack.")
+        );
+        ui2.show_messages = true;
+        ui2.tick(&mut state);
+        assert_eq!(ui2.current_message(), Some("Picked up a stimpack."));
+        assert!(state.players[0].message.is_none());
+
+        // Enter refreshes the last SText line after timeout.
+        for _ in 0..MSG_TIMEOUT {
+            ui2.tick(&mut state);
+        }
+        assert_eq!(ui2.current_message(), None);
+        assert!(ui2.chat_key_down(&mut state, KEY_ENTER, false, false));
+        assert_eq!(ui2.current_message(), Some("Picked up a stimpack."));
+        assert_eq!(ui2.message_tics, MSG_TIMEOUT);
+
+        // Chat macros set the local player's message, shown next tick only
+        // when show_messages is enabled.
+        let mut ui3 = UiState::new();
+        ui3.set_gamestate(GameScreen::Level);
+        ui3.auto_flow = false;
+        ui3.show_messages = false;
+        assert!(ui3.chat_key_down(&mut state, b't', false, false));
+        assert!(ui3.chat_key_down(&mut state, b'4', false, true));
+        assert_eq!(state.players[0].message.as_deref(), Some("Help!"));
+        ui3.tick(&mut state);
+        assert_eq!(ui3.current_message(), None);
+        assert_eq!(state.players[0].message.as_deref(), Some("Help!"));
+        ui3.show_messages = true;
+        ui3.tick(&mut state);
+        assert_eq!(ui3.current_message(), Some("Help!"));
+    }
+
+    #[test]
+    fn chat_queue_overflow_sets_message_unsent() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        for c in 0..127u32 {
+            ui.chat_queue_char(&mut state, (c & 0x7f) as u8);
+        }
+        assert_eq!(ui.chat.queue_len(), 127);
+        ui.chat_queue_char(&mut state, b'X');
+        assert_eq!(state.players[0].message.as_deref(), Some(HUSTR_MSGU));
+        assert_eq!(ui.chat.queue_len(), 127);
+        assert_eq!(ui.chat_dequeue_char(), 0);
+    }
+
+    #[test]
+    fn chat_draws_input_line_with_cursor_uppercase_and_clipped_messages() {
+        let Some((wad, _resources)) = load_resources() else {
+            return;
+        };
+        let mut state = active_chat_state(&wad, GameMode::Registered);
+        let mut ui = UiState::new();
+        ui.set_gamestate(GameScreen::Level);
+        ui.auto_flow = false;
+        ui.wipe_enabled = false;
+        ui.ensure_loaded(&state.resources);
+
+        let mut fb_closed = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_closed, &state, &state.resources);
+        let input_region_nonzero = |fb: &Framebuffer| {
+            let y0 = HU_INPUTY as usize;
+            fb.pixels[y0 * 320..(y0 + 10) * 320].iter().any(|&p| p != 0)
+        };
+        assert!(
+            !input_region_nonzero(&fb_closed),
+            "closed chat should not draw at HU_INPUTY"
+        );
+
+        assert!(ui.chat_key_down(&mut state, b't', false, false));
+        assert!(ui.chat_key_down(&mut state, b'h', false, false));
+        assert!(ui.chat_key_down(&mut state, b'i', false, false));
+        let mut fb_open = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_open, &state, &state.resources);
+        assert!(input_region_nonzero(&fb_open));
+        assert!(fb_open.pixels.iter().any(|&p| p != 0));
+
+        // Lowercase bytes in the buffer render uppercase via toupper.
+        ui.chat.buffer.clear();
+        ui.chat.buffer.add_char(b'h');
+        ui.chat.buffer.add_char(b'i');
+        let mut fb_lower = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_lower, &state, &state.resources);
+        assert_eq!(fb_open.pixels, fb_lower.pixels);
+
+        // Cursor '_' sits right after the text.
+        let font = UiFont::from_resources(&state.resources);
+        let text_w = font.text_width("HI") as usize;
+        let cursor_nonzero = {
+            let y0 = HU_INPUTY as usize;
+            let x1 = (text_w + 16).min(320);
+            (y0..y0 + 10).any(|y| {
+                fb_open.pixels[y * 320 + text_w..y * 320 + x1]
+                    .iter()
+                    .any(|&p| p != 0)
+            })
+        };
+        assert!(cursor_nonzero, "chat cursor missing at x={text_w}");
+
+        // Long input line clips at x=320 without panic.
+        ui.chat.buffer.clear();
+        for _ in 0..80 {
+            ui.chat.buffer.add_char(b'W');
+        }
+        let mut fb_long_input = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_long_input, &state, &state.resources);
+        assert!(input_region_nonzero(&fb_long_input));
+
+        // Prefixed SText message at (0,0), capped at 80 chars and clipped
+        // to a single line at x=320.
+        ui.chat.chat_on = false;
+        ui.show_message(&format!("Brown: {}", "W".repeat(80)));
+        let mut fb_msg = Framebuffer::new(320, 200);
+        ui.draw(&mut fb_msg, &state, &state.resources);
+        assert!(fb_msg.pixels[..10 * 320].iter().any(|&p| p != 0));
+        let below_first_line = (UI_LINE_HEIGHT as usize..72).any(|y| {
+            fb_msg.pixels[y * 320..(y + 1) * 320]
+                .iter()
+                .any(|&p| p != 0)
+        });
+        assert!(
+            !below_first_line,
+            "SText line should not wrap onto subsequent lines"
+        );
+
+        // Incoming broadcast with prefix draws through UiState::draw too.
+        let mut ui2 = UiState::new();
+        ui2.set_gamestate(GameScreen::Level);
+        ui2.auto_flow = false;
+        ui2.wipe_enabled = false;
+        ui2.ensure_loaded(&state.resources);
+        feed_remote_chat(&mut ui2, &mut state, 1, HU_BROADCAST);
+        for c in b"ok" {
+            feed_remote_chat(&mut ui2, &mut state, 1, *c);
+        }
+        feed_remote_chat(&mut ui2, &mut state, 1, KEY_ENTER);
+        let mut fb_pref = Framebuffer::new(320, 200);
+        ui2.draw(&mut fb_pref, &state, &state.resources);
+        assert!(fb_pref.pixels[..10 * 320].iter().any(|&p| p != 0));
     }
 }
