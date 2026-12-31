@@ -23,7 +23,9 @@ use crate::gfx::{Framebuffer, Patch, Post, SBARHEIGHT, SCREENHEIGHT, SCREENWIDTH
 use crate::ids::{SectorId, SegId};
 use crate::level::{Level, point_on_side};
 use crate::maputl::point_to_angle2;
-use crate::resources::Resources;
+use crate::resources::{
+    MAX_TEXTURE_HEIGHT, MAX_TEXTURE_PATCHES, MAX_TEXTURE_PIXELS, MAX_TEXTURE_WIDTH, Resources,
+};
 
 const FIELDOFVIEW: usize = 2048;
 const LIGHTLEVELS: usize = 16;
@@ -49,6 +51,8 @@ const SIL_BOTH: u8 = 3;
 const MAXDRAWSEGS: usize = 256;
 const MAXVISPLANES: usize = 128;
 const MAXVISSPRITES: usize = 128;
+const MAX_COMPILED_POSTS_PER_COLUMN: usize = 4096;
+const MAX_COMPILED_POSTS_PER_TEXTURE: usize = 65_536;
 
 const MINZ: Fixed = 4 * FRACUNIT;
 const BASEYCENTER: i32 = 100;
@@ -462,14 +466,19 @@ fn fixed_scale_from_angle(
 
 #[inline]
 fn point_to_dist(viewx: Fixed, viewy: Fixed, x: Fixed, y: Fixed) -> Fixed {
-    let mut dx = abs_i32(x.wrapping_sub(viewx));
-    let mut dy = abs_i32(y.wrapping_sub(viewy));
+    // `abs_i32(i32::MIN)` stays negative; clamp before the ratio lookup so
+    // crafted/extreme coordinates cannot index TANTOANGLE/FINESINE out of
+    // bounds. For normal coordinates this is bit-identical to the C code.
+    let mut dx = abs_i32(x.wrapping_sub(viewx)).max(0);
+    let mut dy = abs_i32(y.wrapping_sub(viewy)).max(0);
     if dy > dx {
         std::mem::swap(&mut dx, &mut dy);
     }
-    let angle =
-        (TANTOANGLE[(fixed_div(dy, dx) >> DBITS) as usize].wrapping_add(ANG90)) >> ANGLETOFINESHIFT;
-    fixed_div(dx, FINESINE[angle as usize])
+    let ratio = if dx == 0 { 0 } else { fixed_div(dy, dx) };
+    let idx = ((ratio.max(0) >> DBITS) as usize).min(TANTOANGLE.len() - 1);
+    let angle = (TANTOANGLE[idx].wrapping_add(ANG90)) >> ANGLETOFINESHIFT;
+    let sine = FINESINE[(angle as usize).min(FINESINE.len() - 1)];
+    fixed_div(dx, sine)
 }
 
 fn point_to_angle(viewx: Fixed, viewy: Fixed, x: Fixed, y: Fixed) -> u32 {
@@ -498,18 +507,39 @@ fn point_on_seg_side(level: &Level, x: Fixed, y: Fixed, seg_idx: usize) -> bool 
     right >= left
 }
 
+fn column_table_fits(data: &[u8], pwidth: i32) -> bool {
+    if pwidth <= 0 {
+        return false;
+    }
+    (pwidth as usize)
+        .checked_mul(4)
+        .and_then(|size| size.checked_add(8))
+        .is_some_and(|needed| data.len() >= needed)
+}
+
+fn read_patch_col_offset(data: &[u8], x: i32, x1: i32) -> i32 {
+    let off = 8 + (x - x1) as usize * 4;
+    i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
 fn build_texture_columns(
     resources: &Resources,
     tex: &crate::resources::Texture,
 ) -> (Vec<Vec<u8>>, Vec<Vec<Post>>) {
     let width = tex.width.max(0) as usize;
     let height = tex.height.max(0) as usize;
-    let mut counts = vec![0u8; width];
+    // Defensive guard for callers constructing `Resources` without the
+    // `Resources::load` validation limits: avoid unbounded allocations/work.
+    if width > MAX_TEXTURE_WIDTH
+        || height > MAX_TEXTURE_HEIGHT
+        || tex.patches.len() > MAX_TEXTURE_PATCHES
+        || width.saturating_mul(height) > MAX_TEXTURE_PIXELS
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let mut counts = vec![0usize; width];
     let mut single: Vec<Option<(usize, usize)>> = vec![None; width]; // (lump, raw col start+3)
     let mut patch_data: Vec<&[u8]> = Vec::new();
-    let mut patch_x1: Vec<i32> = Vec::new();
-    let mut patch_originy: Vec<i32> = Vec::new();
-    let mut patch_originx: Vec<i32> = Vec::new();
     for patch in &tex.patches {
         let data = resources.wad.read_lump(patch.patch).unwrap_or(&[]);
         let pwidth = if data.len() >= 2 {
@@ -517,25 +547,22 @@ fn build_texture_columns(
         } else {
             0
         };
+        if pwidth <= 0 {
+            patch_data.push(&[]);
+            continue;
+        }
         let x1 = patch.origin_x;
         let x2 = x1.wrapping_add(pwidth);
         let xstart = x1.max(0);
         let xend = x2.min(width as i32);
         patch_data.push(data);
-        patch_x1.push(x1);
-        patch_originy.push(patch.origin_y);
-        patch_originx.push(xstart);
+        let table_fits = column_table_fits(data, pwidth);
         for x in xstart..xend {
             let xi = x as usize;
             counts[xi] += 1;
-            if data.len() >= 8 + pwidth as usize * 4 {
-                let col_off = i32::from_le_bytes([
-                    data[8 + (x - x1) as usize * 4],
-                    data[9 + (x - x1) as usize * 4],
-                    data[10 + (x - x1) as usize * 4],
-                    data[11 + (x - x1) as usize * 4],
-                ]);
-                single[xi] = Some((patch.patch, (col_off + 3).max(0) as usize));
+            if table_fits {
+                let col_off = read_patch_col_offset(data, x, x1);
+                single[xi] = Some((patch.patch, col_off.saturating_add(3).max(0) as usize));
             }
         }
     }
@@ -554,38 +581,46 @@ fn build_texture_columns(
         } else {
             0
         };
+        if pwidth <= 0 {
+            continue;
+        }
         let x1 = patch.origin_x;
         let x2 = x1.wrapping_add(pwidth);
         let xstart = x1.max(0);
         let xend = x2.min(width as i32);
+        let table_fits = column_table_fits(data, pwidth);
+        if !table_fits {
+            continue;
+        }
         for x in xstart..xend {
             let xi = x as usize;
             if counts[xi] <= 1 {
                 continue;
             }
-            if data.len() < 8 + pwidth as usize * 4 {
+            let col_off = read_patch_col_offset(data, x, x1);
+            if col_off < 0 {
                 continue;
             }
-            let col_off = i32::from_le_bytes([
-                data[8 + (x - x1) as usize * 4],
-                data[9 + (x - x1) as usize * 4],
-                data[10 + (x - x1) as usize * 4],
-                data[11 + (x - x1) as usize * 4],
-            ]) as usize;
+            let mut cursor = col_off as usize;
             let base = composite_offsets[xi];
-            if col_off >= data.len() {
+            if cursor >= data.len() {
                 continue;
             }
-            let mut cursor = col_off;
+            let mut guard = 0usize;
+            let max_guard = data.len() / 4 + 2;
             loop {
-                if cursor >= data.len() {
+                guard += 1;
+                if guard > max_guard || cursor >= data.len() {
                     break;
                 }
                 let topdelta = data[cursor];
                 if topdelta == 0xff {
                     break;
                 }
-                if cursor + 4 > data.len() {
+                let Some(post_end) = cursor.checked_add(4) else {
+                    break;
+                };
+                if post_end > data.len() {
                     break;
                 }
                 let length = data[cursor + 1] as usize;
@@ -608,42 +643,62 @@ fn build_texture_columns(
                         block[base + pos..base + pos + cnt].copy_from_slice(&data[src..src + cnt]);
                     }
                 }
-                cursor = cursor.wrapping_add(length + 4);
+                let Some(next) = cursor.checked_add(length + 4) else {
+                    break;
+                };
+                if next <= cursor {
+                    break;
+                }
+                cursor = next;
             }
         }
     }
     let mut columns = vec![vec![0u8; 128]; width];
     let mut column_posts: Vec<Vec<Post>> = vec![Vec::new(); width];
+    let mut total_posts = 0usize;
     for x in 0..width {
         if counts[x] == 1 {
             if let Some((lump, ofs)) = single[x]
                 && let Ok(data) = resources.wad.read_lump(lump)
             {
                 for (row, cell) in columns[x].iter_mut().enumerate().take(128) {
-                    *cell = data.get(ofs + row).copied().unwrap_or(0);
+                    *cell = data.get(ofs.saturating_add(row)).copied().unwrap_or(0);
                 }
                 // Recover real patch column posts: `single` stored the
                 // offset just after the first post's 3-byte header.
                 let col_start = ofs.saturating_sub(3);
                 let mut cursor = col_start;
                 let mut posts = Vec::new();
+                let max_guard = data.len() / 4 + 2;
+                let mut guard = 0usize;
                 loop {
-                    if cursor >= data.len() {
+                    guard += 1;
+                    if guard > max_guard
+                        || cursor >= data.len()
+                        || posts.len() >= MAX_COMPILED_POSTS_PER_COLUMN
+                        || total_posts >= MAX_COMPILED_POSTS_PER_TEXTURE
+                    {
                         break;
                     }
                     let topdelta = data[cursor];
                     if topdelta == 0xff {
                         break;
                     }
-                    if cursor + 4 > data.len() {
+                    let Some(post_end) = cursor.checked_add(4) else {
+                        break;
+                    };
+                    if post_end > data.len() {
                         break;
                     }
                     let length = data[cursor + 1] as usize;
-                    let Some(src) = data.get(cursor + 3..cursor + 3 + length) else {
+                    let raw_start = cursor + 3;
+                    let Some(src_end) = raw_start.checked_add(length) else {
+                        break;
+                    };
+                    let Some(src) = data.get(raw_start..src_end) else {
                         break;
                     };
                     let mut raw = vec![0u8; 128];
-                    let raw_start = cursor + 3;
                     let avail = data.len().saturating_sub(raw_start).min(128);
                     if avail > 0 {
                         raw[..avail].copy_from_slice(&data[raw_start..raw_start + avail]);
@@ -654,7 +709,14 @@ fn build_texture_columns(
                         pixels: src.to_vec(),
                         raw,
                     });
-                    cursor = cursor.wrapping_add(length + 4);
+                    total_posts += 1;
+                    let Some(next) = cursor.checked_add(length + 4) else {
+                        break;
+                    };
+                    if next <= cursor {
+                        break;
+                    }
+                    cursor = next;
                 }
                 column_posts[x] = posts;
             }
@@ -665,20 +727,27 @@ fn build_texture_columns(
             }
             // Emulate C's `R_GetColumn(tex,col)-3` on composite columns:
             // the 3 bytes before the block offset supply topdelta/length.
-            if base >= 3 && base < block.len() {
+            if base >= 3 && base < block.len() && total_posts < MAX_COMPILED_POSTS_PER_TEXTURE {
                 let mut cursor = base - 3;
                 let mut posts = Vec::new();
                 let mut guard = 0;
                 loop {
                     guard += 1;
-                    if guard > 64 || cursor >= block.len() {
+                    if guard > 64
+                        || cursor >= block.len()
+                        || posts.len() >= MAX_COMPILED_POSTS_PER_COLUMN
+                        || total_posts >= MAX_COMPILED_POSTS_PER_TEXTURE
+                    {
                         break;
                     }
                     let topdelta = block[cursor];
                     if topdelta == 0xff {
                         break;
                     }
-                    if cursor + 4 > block.len() {
+                    let Some(post_end) = cursor.checked_add(4) else {
+                        break;
+                    };
+                    if post_end > block.len() {
                         break;
                     }
                     let length = block[cursor + 1] as usize;
@@ -698,7 +767,14 @@ fn build_texture_columns(
                         pixels: block[src_start..src_end].to_vec(),
                         raw,
                     });
-                    cursor = cursor.wrapping_add(length + 4);
+                    total_posts += 1;
+                    let Some(next) = cursor.checked_add(length + 4) else {
+                        break;
+                    };
+                    if next <= cursor {
+                        break;
+                    }
+                    cursor = next;
                 }
                 column_posts[x] = posts;
             }
@@ -1701,21 +1777,50 @@ impl Renderer {
     }
 
     fn render_bsp_node(&mut self, state: &GameState, level: &Level, bspnum: i32) {
-        if bspnum & (NF_SUBSECTOR as i32) != 0 {
-            let num = if bspnum == -1 {
-                0
-            } else {
-                (bspnum & !(NF_SUBSECTOR as i32)) as usize
-            };
-            self.subsector(state, level, num);
-            return;
+        enum BspTask {
+            Visit(i32),
+            CheckOther(usize, usize),
         }
-        let node = &level.nodes[bspnum as usize];
-        let side = point_on_side(node, self.viewx, self.viewy);
-        self.render_bsp_node(state, level, node.children[side] as i32);
-        let other = side ^ 1;
-        if self.check_bbox(&node.bbox[other]) {
-            self.render_bsp_node(state, level, node.children[other] as i32);
+        let mut stack = vec![BspTask::Visit(bspnum)];
+        let mut node_visits = 0usize;
+        let max_node_visits = level.nodes.len();
+        while let Some(task) = stack.pop() {
+            match task {
+                BspTask::Visit(num) => {
+                    if num & (NF_SUBSECTOR as i32) != 0 {
+                        let sub = if num == -1 {
+                            0
+                        } else {
+                            (num & !(NF_SUBSECTOR as i32)) as usize
+                        };
+                        self.subsector(state, level, sub);
+                        continue;
+                    }
+                    if num < 0 || node_visits >= max_node_visits {
+                        continue;
+                    }
+                    let idx = num as usize;
+                    if idx >= level.nodes.len() {
+                        continue;
+                    }
+                    node_visits += 1;
+                    let node = &level.nodes[idx];
+                    let side = point_on_side(node, self.viewx, self.viewy);
+                    let child = node.children[side] as i32;
+                    let other = side ^ 1;
+                    // Match the recursive C visit order: child[side] first,
+                    // then child[other] only if its bounding box is visible
+                    // after the first subtree updated the clip ranges.
+                    stack.push(BspTask::CheckOther(idx, other));
+                    stack.push(BspTask::Visit(child));
+                }
+                BspTask::CheckOther(idx, other) => {
+                    if idx < level.nodes.len() && self.check_bbox(&level.nodes[idx].bbox[other]) {
+                        let child = level.nodes[idx].children[other] as i32;
+                        stack.push(BspTask::Visit(child));
+                    }
+                }
+            }
         }
     }
 
@@ -1757,6 +1862,7 @@ impl Renderer {
         }
         let mut angle1 = angle1;
         let mut angle2 = angle2;
+        let mut right_clipped = false;
         let mut tspan = angle1.wrapping_add(self.clipangle);
         if tspan > 2u32.wrapping_mul(self.clipangle) {
             tspan = tspan.wrapping_sub(2u32.wrapping_mul(self.clipangle));
@@ -1772,11 +1878,18 @@ impl Renderer {
                 return false;
             }
             angle2 = 0u32.wrapping_sub(self.clipangle);
+            right_clipped = true;
         }
         let i1 = ((angle1.wrapping_add(ANG90)) >> ANGLETOFINESHIFT) as usize;
         let i2 = ((angle2.wrapping_add(ANG90)) >> ANGLETOFINESHIFT) as usize;
         let sx1 = self.viewangletox[i1.min(self.viewangletox.len() - 1)];
-        let sx2 = self.viewangletox[i2.min(self.viewangletox.len() - 1)];
+        let mut sx2 = self.viewangletox[i2.min(self.viewangletox.len() - 1)];
+        if right_clipped {
+            // At clipped right edges `viewangletox` rounding can land one
+            // pixel short of `viewwidth` (especially at >320px view widths),
+            // which left the rightmost column(s) black.
+            sx2 = self.viewwidth;
+        }
         if sx1 == sx2 {
             return false;
         }
@@ -1866,7 +1979,9 @@ impl Renderer {
     }
 
     fn subsector(&mut self, state: &GameState, level: &Level, num: usize) {
-        let sub = &level.subsectors[num];
+        let Some(sub) = level.subsectors.get(num) else {
+            return;
+        };
         self.frontsector = sub.sector;
         let front = &level.sectors[sub.sector.index()];
         let floor_height = self.sector_floor_height(level, sub.sector);
@@ -1908,6 +2023,7 @@ impl Renderer {
         self.rw_angle1 = angle1;
         angle1 = angle1.wrapping_sub(self.viewangle);
         angle2 = angle2.wrapping_sub(self.viewangle);
+        let mut right_clipped = false;
         let mut tspan = angle1.wrapping_add(self.clipangle);
         if tspan > 2u32.wrapping_mul(self.clipangle) {
             tspan = tspan.wrapping_sub(2u32.wrapping_mul(self.clipangle));
@@ -1923,11 +2039,15 @@ impl Renderer {
                 return;
             }
             angle2 = 0u32.wrapping_sub(self.clipangle);
+            right_clipped = true;
         }
         let i1 = ((angle1.wrapping_add(ANG90)) >> ANGLETOFINESHIFT) as usize;
         let i2 = ((angle2.wrapping_add(ANG90)) >> ANGLETOFINESHIFT) as usize;
         let x1 = self.viewangletox[i1.min(self.viewangletox.len() - 1)];
-        let x2 = self.viewangletox[i2.min(self.viewangletox.len() - 1)];
+        let mut x2 = self.viewangletox[i2.min(self.viewangletox.len() - 1)];
+        if right_clipped {
+            x2 = self.viewwidth;
+        }
         if x1 == x2 {
             return;
         }
@@ -1981,14 +2101,14 @@ impl Renderer {
         if self.visplanes.len() >= MAXVISPLANES {
             return None;
         }
-        let len = self.screen.width + 2;
+        let len = self.viewwidth.max(0) as usize + 2;
         let mut top = vec![PLANE_UNSET; len];
         top[0] = PLANE_UNSET;
         let pl = VisPlane {
             height,
             picnum,
             lightlevel,
-            minx: SCREENWIDTH as i32,
+            minx: self.viewwidth.max(0),
             maxx: -1,
             top,
             bottom: vec![0; len],
@@ -1997,9 +2117,9 @@ impl Renderer {
         Some(self.visplanes.len() - 1)
     }
 
-    fn check_plane(&mut self, pl_idx: usize, start: i32, stop: i32) -> usize {
+    fn check_plane(&mut self, pl_idx: usize, start: i32, stop: i32) -> Option<usize> {
         let (minx, maxx) = {
-            let pl = &self.visplanes[pl_idx];
+            let pl = self.visplanes.get(pl_idx)?;
             (pl.minx, pl.maxx)
         };
         let (intrl, unionl) = if start < minx {
@@ -2014,10 +2134,16 @@ impl Renderer {
         };
         let mut clear = true;
         for x in intrl..=intrh {
-            let idx = (x + 1) as usize;
+            let Some(idx) = x.checked_add(1) else {
+                clear = false;
+                break;
+            };
+            if idx < 0 {
+                continue;
+            }
             if self.visplanes[pl_idx]
                 .top
-                .get(idx)
+                .get(idx as usize)
                 .copied()
                 .unwrap_or(PLANE_UNSET)
                 != PLANE_UNSET
@@ -2030,13 +2156,16 @@ impl Renderer {
             let pl = &mut self.visplanes[pl_idx];
             pl.minx = unionl;
             pl.maxx = unionh;
-            return pl_idx;
+            return Some(pl_idx);
+        }
+        if self.visplanes.len() >= MAXVISPLANES {
+            return None;
         }
         let (height, picnum, lightlevel) = {
             let pl = &self.visplanes[pl_idx];
             (pl.height, pl.picnum, pl.lightlevel)
         };
-        let len = self.screen.width + 2;
+        let len = self.viewwidth.max(0) as usize + 2;
         self.visplanes.push(VisPlane {
             height,
             picnum,
@@ -2046,11 +2175,17 @@ impl Renderer {
             top: vec![PLANE_UNSET; len],
             bottom: vec![0; len],
         });
-        self.visplanes.len() - 1
+        Some(self.visplanes.len() - 1)
     }
 
     fn set_plane_span(&mut self, pl_idx: usize, x: i32, top: i32, bottom: i32) {
-        let idx = (x + 1) as usize;
+        let Some(idx) = x.checked_add(1) else {
+            return;
+        };
+        if idx < 0 {
+            return;
+        }
+        let idx = idx as usize;
         if let Some(pl) = self.visplanes.get_mut(pl_idx)
             && idx < pl.top.len()
         {
@@ -2371,12 +2506,12 @@ impl Renderer {
         if self.markceiling
             && let Some(cp) = self.ceilingplane
         {
-            self.ceilingplane = Some(self.check_plane(cp, self.rw_x, self.rw_stopx - 1));
+            self.ceilingplane = self.check_plane(cp, self.rw_x, self.rw_stopx - 1);
         }
         if self.markfloor
             && let Some(fp) = self.floorplane
         {
-            self.floorplane = Some(self.check_plane(fp, self.rw_x, self.rw_stopx - 1));
+            self.floorplane = self.check_plane(fp, self.rw_x, self.rw_stopx - 1);
         }
         self.render_seg_loop(level);
 
@@ -2638,6 +2773,15 @@ impl Renderer {
     fn draw_planes(&mut self, _level: &Level) {
         let planes = std::mem::take(&mut self.visplanes);
         for mut pl in planes {
+            if self.viewwidth <= 0 || pl.minx > pl.maxx {
+                continue;
+            }
+            if pl.minx < 0 {
+                pl.minx = 0;
+            }
+            if pl.maxx >= self.viewwidth {
+                pl.maxx = self.viewwidth - 1;
+            }
             if pl.minx > pl.maxx {
                 continue;
             }
@@ -2927,7 +3071,7 @@ impl Renderer {
             return;
         }
         tx = tx.wrapping_add(meta.width);
-        let x2 = (self.centerxfrac.wrapping_add(fixed_mul(tx, xscale)) >> FRACBITS) - 1;
+        let x2 = (self.centerxfrac.wrapping_add(fixed_mul(tx, xscale)) >> FRACBITS).wrapping_sub(1);
         if x2 < 0 {
             return;
         }
@@ -2946,7 +3090,7 @@ impl Renderer {
             gy: thing.y,
             gz: thing.z,
             gzt: thing.z.wrapping_add(meta.top_offset),
-            startfrac: if flip { meta.width - 1 } else { 0 },
+            startfrac: if flip { meta.width.wrapping_sub(1) } else { 0 },
             scale: scale_h,
             vscale: scale_v,
             xiscale: 0,
@@ -3107,9 +3251,10 @@ impl Renderer {
             .wrapping_add((x1 - ds.x1).wrapping_mul(spry_scalestep));
         let clip_top = ds.spr_top_clip.clone();
         let clip_bottom = ds.spr_bottom_clip.clone();
+        let texture_height = self.texture_height.get(texnum).copied().unwrap_or(0);
         let mut texturemid = if linedef.flags & crate::level::ML_DONTPEGBOTTOM != 0 {
             let baseh = front_floor.max(back_floor);
-            baseh.wrapping_add(self.texture_height[texnum])
+            baseh.wrapping_add(texture_height)
         } else {
             front_ceiling.min(back_ceiling)
         };
@@ -3137,7 +3282,10 @@ impl Renderer {
                     .wrapping_sub(fixed_mul(texturemid, spryscale));
                 let iscale = (u32::MAX / (spryscale.max(1) as u32)) as i32;
                 let texcol = cols[x as usize] as i32;
-                if texnum < self.textures.len() && texnum != 0 {
+                if texnum < self.textures.len()
+                    && texnum != 0
+                    && !self.textures[texnum].column_posts.is_empty()
+                {
                     let mask = self.texture_width_mask[texnum];
                     let col = ((texcol & mask as i32) as usize)
                         .min(self.textures[texnum].column_posts.len().saturating_sub(1));
@@ -3248,7 +3396,9 @@ impl Renderer {
     }
 
     fn draw_player_sprites(&mut self, state: &GameState, level: &Level) {
-        let player = &state.players[self.viewplayer];
+        let Some(player) = state.players.get(self.viewplayer) else {
+            return;
+        };
         let Some(mo_id) = player.mo else {
             return;
         };
@@ -3299,7 +3449,7 @@ impl Renderer {
                 .centerxfrac
                 .wrapping_add(fixed_mul(tx, self.pspritescale)))
                 >> FRACBITS)
-                - 1;
+                .wrapping_sub(1);
             if x2 < 0 {
                 continue;
             }
@@ -3312,7 +3462,7 @@ impl Renderer {
                 gy: 0,
                 gz: 0,
                 gzt: 0,
-                startfrac: if flip { meta.width - 1 } else { 0 },
+                startfrac: if flip { meta.width.wrapping_sub(1) } else { 0 },
                 scale: self.pspritescale << self.detailshift,
                 vscale: self.pspritescale_v << self.detailshift,
                 xiscale: if flip {
@@ -3391,6 +3541,9 @@ impl Renderer {
         override_pose: Option<ViewPose>,
         sector_heights: Option<&[SectorHeights]>,
     ) -> bool {
+        if player_index >= state.players.len() {
+            return false;
+        }
         let Some(level) = state.level.as_ref() else {
             return false;
         };
@@ -3419,5 +3572,171 @@ impl Renderer {
         self.draw_planes(level);
         self.draw_masked(state, level);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_wad(lumps: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"PWAD");
+        data.extend_from_slice(&(lumps.len() as i32).to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        let mut dir = Vec::new();
+        for (name, payload) in lumps {
+            let pos = data.len() as i32;
+            data.extend_from_slice(payload);
+            dir.extend_from_slice(&pos.to_le_bytes());
+            dir.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+            let mut raw = [0u8; 8];
+            for (dst, &src) in raw.iter_mut().zip(name.as_bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            dir.extend_from_slice(&raw);
+        }
+        let dir_offset = data.len() as i32;
+        data.extend_from_slice(&dir);
+        data[8..12].copy_from_slice(&dir_offset.to_le_bytes());
+        data
+    }
+
+    fn minimal_resources() -> Resources {
+        let mut patch = Vec::new();
+        patch.extend_from_slice(&1i16.to_le_bytes());
+        patch.extend_from_slice(&8i16.to_le_bytes());
+        patch.extend_from_slice(&0i16.to_le_bytes());
+        patch.extend_from_slice(&0i16.to_le_bytes());
+        patch.extend_from_slice(&12i32.to_le_bytes());
+        patch.extend_from_slice(&[0, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0xff]);
+        let pnames = {
+            let mut out = 1i32.to_le_bytes().to_vec();
+            out.extend_from_slice(b"PATCH1\0\0");
+            out
+        };
+        let texture1 = {
+            let mut rec = Vec::new();
+            rec.extend_from_slice(b"TEX1\0\0\0\0");
+            rec.extend_from_slice(&0i32.to_le_bytes());
+            rec.extend_from_slice(&1i16.to_le_bytes());
+            rec.extend_from_slice(&8i16.to_le_bytes());
+            rec.extend_from_slice(&0i32.to_le_bytes());
+            rec.extend_from_slice(&1i16.to_le_bytes());
+            rec.extend_from_slice(&0i16.to_le_bytes());
+            rec.extend_from_slice(&0i16.to_le_bytes());
+            rec.extend_from_slice(&0i16.to_le_bytes());
+            rec.extend_from_slice(&0i16.to_le_bytes());
+            rec.extend_from_slice(&0i16.to_le_bytes());
+            let mut out = 1i32.to_le_bytes().to_vec();
+            out.extend_from_slice(&8i32.to_le_bytes());
+            out.extend_from_slice(&rec);
+            out
+        };
+        let mut colormap = vec![0u8; 256];
+        for (i, b) in colormap.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let lumps: Vec<(&str, Vec<u8>)> = vec![
+            ("PATCH1", patch.clone()),
+            ("PNAMES", pnames),
+            ("TEXTURE1", texture1),
+            ("F_START", Vec::new()),
+            ("FLAT1", vec![11; 4096]),
+            ("F_SKY1", vec![22; 4096]),
+            ("F_END", Vec::new()),
+            ("S_START", Vec::new()),
+            ("TROOA1", patch),
+            ("S_END", Vec::new()),
+            ("COLORMAP", colormap),
+            ("PLAYPAL", vec![0; 768]),
+        ];
+        let mut wad = WadDirectory::new();
+        wad.add_wad_bytes("test.wad", build_wad(&lumps)).unwrap();
+        Resources::load(&wad).unwrap()
+    }
+
+    #[test]
+    fn point_to_dist_handles_extreme_coordinates_without_panic() {
+        assert_eq!(point_to_dist(0, 0, 0, 0), 0);
+        let unit = point_to_dist(0, 0, FRACUNIT, 0);
+        assert!(unit > 0, "unit distance should be positive: {unit}");
+        for (vx, vy, x, y) in [
+            (0, 0, i32::MIN, i32::MIN),
+            (0, 0, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MAX, 0, i32::MIN, 0),
+            (0, i32::MIN, 0, i32::MAX),
+            (i32::MIN, 0, 0, 0),
+            (0, 0, i32::MIN, 0),
+            (0, 0, 0, i32::MIN),
+            (FRACUNIT, FRACUNIT, FRACUNIT, FRACUNIT),
+        ] {
+            let _ = point_to_dist(vx, vy, x, y);
+        }
+    }
+
+    #[test]
+    fn find_plane_uses_viewwidth_and_check_plane_respects_maxvisplanes() {
+        let resources = minimal_resources();
+        let mut renderer = Renderer::new_with_target(
+            &resources,
+            ViewSettings {
+                screenblocks: 11,
+                detail: 0,
+            },
+            RenderTarget::new(1920, 1080, AspectPolicy::Widescreen),
+        );
+        assert_eq!(renderer.viewwidth, 1920);
+        // Non-sky flat id (FLAT1 is 0, F_SKY1/sky_flat is 1).
+        let idx = renderer.find_plane(0, 0, 160).unwrap();
+        assert_eq!(renderer.visplanes[idx].minx, renderer.viewwidth);
+        assert_eq!(
+            renderer.visplanes[idx].top.len(),
+            renderer.viewwidth as usize + 2
+        );
+        let idx2 = renderer.check_plane(idx, 400, 500).unwrap();
+        assert_eq!(idx2, idx);
+        assert_eq!(renderer.visplanes[idx].minx, 400);
+        assert_eq!(renderer.visplanes[idx].maxx, 500);
+
+        // 800x600 screenblocks 9 has viewwidth 720 < screen.width 800; the
+        // visplane arrays must be sized from viewwidth, not screen.width.
+        let mut renderer = Renderer::new_with_target(
+            &resources,
+            ViewSettings {
+                screenblocks: 9,
+                detail: 0,
+            },
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+        );
+        assert_eq!(renderer.viewwidth, 720);
+        let idx = renderer.find_plane(0, 0, 160).unwrap();
+        assert_eq!(renderer.visplanes[idx].minx, 720);
+        assert_eq!(renderer.visplanes[idx].top.len(), 722);
+        assert_eq!(renderer.visplanes[idx].bottom.len(), 722);
+
+        // Fill all MAXVISPLANES slots and ensure a non-clear check_plane
+        // does not push an overflow visplane.
+        let mut renderer = Renderer::new_with_target(
+            &resources,
+            ViewSettings {
+                screenblocks: 11,
+                detail: 0,
+            },
+            RenderTarget::new(800, 600, AspectPolicy::Widescreen),
+        );
+        assert!(renderer.find_plane(0, 0, 0).is_some());
+        for i in 1..MAXVISPLANES {
+            assert!(renderer.find_plane((i as i32) * FRACUNIT, 0, 0).is_some());
+        }
+        assert_eq!(renderer.visplanes.len(), MAXVISPLANES);
+        assert!(renderer.find_plane(999 * FRACUNIT, 0, 0).is_none());
+        assert_eq!(renderer.check_plane(0, 100, 100), Some(0));
+        renderer.set_plane_span(0, 100, 10, 20);
+        assert_eq!(renderer.check_plane(0, 100, 100), None);
+        assert_eq!(renderer.visplanes.len(), MAXVISPLANES);
+        // Clear (non-overlapping) region still reuses the plane when full.
+        assert_eq!(renderer.check_plane(0, 200, 210), Some(0));
     }
 }

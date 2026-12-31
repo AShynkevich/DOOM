@@ -11,6 +11,18 @@ use doom_core::wad::{LumpName, WadDirectory, WadError};
 pub type TextureId = usize;
 pub type FlatId = usize;
 
+// Resource limits guarding texture compilation against malicious WADs
+// (memory amplification / pathological compile work). Stock IWAD textures
+// are far below these limits (e.g. DOOM.WAD max 256x128, 64 patches).
+pub(crate) const MAX_TEXTURE_WIDTH: usize = 4096;
+pub(crate) const MAX_TEXTURE_HEIGHT: usize = 4096;
+pub(crate) const MAX_TEXTURE_PATCHES: usize = 2048;
+pub(crate) const MAX_TEXTURE_PIXELS: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TEXTURE_COUNT: usize = 16_384;
+pub(crate) const MAX_TOTAL_TEXTURE_COLUMNS: usize = 262_144;
+pub(crate) const MAX_TOTAL_TEXTURE_PIXELS: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_TEXTURE_PATCHES: usize = 32_768;
+
 #[derive(Debug)]
 pub enum ResourceError {
     Wad(WadError),
@@ -264,6 +276,17 @@ fn parse_texture_lump(
             "{lump_name} directory exceeds lump size"
         )));
     }
+    if count > MAX_TEXTURE_COUNT.saturating_sub(out.len()) {
+        return Err(ResourceError::Invalid(format!(
+            "{lump_name} texture count {count} exceeds limit"
+        )));
+    }
+    let mut total_columns: usize = out.iter().map(|tex| tex.width as usize).sum();
+    let mut total_pixels: usize = out
+        .iter()
+        .map(|tex| (tex.width as usize) * (tex.height as usize))
+        .sum();
+    let mut total_patches: usize = out.iter().map(|tex| tex.patches.len()).sum();
     for i in 0..count {
         let offset = read_i32_le(data, 4 + i * 4);
         if offset < 0 || offset as usize > data.len() {
@@ -272,7 +295,12 @@ fn parse_texture_lump(
             )));
         }
         let start = offset as usize;
-        if data.len() < start + 22 {
+        let Some(header_end) = start.checked_add(22) else {
+            return Err(ResourceError::Invalid(format!(
+                "{lump_name} texture {i} header out of bounds"
+            )));
+        };
+        if data.len() < header_end {
             return Err(ResourceError::Invalid(format!(
                 "{lump_name} texture {i} header out of bounds"
             )));
@@ -289,8 +317,36 @@ fn parse_texture_lump(
                 "texture {name} has invalid dimensions/patch count"
             )));
         }
+        let width = width as usize;
+        let height = height as usize;
         let patch_count = patch_count as usize;
-        let patches_start = start + 22;
+        if width > MAX_TEXTURE_WIDTH || height > MAX_TEXTURE_HEIGHT {
+            return Err(ResourceError::Invalid(format!(
+                "texture {name} dimensions {width}x{height} exceed limit"
+            )));
+        }
+        if patch_count > MAX_TEXTURE_PATCHES {
+            return Err(ResourceError::Invalid(format!(
+                "texture {name} patch count {patch_count} exceeds limit"
+            )));
+        }
+        let pixels = width
+            .checked_mul(height)
+            .ok_or_else(|| ResourceError::Invalid(format!("texture {name} size overflow")))?;
+        if pixels > MAX_TEXTURE_PIXELS {
+            return Err(ResourceError::Invalid(format!(
+                "texture {name} pixel count {pixels} exceeds limit"
+            )));
+        }
+        if total_columns.saturating_add(width) > MAX_TOTAL_TEXTURE_COLUMNS
+            || total_pixels.saturating_add(pixels) > MAX_TOTAL_TEXTURE_PIXELS
+            || total_patches.saturating_add(patch_count) > MAX_TOTAL_TEXTURE_PATCHES
+        {
+            return Err(ResourceError::Invalid(
+                "total texture data exceeds resource limits".into(),
+            ));
+        }
+        let patches_start = header_end;
         let patches_end = patches_start
             .checked_add(
                 patch_count
@@ -326,11 +382,14 @@ fn parse_texture_lump(
                 patch,
             });
         }
+        total_columns += width;
+        total_pixels += pixels;
+        total_patches += patch_count;
         out.push(Texture {
             name,
             masked,
-            width,
-            height,
+            width: width as i32,
+            height: height as i32,
             patches,
         });
     }

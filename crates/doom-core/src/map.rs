@@ -123,20 +123,41 @@ pub struct MapData {
 impl MapData {
     /// Basic structural sanity checks useful before starting the simulation.
     pub fn validate(&self) -> Result<(), String> {
+        for (i, side) in self.side_defs.iter().enumerate() {
+            if side.sector < 0 || (side.sector as usize) >= self.sectors.len() {
+                return Err(format!(
+                    "sidedef {i} references invalid sector {}",
+                    side.sector
+                ));
+            }
+        }
         for (i, line) in self.line_defs.iter().enumerate() {
-            if (line.v1 as usize) >= self.vertices.len()
+            if line.v1 < 0
+                || line.v2 < 0
+                || (line.v1 as usize) >= self.vertices.len()
                 || (line.v2 as usize) >= self.vertices.len()
             {
                 return Err(format!("linedef {i} references invalid vertex"));
             }
+            for &side_num in &line.side_num {
+                if side_num < -1 || (side_num >= 0 && (side_num as usize) >= self.side_defs.len()) {
+                    return Err(format!("linedef {i} references invalid sidedef {side_num}"));
+                }
+            }
         }
         for (i, seg) in self.segs.iter().enumerate() {
-            if (seg.v1 as usize) >= self.vertices.len() || (seg.v2 as usize) >= self.vertices.len()
+            if seg.v1 < 0
+                || seg.v2 < 0
+                || (seg.v1 as usize) >= self.vertices.len()
+                || (seg.v2 as usize) >= self.vertices.len()
             {
                 return Err(format!("seg {i} references invalid vertex"));
             }
-            if (seg.linedef as usize) >= self.line_defs.len() {
+            if seg.linedef < 0 || (seg.linedef as usize) >= self.line_defs.len() {
                 return Err(format!("seg {i} references invalid linedef"));
+            }
+            if seg.side != 0 && seg.side != 1 {
+                return Err(format!("seg {i} has invalid side {}", seg.side));
             }
         }
         for (i, ss) in self.sub_sectors.iter().enumerate() {
@@ -144,21 +165,82 @@ impl MapData {
                 return Err(format!("subsector {i} has negative seg range"));
             }
             let start = ss.first_seg as usize;
-            let end = start + ss.num_segs as usize;
+            let end = start
+                .checked_add(ss.num_segs as usize)
+                .ok_or_else(|| format!("subsector {i} seg range overflow"))?;
             if end > self.segs.len() {
                 return Err(format!("subsector {i} seg range exceeds seg count"));
             }
         }
+        self.validate_bsp()
+    }
+
+    /// Validate the BSP node graph: checks child references, rejects cycles,
+    /// shared nodes and unreachable nodes from the root (`nodes.len() - 1`).
+    fn validate_bsp(&self) -> Result<(), String> {
+        if self.nodes.is_empty() {
+            return match self.sub_sectors.len() {
+                1 => Ok(()),
+                0 => Err("map has no BSP nodes or subsectors".into()),
+                _ => Err("map has multiple subsectors but no BSP nodes".into()),
+            };
+        }
+        if self.sub_sectors.is_empty() {
+            return Err("map has BSP nodes but no subsectors".into());
+        }
+        let n = self.nodes.len();
         for (i, node) in self.nodes.iter().enumerate() {
             for &child in &node.children {
                 if child & NF_SUBSECTOR != 0 {
                     if (child & !NF_SUBSECTOR) as usize >= self.sub_sectors.len() {
                         return Err(format!("node {i} references invalid subsector"));
                     }
-                } else if child as usize >= self.nodes.len() {
+                } else if child as usize >= n {
                     return Err(format!("node {i} references invalid node"));
                 }
             }
+        }
+        let root = n - 1;
+        // 0 = unvisited, 1 = on current DFS path, 2 = finished.
+        let mut state = vec![0u8; n];
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(n.min(1024));
+        state[root] = 1;
+        stack.push((root, 0));
+        let mut visited = 1usize;
+        while let Some((idx, next_child)) = stack.last_mut() {
+            if *next_child >= 2 {
+                state[*idx] = 2;
+                stack.pop();
+                continue;
+            }
+            let slot = *next_child;
+            *next_child += 1;
+            let child = self.nodes[*idx].children[slot];
+            if child & NF_SUBSECTOR != 0 {
+                continue;
+            }
+            let next = child as usize;
+            match state[next] {
+                0 => {
+                    state[next] = 1;
+                    visited += 1;
+                    stack.push((next, 0));
+                }
+                1 => {
+                    return Err(format!("BSP node graph contains a cycle at node {next}"));
+                }
+                _ => {
+                    return Err(format!(
+                        "BSP node {next} is referenced more than once (not a tree)"
+                    ));
+                }
+            }
+        }
+        if visited != n {
+            return Err(format!(
+                "BSP has {} unreachable node(s) from root {root}",
+                n - visited
+            ));
         }
         Ok(())
     }

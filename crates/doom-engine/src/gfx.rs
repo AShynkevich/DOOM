@@ -44,6 +44,11 @@ impl fmt::Display for GfxError {
 
 impl std::error::Error for GfxError {}
 
+/// Upper bounds guarding patch decoding against hostile/huge inputs.
+const MAX_PATCH_DIM: usize = 4096;
+const MAX_PATCH_POSTS: usize = 65_536;
+const MAX_PATCH_PIXEL_BYTES: usize = 16 * 1024 * 1024;
+
 impl Patch {
     pub fn decode(data: &[u8]) -> Result<Self, GfxError> {
         if data.len() < 8 {
@@ -58,6 +63,11 @@ impl Patch {
         }
         let width = width as usize;
         let height = height as usize;
+        if width > MAX_PATCH_DIM || height > MAX_PATCH_DIM {
+            return Err(GfxError(format!(
+                "patch dimensions {width}x{height} exceed limit"
+            )));
+        }
         let header_end = 8usize
             .checked_add(
                 width
@@ -69,6 +79,8 @@ impl Patch {
             return Err(GfxError("patch column table truncated".into()));
         }
         let mut columns = Vec::with_capacity(width);
+        let mut post_count = 0usize;
+        let mut pixel_bytes = 0usize;
         for col in 0..width {
             let ofs = i32::from_le_bytes([
                 data[8 + col * 4],
@@ -89,15 +101,25 @@ impl Patch {
                 if topdelta == 0xff {
                     break;
                 }
-                if cursor + 4 > data.len() {
+                if cursor.checked_add(4).is_none_or(|end| end > data.len()) {
                     return Err(GfxError("patch post header truncated".into()));
                 }
                 let length = data[cursor + 1] as usize;
-                let Some(src) = data.get(cursor + 3..cursor + 3 + length) else {
+                let raw_start = cursor
+                    .checked_add(3)
+                    .ok_or_else(|| GfxError("patch post offset overflow".into()))?;
+                let src_end = raw_start
+                    .checked_add(length)
+                    .ok_or_else(|| GfxError("patch post offset overflow".into()))?;
+                let Some(src) = data.get(raw_start..src_end) else {
                     return Err(GfxError("patch post pixels truncated".into()));
                 };
+                post_count += 1;
+                pixel_bytes = pixel_bytes.saturating_add(length);
+                if post_count > MAX_PATCH_POSTS || pixel_bytes > MAX_PATCH_PIXEL_BYTES {
+                    return Err(GfxError("patch post count/size exceeds limit".into()));
+                }
                 let mut raw = vec![0u8; 128];
-                let raw_start = cursor + 3;
                 let avail = data.len().saturating_sub(raw_start).min(128);
                 raw[..avail].copy_from_slice(&data[raw_start..raw_start + avail]);
                 posts.push(Post {
@@ -250,17 +272,17 @@ pub fn parse_playpal(data: &[u8]) -> Vec<[u8; 768]> {
 /// Draw a decoded patch onto a framebuffer (`V_DrawPatch` coordinates:
 /// `x`/`y` are the patch origin, subtracted by its embedded offsets).
 pub fn draw_patch(fb: &mut Framebuffer, patch: &Patch, x: i32, y: i32, remap: Option<&[u8; 256]>) {
-    let x0 = x - patch.left_offset;
-    let y0 = y - patch.top_offset;
+    let x0 = i64::from(x) - i64::from(patch.left_offset);
+    let y0 = i64::from(y) - i64::from(patch.top_offset);
     for (col, posts) in patch.columns.iter().enumerate() {
-        let px = x0 + col as i32;
-        if px < 0 || px as usize >= fb.width {
+        let px = x0 + col as i64;
+        if px < 0 || px >= fb.width as i64 {
             continue;
         }
         for post in posts {
             for (i, &pixel) in post.pixels.iter().enumerate() {
-                let py = y0 + post.top_delta as i32 + i as i32;
-                if py < 0 || py as usize >= fb.height {
+                let py = y0 + post.top_delta as i64 + i as i64;
+                if py < 0 || py >= fb.height as i64 {
                     continue;
                 }
                 let color = remap.map_or(pixel, |table| table[usize::from(pixel)]);
@@ -278,17 +300,17 @@ pub fn draw_patch_raw(
     y: i32,
     remap: Option<&[u8; 256]>,
 ) {
-    let x0 = x - patch.left_offset;
-    let y0 = y - patch.top_offset;
+    let x0 = i64::from(x) - i64::from(patch.left_offset);
+    let y0 = i64::from(y) - i64::from(patch.top_offset);
     for (col, posts) in patch.columns.iter().enumerate() {
-        let px = x0 + col as i32;
-        if px < 0 || px as usize >= fb.width {
+        let px = x0 + col as i64;
+        if px < 0 || px >= fb.width as i64 {
             continue;
         }
         for post in posts {
             for (i, &pixel) in post.pixels.iter().enumerate() {
-                let py = y0 + post.top_delta as i32 + i as i32;
-                if py < 0 || py as usize >= fb.height {
+                let py = y0 + post.top_delta as i64 + i as i64;
+                if py < 0 || py >= fb.height as i64 {
                     continue;
                 }
                 let color = remap.map_or(pixel, |table| table[usize::from(pixel)]);

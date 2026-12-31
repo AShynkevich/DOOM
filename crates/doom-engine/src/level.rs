@@ -308,6 +308,7 @@ impl Level {
         map_name: &str,
     ) -> Result<Self, LevelError> {
         let map = wad.load_map(map_name)?;
+        map.validate().map_err(LevelError::Invalid)?;
 
         let vertices: Vec<Vertex> = map
             .vertices
@@ -686,17 +687,32 @@ impl Level {
     }
 
     /// `R_PointInSubsector`: BSP descent to the leaf containing `(x, y)`.
+    ///
+    /// Iterative and guarded so a malformed/cyclic node graph (for example
+    /// one constructed without `Level::load`) cannot hang or index out of
+    /// bounds.
     pub fn point_in_subsector(&self, x: Fixed, y: Fixed) -> SubSectorId {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() || self.subsectors.is_empty() {
             return SubSectorId(0);
         }
         let mut node_num = self.nodes.len() - 1;
+        let max_steps = self.nodes.len();
+        let mut steps = 0usize;
         while node_num & usize::from(NF_SUBSECTOR) == 0 {
+            if node_num >= self.nodes.len() || steps >= max_steps {
+                return SubSectorId(0);
+            }
             let node = &self.nodes[node_num];
             let side = point_on_side(node, x, y);
             node_num = usize::from(node.children[side]);
+            steps += 1;
         }
-        SubSectorId(node_num & usize::from(!NF_SUBSECTOR))
+        let sub = node_num & usize::from(!NF_SUBSECTOR);
+        if sub < self.subsectors.len() {
+            SubSectorId(sub)
+        } else {
+            SubSectorId(0)
+        }
     }
 
     pub fn sector_for_point(&self, x: Fixed, y: Fixed) -> SectorId {
