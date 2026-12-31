@@ -318,8 +318,9 @@ cargo run --release -p doom -- -timedemo DEMO1 -nodraw   # expect "Error: timed 
 The config uses the original `.doomrc` `key value` text format (tabs or
 spaces, LF or CRLF, `#`/`;` comments, C-style decimal/hex/octal integers).
 CLI flags override config values; on clean quit the resolved settings are
-written back. Unknown keys (for example `chatmacroN`, `sndserver`, `mousedev`)
-are preserved verbatim when the file is rewritten.
+written back. Unknown keys (for example `sndserver`, `mousedev`) are preserved
+verbatim when the file is rewritten. `chatmacro0` … `chatmacro9` additionally
+configure the Alt+digit chat macros (stock C defaults are used when absent).
 
 Recognized keys: `mouse_sensitivity`, `sfx_volume`, `music_volume`,
 `show_messages`, `key_right`, `key_left`, `key_up`, `key_down`,
@@ -344,8 +345,10 @@ SFX/music volume 8, `snd_channels` 3, gamma 0, arrows + C key/mouse bindings.
   `doc/known-differences.md`). Loading is validated and non-panicking; bad
   saves produce `Error:` and exit 255 on startup or show an error in-game.
 - Loading checks the current directory for legacy `doomsavN.dsg` first, then
-  the native save directory. Slot paths and `-loadgame` behavior follow the
-  table below.
+  the native save directory. If a legacy cwd save exists, new saves update
+  that same file (keeping load/save resolution consistent); otherwise saves
+  go to the native save directory. Slot paths and `-loadgame` behavior follow
+  the table below.
 
 ### Demo recording/playback
 
@@ -366,22 +369,22 @@ SFX/music volume 8, `snd_channels` 3, gamma 0, arrows + C key/mouse bindings.
 | Config file | `doomrc` in config dir, or legacy `~/.doomrc` (or `-config <path>`) | `.../DOOM/doomrc` | `%APPDATA%\DOOM\doomrc` |
 | Data dir (WADs) | `$XDG_DATA_HOME/doom/` (else `~/.local/share/doom/`) | `~/Library/Application Support/DOOM/` | `%LOCALAPPDATA%\DOOM\` (falls back to `%APPDATA%\DOOM\`) |
 | Save dir | data dir (flat `doomsavN.dsg`) | `~/Library/Application Support/DOOM/saves/` | `%LOCALAPPDATA%\DOOM\saves\` |
-| Legacy saves | `$PWD/doomsavN.dsg` (preferred on load if present) | same cwd fallback | same cwd fallback |
+| Legacy saves | `$PWD/doomsavN.dsg` (preferred on load/save if present) | same cwd fallback | same cwd fallback |
 
 Resolution rules:
 
 - **Config**: explicit `-config <path>`, otherwise on Linux an existing
   `~/.doomrc`, otherwise the native config path. Parent directories are created
   on save.
-- **Saves on load**: if `$PWD/doomsavN.dsg` exists it wins over the native save
-  path; otherwise the native save directory is used. New saves are written to
-  the native save directory.
+- **Saves**: if `$PWD/doomsavN.dsg` exists it wins over the native save path;
+  new saves update that legacy file when present, otherwise the native save
+  directory is used (atomic temp-file + rename).
 - **IWAD search**: explicit `-iwad <file>` (any filename) or `-iwad <dir>`
   (searched first); otherwise directories in order `$DOOMWADDIR`, current
   directory, executable directory, per-OS data directory, probing the C
   `IdentifyVersion` order `doom2f.wad`, `doom2.wad`, `plutonia.wad`,
-  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad` (case-sensitive lowercase
-  names on Linux; see [IWADs and test assets](#iwads-and-test-assets)).
+  `tnt.wad`, `doomu.wad`, `doom.wad`, `doom1.wad` matched case-insensitively
+  on all platforms (see [IWADs and test assets](#iwads-and-test-assets)).
 - Headless commands without a WAD path additionally check
   `./testdata/wads/` and the build-time repository `testdata/wads/`
   case-insensitively.

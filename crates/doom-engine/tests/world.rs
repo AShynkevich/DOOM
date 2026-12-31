@@ -675,9 +675,10 @@ fn gameplay_firing_emits_sound_commands_and_mixer_pcm() {
     for _ in 0..10 {
         state.tick();
         for command in state.sound.take_commands() {
-            if let SoundCommand::Start { sfx_id, .. } = &command
-                && *sfx_id == SFX_PISTOL
-            {
+            if matches!(
+                &command,
+                SoundCommand::Start { sfx_id, .. } if *sfx_id == SFX_PISTOL
+            ) {
                 pistol_started = true;
             }
             mixer.apply_command(command);

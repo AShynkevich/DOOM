@@ -4086,9 +4086,11 @@ mod tests {
             s1.tick_tics(1);
             s2.tick_tics(1);
             for command in s2.state.sound.take_commands() {
-                if let doom_engine::sound::SoundCommand::Start { sfx_id, .. } = command
-                    && sfx_id == doom_core::sounds::SFX_TINK
-                {
+                if matches!(
+                    command,
+                    doom_engine::sound::SoundCommand::Start { sfx_id, .. }
+                        if sfx_id == doom_core::sounds::SFX_TINK
+                ) {
                     heard_tink = true;
                 }
             }

@@ -154,7 +154,7 @@ These are **not** missing and are covered by tests/parity checks:
   effect.
 - **Modern shortcuts and controls are additions.** `Alt+Enter`
   (fullscreen), `Alt+M` (mouse capture), `-nocapture`, `-iwad`, `-preset`,
-  `-width`/`-height`, `-aspect`, `-fit`, `-maxfps`, `-interpolate`, `-fit`,
+  `-width`/`-height`, `-aspect`, `-fit`, `-maxfps`, `-interpolate`,
   and the `--...` headless commands do not exist in the C original. `F11`
   stays gamma and `F12` stays spy mode (C parity). Mouse capture is relative
   and may behave differently across compositors/Wayland.
