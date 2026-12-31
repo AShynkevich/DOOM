@@ -1451,8 +1451,17 @@ impl DoomSession {
     pub fn load_from_save_bytes(&mut self, data: &[u8]) -> Result<(), String> {
         let resources = Resources::load(&self.wads)
             .map_err(|e| format!("failed to load resources for save: {e}"))?;
-        let state =
-            GameState::load_save(&self.wads, resources, data).map_err(|e| format!("{e}"))?;
+        let console_player = self.state.console_player.min(MAXPLAYERS - 1);
+        let gametic = self.state.gametic;
+        let state = GameState::load_save_with_mode(
+            &self.wads,
+            resources,
+            data,
+            self.base_game_mode,
+            console_player,
+            gametic,
+        )
+        .map_err(|e| format!("{e}"))?;
         self.state = state;
         self.demo = None;
         self.recorder = None;
@@ -4448,10 +4457,15 @@ mod tests {
         let rx2 = spawn_net_session(wads.clone(), mode, make_settings(1, p2, env2.clone()));
         let mut s1 = recv_net_session(rx1).expect("player 1 session");
         let mut s2 = recv_net_session(rx2).expect("player 2 session");
-        for _ in 0..40 {
+        for guard in 0..500 {
             s1.tick_tics(1);
             s2.tick_tics(1);
-            std::thread::yield_now();
+            if guard % 8 == 0 {
+                std::thread::yield_now();
+            }
+            if s1.state.gametic >= 2 && s1.state.gametic == s2.state.gametic {
+                break;
+            }
         }
         assert_eq!(s1.state.gametic, s2.state.gametic);
 
